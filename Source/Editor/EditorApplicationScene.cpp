@@ -1,4 +1,5 @@
 #include "Editor/EditorApplicationInternal.h"
+#include "Editor/EditorDraftStorage.h"
 #include "Editor/StreamSceneOpen.h"
 #include "Editor/WorldItemBounds.h"
 #include "Runtime/IO/DocumentFile.h"
@@ -848,6 +849,7 @@ bool EditorApplication::saveScene(scene::SceneDocument::SaveMode mode)
     environmentEditBaselineUserEdited_ = false;
     environmentEditBaselineFromSample_ = false;
     scene_.setDirty(false);
+    retireDraft(Document::Scene);
     sceneStatus_ = std::move(message);
     if (wroteFile || mode == scene::SceneDocument::SaveMode::ReplaceConflictingVersion) {
         // A same-document reload may already have read the old bytes. Installing
@@ -881,17 +883,423 @@ void EditorApplication::syncSavedSceneWatch()
     }
 }
 
+std::filesystem::path EditorApplication::localDocumentDirectory() const
+{
+    const auto root = smokeTest_ ? std::filesystem::current_path() : std::filesystem::path(PROJECT_SOURCE_DIR);
+    return root / ".metallic-local";
+}
+
+void EditorApplication::refreshRecoveryList()
+{
+    recoveryListInitialized_ = true;
+    auto entries = editor::findDrafts(localDocumentDirectory() / "drafts", drafts_);
+    if (!entries) {
+        draftError_ = entries.error();
+        return;
+    }
+    recoveries_ = std::move(*entries);
+}
+
+bool EditorApplication::writeDraft(Document document, bool immediate) try
+{
+    auto& slot = drafts_[static_cast<size_t>(document)];
+    if (slot.pending.valid()) { slot.file = slot.pending.get(); }
+    if (slot.path.empty()) {
+        slot.path = editor::newDraftPath(localDocumentDirectory() / "drafts", document, documentPath(document));
+    }
+    std::string bytes;
+    switch (document) {
+    case Document::Scene:
+        if (!scene_.serializeDocument(slot.path, bytes, draftError_)) { return false; }
+        break;
+    case Document::MaterialGraph:
+        if (!materialGraphEditor_.serializeGraph(bytes, draftError_)) { return false; }
+        break;
+    case Document::MaterialSource:
+        bytes = materialGraphEditor_.sourceHistory_.current();
+        break;
+    case Document::RenderGraph: {
+        auto graph = renderGraph_;
+        graph.setViewProperties({{"camera", viewportView_.cameraProperties()},
+            {"renderResolution", viewportView_.renderResolutionProperties()},
+            {"temporalJitter", viewportView_.temporalJitter()}});
+        bytes = render::serializeRenderGraphToString(graph);
+        // A requested Keep must never dismiss the editor with an unreadable
+        // draft. Check the actual round trip without requesting GPU work.
+        if (immediate) {
+            render::RenderGraph checked;
+            std::string message;
+            if (!render::deserializeRenderGraphFromString(bytes, checked, message, render::RenderGraphLoadMode::Draft)) {
+                draftError_ = std::move(message);
+                return false;
+            }
+        }
+        break;
+    }
+    }
+
+    if (!immediate) {
+        // The worker owns immutable bytes only. Never use a live scene, graph,
+        // ImGui context or GPU fence from the file writer.
+        slot.pending = std::async(std::launch::async, editor::publishDraft,
+            slot.path, std::move(bytes), slot.file.version);
+        return true;
+    }
+    slot.file = editor::publishDraft(slot.path, std::move(bytes), std::move(slot.file.version));
+    if (!slot.file.error.empty()) { draftError_ = slot.file.error; return false; }
+    return true;
+} catch (const std::exception& error) {
+    draftError_ = error.what();
+    return false;
+}
+
+void EditorApplication::retireDraft(Document document, bool keep)
+{
+    auto& slot = drafts_[static_cast<size_t>(document)];
+    if (slot.pending.valid()) { slot.file = slot.pending.get(); }
+    bool refresh = keep;
+    if (!slot.file.error.empty() && slot.file.error == draftError_) { draftError_.clear(); }
+    if (slot.file.version && !keep) {
+        if (auto result = editor::removePublishedDraft(slot.path, *slot.file.version); !result) {
+            draftError_ = result.error();
+            refresh = true;
+        }
+    }
+    slot = {};
+    if (refresh) { refreshRecoveryList(); }
+}
+
+void EditorApplication::updateDrafts()
+{
+    if (!recoveryListInitialized_) { refreshRecoveryList(); }
+    const auto now = std::chrono::steady_clock::now();
+    const auto dirty = dirtyDocuments();
+    const auto revision = [&](Document document) -> uint64_t {
+        switch (document) {
+        case Document::Scene: return scene_.editRevision();
+        case Document::MaterialGraph: return materialGraphEditor_.graphHistory_.revision();
+        case Document::MaterialSource: return materialGraphEditor_.sourceHistory_.revision();
+        case Document::RenderGraph: return renderHistory_.revision();
+        }
+        return 0;
+    };
+    for (auto document : editor::kDocuments) {
+        auto& slot = drafts_[static_cast<size_t>(document)];
+        if (slot.pending.valid()) {
+            if (slot.pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready) { continue; }
+            if (!slot.file.error.empty() && slot.file.error == draftError_) { draftError_.clear(); }
+            slot.file = slot.pending.get();
+            if (!slot.file.error.empty()) {
+                draftError_ = slot.file.error;
+                slot.due = now + std::chrono::seconds(30);
+            }
+        }
+        if (!(dirty & editor::bit(document))) {
+            if (!slot.path.empty() || slot.revision) { retireDraft(document); }
+            continue;
+        }
+        const auto current = revision(document);
+        if (slot.revision != current) {
+            slot.revision = current;
+            slot.due = now + std::chrono::seconds(2);
+        }
+        if (slot.due == std::chrono::steady_clock::time_point{} || slot.due > now ||
+            ImGui::IsMouseDown(ImGuiMouseButton_Left)) { continue; }
+        slot.due = {};
+        if (!writeDraft(document, false)) {
+            slot.file.error = draftError_;
+            slot.due = now + std::chrono::seconds(30);
+        }
+    }
+}
+
+void EditorApplication::drawRecoveryModal()
+{
+    const char* title = "Recover Drafts";
+    ImGui::OpenPopup(title);
+    if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) { return; }
+    ImGui::TextUnformatted("Restore as an unsaved local copy. Originals and recovery files are preserved.");
+    if (!draftError_.empty()) { ImGui::TextWrapped("%s", draftError_.c_str()); }
+    if (recoveries_.empty()) { ImGui::TextDisabled("No previous drafts."); }
+    bool refresh = false;
+    std::optional<editor::RecoveryEntry> restore;
+    if (!recoveries_.empty()) {
+        ImGui::BeginChild("DraftList", {720 * mainScale_, 280 * mainScale_}, true);
+        for (const auto& entry : recoveries_) {
+            const auto path = io::pathUtf8(entry.path);
+            ImGui::PushID(path.c_str());
+            ImGui::Text("%s   %s UTC", editor::documentName(entry.document),
+                std::format("{:%F %T}", std::chrono::floor<std::chrono::seconds>(
+                    std::chrono::clock_cast<std::chrono::system_clock>(entry.modified))).c_str());
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Restore")) { restore = entry; }
+            ImGui::SameLine();
+            if (deleteDraftPath_ == entry.path) {
+                if (ImGui::SmallButton("Confirm Delete")) {
+                    std::error_code ec;
+                    if (std::filesystem::last_write_time(entry.path, ec) != entry.modified || ec) {
+                        draftError_ = "Draft changed. Review the refreshed list before deleting.";
+                    } else {
+                        std::filesystem::remove(entry.path, ec);
+                        if (ec) { draftError_ = "Cannot delete " + path; }
+                    }
+                    deleteDraftPath_.clear();
+                    refresh = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Keep")) { deleteDraftPath_.clear(); }
+            } else if (ImGui::SmallButton("Delete...")) { deleteDraftPath_ = entry.path; }
+            ImGui::TextWrapped("%s", editor::draftSourceName(entry.document, entry.path).c_str());
+            ImGui::SetItemTooltip("%s", path.c_str());
+            ImGui::Separator();
+            ImGui::PopID();
+        }
+        ImGui::EndChild();
+    }
+    if (ImGui::Button("Refresh") || refresh) { refreshRecoveryList(); }
+    ImGui::SameLine();
+    if (ImGui::Button("Close") || ImGui::IsKeyPressed(ImGuiKey_Escape) || restore) {
+        recoveryDialog_ = false;
+        deleteDraftPath_.clear();
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+    if (restore) {
+        recoveryDocument_ = restore->document;
+        draftError_.clear();
+        if (recoveryDocument_ == Document::Scene) {
+            // Parse and stage first. The ordinary async commit guard handles
+            // edits made both before and during a recovery attempt.
+            recoverDraft(restore->path);
+        } else {
+            requestPendingSceneAction(PendingSceneAction::RecoverDraft, restore->path);
+        }
+    }
+}
+
+void EditorApplication::recoverDraft(const std::filesystem::path& path)
+{
+    const auto document = recoveryDocument_;
+    if (document == Document::Scene) {
+        pendingLookDevPreset_.reset();
+        beginSceneLoad(path, false);
+        recoveringScene_ = pendingSceneLoad_.valid();
+        if (!recoveringScene_) { draftError_ = sceneStatus_; }
+        return;
+    }
+    const auto copy = suggestDocumentCopy(localDocumentDirectory() / "recovered" /
+        io::pathFromUtf8(editor::draftSourceName(document, path)), "", editor::documentExtension(document));
+    if (document == Document::RenderGraph) {
+        io::DocumentText bytes;
+        render::RenderGraph graph;
+        if (!io::readDocument(path, bytes, draftError_)) { return; }
+        if (!bytes) { draftError_ = "Draft is missing: " + io::pathUtf8(path); return; }
+        if (!render::deserializeRenderGraphFromString(*bytes, graph, draftError_, render::RenderGraphLoadMode::Draft)) {
+            return;
+        }
+        const auto& view = graph.viewProperties();
+        render::RenderView checked;
+        if ((view.contains("camera") && !checked.setCameraProperties(view.at("camera"))) ||
+            (view.contains("renderResolution") && !checked.setRenderResolutionProperties(view.at("renderResolution"))) ||
+            (view.contains("temporalJitter") && !view.at("temporalJitter").is_boolean())) {
+            draftError_ = "Invalid render graph draft view.";
+            return;
+        }
+        draftError_.clear();
+        samplePipelineCache_.reset();
+        renderGraph_ = std::move(graph);
+        graphDocumentPath_ = copy;
+        graphFilePath_ = displayPathForProperty(copy);
+        graphDocumentText_.reset();
+        graphNewDocument_ = true;
+        lookDevRenderPath_ = render::LookDevRenderPath::Comparison;
+        initializeLookDevRenderPath();
+        initializeViewportView();
+        if (scene_.valid()) { applyLoadedSceneToRenderGraph(scene_.sourcePath()); }
+        resetGraphSelection();
+        renderHistory_.recover(renderGraph_);
+        viewportCompileFailed_ = false;
+        viewportPreviewValid_ = false;
+        historyResources_.invalidateAll();
+        copyToBuffer(renderGraph_.firstOutputName(), graphOutputBuffer_, sizeof(graphOutputBuffer_));
+        setActivePreviewOutput(renderGraph_.firstOutputName());
+        renderGraphStatus_ = "Recovered render graph as " + graphFilePath_;
+        renderGraphEditorOpen_ = true;
+    } else {
+        const bool source = document == Document::MaterialSource;
+        EditorMaterialGraph candidate;
+        if (!(source ? candidate.loadSource(path) : candidate.load(path))) {
+            draftError_ = candidate.status();
+            return;
+        }
+        auto& editor = materialGraphEditor_;
+        if (source) {
+            editor.sourceFile_ = {};
+            editor.sourcePath_ = io::pathUtf8(copy);
+            editor.sourceHistory_.recover(candidate.sourceHistory_.current());
+        } else {
+            editor.graphFile_ = {};
+            editor.path_ = io::pathUtf8(copy);
+            editor.graphHistory_.recover(candidate.graph());
+        }
+        editor.restore(source);
+        editor.textMode_ = source;
+        editor.open = true;
+        editor.setStatus("Recovered as " + io::pathUtf8(copy));
+    }
+    retireDraft(document);
+}
+
+EditorApplication::DocumentMask EditorApplication::dirtyDocuments() const
+{
+    DocumentMask mask = 0;
+    if (scene_.dirty() || scene_.hasSaveConflict()) { mask |= editor::bit(Document::Scene); }
+    if (materialGraphEditor_.graphHistory_.dirty()) { mask |= editor::bit(Document::MaterialGraph); }
+    if (materialGraphEditor_.sourceHistory_.dirty()) { mask |= editor::bit(Document::MaterialSource); }
+    if (renderHistory_.dirty()) { mask |= editor::bit(Document::RenderGraph); }
+    return mask;
+}
+
+EditorApplication::DocumentMask EditorApplication::affectedDocuments(PendingSceneAction action) const
+{
+    using enum PendingSceneAction;
+    switch (action) {
+    case Exit:
+    case SaveAll: return editor::kAllDocuments;
+    case LoadScene: return editor::bit(Document::Scene) | (gpuDrivenScenesOnly_ ? editor::bit(Document::RenderGraph) : 0);
+    case Clear:
+    case CommitLoadedScene: return editor::bit(Document::Scene);
+    case LoadSample:
+    case LoadRenderGraph: return editor::bit(Document::Scene) | editor::bit(Document::RenderGraph);
+    case CloseMaterial: return editor::kMaterialDocuments;
+    case CloseRender:
+    case ChangeRenderPath: return editor::bit(Document::RenderGraph);
+    case LoadFromMaterial:
+    case LoadMaterialGraph: return editor::bit(Document::MaterialGraph);
+    case LoadMaterialSource: return editor::bit(Document::MaterialSource);
+    case RecoverDraft: return editor::bit(recoveryDocument_);
+    case None: return 0;
+    }
+    return 0;
+}
+
+EditorApplication::DocumentMask EditorApplication::promptedDocuments() const
+{
+    // On a source switch offer to save the whole workspace. A discard only
+    // ever touches the documents actually being replaced.
+    switch (pendingSceneAction_) {
+    case PendingSceneAction::Clear:
+    case PendingSceneAction::LoadScene:
+    case PendingSceneAction::LoadSample:
+    case PendingSceneAction::LoadRenderGraph: return dirtyDocuments();
+    default: return dirtyDocuments() & affectedDocuments(pendingSceneAction_);
+    }
+}
+
+std::filesystem::path EditorApplication::documentPath(Document document) const
+{
+    switch (document) {
+    case Document::Scene: return scene_.documentPath();
+    case Document::RenderGraph: return graphDocumentPath_;
+    case Document::MaterialGraph:
+    case Document::MaterialSource: return materialGraphEditor_.targetPath(document == Document::MaterialSource);
+    }
+    return {};
+}
+
+bool EditorApplication::saveDocument(Document document, bool useInput)
+{
+    documentError_.clear();
+    switch (document) {
+    case Document::Scene:
+        if (!scene_.valid()) { return false; }
+        if (saveScene()) { return true; }
+        documentError_ = sceneSaveError_;
+        return false;
+    case Document::RenderGraph:
+        saveRenderGraph(false, useInput);
+        return !graphSaveDialog_;
+    case Document::MaterialGraph:
+    case Document::MaterialSource: {
+        const bool source = document == Document::MaterialSource;
+        const auto path = materialGraphEditor_.targetPath(source, useInput);
+        if (materialGraphEditor_.saveFile(path, source)) {
+            retireDraft(document);
+            return true;
+        }
+        documentError_ = materialGraphEditor_.status();
+        materialSaveDialog_ = document;
+        materialCopyPath_ = io::pathUtf8(suggestDocumentCopy(path, "-copy", editor::documentExtension(document)));
+        return false;
+    }
+    }
+    return false;
+}
+
+void EditorApplication::savePendingDocuments()
+{
+    resumePendingSave_ = false;
+    for (auto document : editor::kDocuments) {
+        if (!(promptedDocuments() & editor::bit(document))) { continue; }
+        if (!saveDocument(document)) {
+            // A successful Save As or confirmed conflict continues the same
+            // request next frame. Cancellation aborts the original operation.
+            resumePendingSave_ = graphSaveDialog_ || materialSaveDialog_ || scene_.hasSaveConflict();
+            return;
+        }
+    }
+    executePendingSceneAction();
+}
+
+void EditorApplication::drawMaterialSaveModal()
+{
+    const auto document = *materialSaveDialog_;
+    const char* title = "Save Material Document As";
+    ImGui::OpenPopup(title);
+    if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) { return; }
+    ImGui::TextWrapped("%s: %s", editor::documentName(document), documentError_.c_str());
+    ImGui::TextDisabled("Choose a new file. Existing files are protected.");
+    ImGui::SetNextItemWidth(540.0f * mainScale_);
+    inputUtf8Text("##MaterialCopyPath", materialCopyPath_);
+    ImGui::BeginDisabled(materialCopyPath_.empty());
+    if (ImGui::Button("Save Copy")) {
+        const auto path = io::pathFromUtf8(materialCopyPath_).lexically_normal();
+        if (path == documentPath(document).lexically_normal()) {
+            documentError_ = "Choose a different filename.";
+        } else if (materialGraphEditor_.saveFile(path, document == Document::MaterialSource)) {
+            retireDraft(document);
+            materialSaveDialog_.reset();
+            documentError_.clear();
+            ImGui::CloseCurrentPopup();
+        } else {
+            documentError_ = materialGraphEditor_.status();
+        }
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        materialSaveDialog_.reset();
+        cancelPendingSceneAction();
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
 void EditorApplication::requestPendingSceneAction(
     PendingSceneAction action,
     std::filesystem::path path,
     std::string value)
 {
     finishActiveTransformTransactions();
+    finishRenderGraphInput();
     sceneSaveError_.clear();
+    documentError_.clear();
     pendingSceneAction_ = action;
     pendingScenePath_ = std::move(path);
     pendingSceneValue_ = std::move(value);
-    if (!scene_.dirty() && !scene_.hasSaveConflict()) {
+    if (action == PendingSceneAction::SaveAll) {
+        savePendingDocuments();
+    } else if (!promptedDocuments() && !scene_.hasSaveConflict()) {
         executePendingSceneAction();
     }
 }
@@ -904,6 +1312,8 @@ void EditorApplication::executePendingSceneAction()
     pendingSceneAction_ = PendingSceneAction::None;
     pendingScenePath_.clear();
     pendingSceneValue_.clear();
+    resumePendingSave_ = false;
+    documentError_.clear();
 
     switch (action) {
     case PendingSceneAction::Clear:
@@ -920,6 +1330,9 @@ void EditorApplication::executePendingSceneAction()
         sceneStatus_ = "No scene loaded.";
         break;
     case PendingSceneAction::Exit:
+        // Include the case where undo reached a clean baseline just before
+        // the OS close event, ahead of the next background cleanup tick.
+        for (auto document : editor::kDocuments) { retireDraft(document); }
         running_ = false;
         break;
     case PendingSceneAction::LoadScene:
@@ -928,16 +1341,44 @@ void EditorApplication::executePendingSceneAction()
         break;
     case PendingSceneAction::LoadRenderGraph:
         graphFilePath_ = io::pathUtf8(path);
-        loadRenderGraph();
+        loadRenderGraph(true);
         break;
     case PendingSceneAction::LoadSample:
-        loadBuiltInSample(value.c_str());
+        loadBuiltInSample(value.c_str(), true);
         break;
     case PendingSceneAction::CommitLoadedScene:
         if (readySceneLoad_ != nullptr) {
             commitLoadedScene(std::move(readySceneLoad_));
         }
         break;
+    case PendingSceneAction::CloseMaterial:
+        materialGraphEditor_.open = false;
+        if (editor::bit(focusedDocument_) & editor::kMaterialDocuments) { focusedDocument_ = Document::Scene; }
+        break;
+    case PendingSceneAction::CloseRender:
+        renderGraphEditorOpen_ = false;
+        if (focusedDocument_ == Document::RenderGraph) { focusedDocument_ = Document::Scene; }
+        break;
+    case PendingSceneAction::LoadMaterialGraph:
+        if (materialGraphEditor_.load(path)) { retireDraft(Document::MaterialGraph); }
+        break;
+    case PendingSceneAction::LoadMaterialSource:
+        if (materialGraphEditor_.loadSource(path)) { retireDraft(Document::MaterialSource); }
+        break;
+    case PendingSceneAction::LoadFromMaterial:
+        try {
+            if (materialGraphEditor_.loadFromJson(nlohmann::json::parse(value))) {
+                retireDraft(Document::MaterialGraph);
+            }
+        } catch (const nlohmann::json::exception& error) { materialGraphEditor_.setStatus(error.what()); }
+        break;
+    case PendingSceneAction::ChangeRenderPath:
+        setLookDevRenderPath(pendingRenderPath_);
+        break;
+    case PendingSceneAction::RecoverDraft:
+        recoverDraft(path);
+        break;
+    case PendingSceneAction::SaveAll:
     case PendingSceneAction::None:
         break;
     }
@@ -945,7 +1386,8 @@ void EditorApplication::executePendingSceneAction()
 
 bool EditorApplication::documentPromptOpen() const
 {
-    return pendingSceneAction_ != PendingSceneAction::None || scene_.hasSaveConflict() || graphSaveDialog_;
+    return pendingSceneAction_ != PendingSceneAction::None || scene_.hasSaveConflict() ||
+        graphSaveDialog_ || materialSaveDialog_ || recoveryDialog_ || resumePendingSave_;
 }
 
 void EditorApplication::cancelPendingSceneAction()
@@ -959,6 +1401,8 @@ void EditorApplication::cancelPendingSceneAction()
     pendingSceneAction_ = PendingSceneAction::None;
     pendingScenePath_.clear();
     pendingSceneValue_.clear();
+    resumePendingSave_ = false;
+    documentError_.clear();
     sceneSaveError_.clear();
     scene_.cancelSaveConflict();
 }
@@ -992,83 +1436,142 @@ bool EditorApplication::discardSceneChanges()
     viewportPreviewValid_ = false;
     viewportPreviewNeedsRender_ = true;
     sceneStatus_ = std::move(message);
+    retireDraft(Document::Scene);
     syncSavedSceneWatch();
     return true;
 }
 
 void EditorApplication::drawUnsavedSceneModal()
 {
-    const bool conflict = scene_.hasSaveConflict();
-    if (!conflict && (pendingSceneAction_ == PendingSceneAction::None || !scene_.dirty())) {
-        return;
-    }
-    const char* title = conflict ? "Scene Changed on Disk" : "Unsaved Scene Changes";
+    const char* title = "Scene Changed on Disk";
     ImGui::OpenPopup(title);
     if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) { return; }
     if (!sceneSaveError_.empty()) { ImGui::TextWrapped("%s", sceneSaveError_.c_str()); }
-    if (conflict) {
-        ImGui::TextWrapped("Changed on disk: %s", io::pathUtf8(scene_.documentPath()).c_str());
-        ImGui::TextWrapped("%s", scene_.saveConflictDescription().c_str());
-        ImGui::TextUnformatted("Save to a new file, replace the disk version, or discard local changes.");
-        ImGui::SetNextItemWidth(540.0f * mainScale_);
-        inputUtf8Text("##SceneCopyPath", sceneCopyPath_);
-        ImGui::TextDisabled("Saving a copy keeps this document open with its unsaved edits.");
-        ImGui::BeginDisabled(sceneCopyPath_.empty());
-        if (ImGui::Button("Save Copy")) {
-            if (scene_.saveCopy(resolveSceneAssetPath(sceneCopyPath_.c_str()), sceneStatus_)) {
-                cancelPendingSceneAction();
-                ImGui::CloseCurrentPopup();
-            } else {
-                sceneSaveError_ = sceneStatus_;
+    ImGui::TextWrapped("Changed on disk: %s", io::pathUtf8(scene_.documentPath()).c_str());
+    ImGui::TextWrapped("%s", scene_.saveConflictDescription().c_str());
+    ImGui::TextUnformatted("Save to a new file, replace the disk version, or discard local changes.");
+    ImGui::SetNextItemWidth(540.0f * mainScale_);
+    inputUtf8Text("##SceneCopyPath", sceneCopyPath_);
+    ImGui::TextDisabled("Saving a copy keeps this document open with its unsaved edits.");
+    ImGui::BeginDisabled(sceneCopyPath_.empty());
+    if (ImGui::Button("Save Copy")) {
+        if (scene_.saveCopy(resolveSceneAssetPath(sceneCopyPath_.c_str()), sceneStatus_)) {
+            cancelPendingSceneAction();
+            ImGui::CloseCurrentPopup();
+        } else {
+            sceneSaveError_ = sceneStatus_;
+        }
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Replace Disk Version") &&
+        saveScene(scene::SceneDocument::SaveMode::ReplaceConflictingVersion)) {
+        ImGui::CloseCurrentPopup();
+        if (!resumePendingSave_ && !promptedDocuments()) { executePendingSceneAction(); }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Discard Local and Reload") && discardSceneChanges()) {
+        cancelPendingSceneAction();
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        cancelPendingSceneAction();
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
+bool EditorApplication::resolveUnsavedDocuments(bool keepDrafts)
+{
+    const auto action = pendingSceneAction_;
+    const auto replacing = dirtyDocuments() & affectedDocuments(action);
+    if (keepDrafts) {
+        draftError_.clear();
+        // Publish all requested drafts before changing any live document.
+        for (auto document : editor::kDocuments) {
+            if ((replacing & editor::bit(document)) && !writeDraft(document, true)) {
+                documentError_ = draftError_;
+                return false;
             }
         }
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-        if (ImGui::Button("Replace Disk Version") &&
-            saveScene(scene::SceneDocument::SaveMode::ReplaceConflictingVersion)) {
-            ImGui::CloseCurrentPopup();
-            executePendingSceneAction();
+        for (auto document : editor::kDocuments) {
+            if (replacing & editor::bit(document)) { retireDraft(document, true); }
         }
-        ImGui::SameLine();
-        if (ImGui::Button("Discard Local and Reload") && discardSceneChanges()) {
-            cancelPendingSceneAction();
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Cancel")) {
-            cancelPendingSceneAction();
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::EndPopup();
-        return;
     }
-    ImGui::TextWrapped(
-        "Save changes to %s before continuing?",
-        io::pathUtf8(scene_.documentPath()).c_str());
+    if (action != PendingSceneAction::Exit) {
+        if ((replacing & editor::bit(Document::Scene)) && !discardSceneChanges()) {
+            documentError_ = sceneSaveError_;
+            return false;
+        }
+        if (action == PendingSceneAction::CloseMaterial) {
+            for (auto document : {Document::MaterialGraph, Document::MaterialSource}) {
+                if (replacing & editor::bit(document)) {
+                    materialGraphEditor_.discard(document == Document::MaterialSource);
+                    retireDraft(document);
+                }
+            }
+        }
+        if (action == PendingSceneAction::CloseRender || action == PendingSceneAction::ChangeRenderPath) {
+            renderHistory_.reset(renderHistory_.saved());
+            restoreRenderGraph();
+            retireDraft(Document::RenderGraph);
+        }
+        // File loads replace their buffers only after parsing succeeds.
+    }
+    executePendingSceneAction();
+    return true;
+}
+
+void EditorApplication::drawDocumentModal()
+{
+    const auto pending = promptedDocuments();
+    if (!pending) { executePendingSceneAction(); return; }
+    const auto replacing = pending & affectedDocuments(pendingSceneAction_);
+    const bool sceneOnly = pending == editor::bit(Document::Scene);
+    const bool multiple = (pending & (pending - 1)) != 0;
+    const bool saveOnly = pendingSceneAction_ == PendingSceneAction::SaveAll;
+    const char* title = sceneOnly ? "Unsaved Scene Changes" : "Unsaved Documents";
+    ImGui::OpenPopup(title);
+    if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) { return; }
+    ImGui::TextUnformatted(saveOnly ? "Some changes could not be saved." : "Save changes before continuing?");
+    if (!documentError_.empty()) { ImGui::TextWrapped("%s", documentError_.c_str()); }
+    ImGui::Separator();
+    for (auto document : editor::kDocuments) {
+        if (!(pending & editor::bit(document))) { continue; }
+        ImGui::PushID(static_cast<int>(document));
+        if (multiple) {
+            if (ImGui::SmallButton("Save")) {
+                saveDocument(document);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+        }
+        ImGui::Text("%s%s", editor::documentName(document),
+            replacing & editor::bit(document) ? "" : " (stays open)");
+        ImGui::PushTextWrapPos(560.0f * mainScale_);
+        ImGui::TextDisabled("%s", io::pathUtf8(documentPath(document)).c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::PopID();
+    }
     ImGui::Spacing();
-    if (ImGui::Button("Save", ImVec2(100.0f * mainScale_, 0.0f))) {
-        if (saveScene()) {
-            ImGui::CloseCurrentPopup();
-            executePendingSceneAction();
-        } else if (scene_.hasSaveConflict()) {
-            ImGui::CloseCurrentPopup();
+    if (ImGui::Button(multiple ? "Save All" : "Save")) {
+        savePendingDocuments();
+        ImGui::CloseCurrentPopup();
+    }
+    if (!saveOnly) {
+        ImGui::SameLine();
+        if (replacing) {
+            if (ImGui::Button((replacing & (replacing - 1)) ? "Keep Drafts" : "Keep Draft") &&
+                resolveUnsavedDocuments(true)) { ImGui::CloseCurrentPopup(); }
+            ImGui::SameLine();
         }
+        const char* discard = !replacing ? "Continue" : replacing != pending ? "Discard Replaced Only" :
+            multiple ? "Discard All" : "Discard";
+        if (ImGui::Button(discard) && resolveUnsavedDocuments(false)) { ImGui::CloseCurrentPopup(); }
     }
     ImGui::SameLine();
-    if (ImGui::Button("Discard", ImVec2(100.0f * mainScale_, 0.0f))) {
-        if (pendingSceneAction_ == PendingSceneAction::Exit) {
-            ImGui::CloseCurrentPopup();
-            executePendingSceneAction();
-            ImGui::EndPopup();
-            return;
-        }
-        if (discardSceneChanges()) {
-            ImGui::CloseCurrentPopup();
-            executePendingSceneAction();
-        }
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Cancel", ImVec2(100.0f * mainScale_, 0.0f))) {
+    if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
         cancelPendingSceneAction();
         ImGui::CloseCurrentPopup();
     }
@@ -1760,14 +2263,15 @@ void EditorApplication::applyBuiltInSample(render::RenderSampleLoadResult&& samp
     initializeLookDevRenderPath();
     viewportCompileFailed_ = false;
     initializeViewportView();
-    graphEditorPositionsInitialized_ = false;
-    selectedGraphNodeId_ = -1;
-    selectedGraphLinkId_ = -1;
+    resetGraphSelection();
+    renderHistory_.reset(renderGraph_);
+    retireDraft(Document::RenderGraph);
     viewportPreviewValid_ = false;
     historyResources_.invalidateAll();
     graphFilePath_ = sample.desc.graphPath;
     graphDocumentPath_ = sample.graphFilePath.lexically_normal();
     graphDocumentText_.reset();
+    graphNewDocument_ = false;
     graphSaveDialog_ = false;
     sceneFilePath_ = sample.desc.scenePath;
     copyToBuffer(renderGraph_.firstOutputName(), graphOutputBuffer_, sizeof(graphOutputBuffer_));
@@ -1809,14 +2313,15 @@ void EditorApplication::applyBuiltInSample(render::RenderSampleLoadResult&& samp
         sample.desc.name);
 }
 
-void EditorApplication::loadBuiltInSample(const char* sampleId)
+void EditorApplication::loadBuiltInSample(const char* sampleId, bool confirmed)
 {
     pendingLookDevPreset_.reset();
     if (gpuDrivenScenesOnly_ && (!sampleId || !render::isGPUDrivenSceneSample(sampleId))) {
         renderGraphStatus_ = "GPUDrivenSample supports only MiniZorah, ZorahFull and Forest.";
         return;
     }
-    if (scene_.dirty()) {
+    finishRenderGraphInput();
+    if (!confirmed && dirtyDocuments()) {
         requestPendingSceneAction(
             PendingSceneAction::LoadSample,
             {},
@@ -1834,6 +2339,7 @@ void EditorApplication::loadBuiltInSample(const char* sampleId)
 
 void EditorApplication::initializeLookDevRenderPath()
 {
+    comparisonHistory_.reset();
     lookDevComparisonGraph_.reset();
     if (!render::supportsLookDevRenderPaths(renderGraph_)) { return; }
     lookDevComparisonGraph_ = renderGraph_;
@@ -1842,11 +2348,18 @@ void EditorApplication::initializeLookDevRenderPath()
         lookDevRenderPath_ = render::LookDevRenderPath::Comparison;
         spdlog::warn("LookDev render path: {}", message);
     }
+    if (isSinglePathPreview()) { comparisonHistory_.emplace(*lookDevComparisonGraph_); }
 }
 
 void EditorApplication::setLookDevRenderPath(render::LookDevRenderPath path)
 {
     if (!lookDevComparisonGraph_ || path == lookDevRenderPath_) { return; }
+    finishRenderGraphInput();
+    if (renderHistory_.dirty()) {
+        pendingRenderPath_ = path;
+        requestPendingSceneAction(PendingSceneAction::ChangeRenderPath);
+        return;
+    }
     auto comparison = *lookDevComparisonGraph_;
     if (lookDevRenderPath_ == render::LookDevRenderPath::Comparison) {
         comparison = renderGraph_;
@@ -1869,6 +2382,9 @@ void EditorApplication::setLookDevRenderPath(render::LookDevRenderPath path)
         renderGraphStatus_ = message;
         return;
     }
+    // A single-branch export has its own saved state. Preserve the complete
+    // document's save point and undo stack while that preview is active.
+    if (!isSinglePathPreview()) { comparisonHistory_.emplace(std::move(renderHistory_)); }
     lookDevComparisonGraph_ = std::move(comparison);
     lookDevRenderPath_ = path;
     pendingVisibilityPreviewNodeId_ = 0;
@@ -1876,9 +2392,15 @@ void EditorApplication::setLookDevRenderPath(render::LookDevRenderPath path)
     visibilityPreviewReturnOutput_.clear();
     viewportCompileFailed_ = false;
     viewportPreviewValid_ = false;
-    graphEditorPositionsInitialized_ = false;
-    selectedGraphNodeId_ = -1;
-    selectedGraphLinkId_ = -1;
+    resetGraphSelection();
+    if (isSinglePathPreview()) {
+        renderHistory_.reset(renderGraph_);
+    } else {
+        renderHistory_ = std::move(*comparisonHistory_);
+        comparisonHistory_.reset();
+        recordRenderGraphEdit();
+    }
+    retireDraft(Document::RenderGraph);
     historyResources_.invalidateAll();
     copyToBuffer(renderGraph_.firstOutputName(), graphOutputBuffer_, sizeof(graphOutputBuffer_));
     setActivePreviewOutput(renderGraph_.presentationOutputName());
@@ -1910,12 +2432,18 @@ bool EditorApplication::isSinglePathPreview() const
     return lookDevComparisonGraph_ && lookDevRenderPath_ != render::LookDevRenderPath::Comparison;
 }
 
-void EditorApplication::saveRenderGraph(bool saveAs)
+void EditorApplication::saveRenderGraph(bool saveAs, bool useInput)
 {
-    const auto path = resolveGraphAssetPath(graphFilePath_.c_str()).lexically_normal();
+    finishRenderGraphInput();
+    recordRenderGraphEdit();
+    auto path = graphDocumentPath_;
+    if (useInput) {
+        path = graphFilePath_.empty() ? std::filesystem::path{} :
+            resolveGraphAssetPath(graphFilePath_.c_str()).lexically_normal();
+    }
     const bool sameDocument = path == graphDocumentPath_;
     renderGraphStatus_.clear();
-    if (!saveAs && !graphFilePath_.empty() && (!sameDocument || (graphDocumentText_ && !isSinglePathPreview()))) {
+    if (!saveAs && !path.empty() && (!sameDocument || graphNewDocument_ || (graphDocumentText_ && !isSinglePathPreview()))) {
         if (writeRenderGraph(path, false)) { return; }
         // Even File > Save must surface failures when the graph panel is closed.
     }
@@ -1924,7 +2452,7 @@ void EditorApplication::saveRenderGraph(bool saveAs)
     // also discarded part of its source graph. Neither is an editable target.
     const char* suffix = !isSinglePathPreview() ? "-copy" :
         lookDevRenderPath_ == render::LookDevRenderPath::DeferredOnly ? "-deferred" : "-pathtrace";
-    const auto local = std::filesystem::path(PROJECT_SOURCE_DIR) / ".metallic-local" / "graphs";
+    const auto local = localDocumentDirectory() / "graphs";
     graphCopyPath_ = displayPathForProperty(suggestDocumentCopy(
         local / graphDocumentPath_.filename(), suffix, ".metallic_graph.json"));
     graphSaveDialog_ = true;
@@ -1935,12 +2463,16 @@ bool EditorApplication::writeRenderGraph(const std::filesystem::path& path, bool
     // Only the complete, explicitly opened version can update its own file.
     // A typed alternate path, an export and Save As are always create-only.
     const bool newFile = saveAs || isSinglePathPreview() || !graphDocumentText_ || path != graphDocumentPath_;
-    if (newFile && path == graphDocumentPath_) {
+    if (newFile && !graphNewDocument_ && path == graphDocumentPath_) {
         renderGraphStatus_ = "Choose a different filename to keep the source graph.";
         return false;
     }
     if (newFile && !isRenderGraphFilePath(path)) {
         renderGraphStatus_ = "Choose a .metallic_graph.json filename.";
+        return false;
+    }
+    if (!renderGraph_.validate(renderGraphStatus_)) {
+        renderGraphStatus_ += " Finish wiring the graph or keep it as a draft.";
         return false;
     }
     auto graph = renderGraph_;
@@ -1958,8 +2490,12 @@ bool EditorApplication::writeRenderGraph(const std::filesystem::path& path, bool
     } else if (newFile) {
         graphDocumentPath_ = path;
         graphDocumentText_ = std::move(copy);
+        graphNewDocument_ = false;
     }
     graphFilePath_ = displayPathForProperty(graphDocumentPath_);
+    recordRenderGraphEdit();
+    renderHistory_.markSaved();
+    retireDraft(Document::RenderGraph);
     return true;
 }
 
@@ -1970,7 +2506,7 @@ void EditorApplication::drawSaveRenderGraphModal()
     if (!ImGui::BeginPopupModal("Save Render Graph As", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) { return; }
     ImGui::TextUnformatted(isSinglePathPreview()
         ? "Export the active branch only. The comparison graph stays open."
-        : graphDocumentText_ ? "Save to a new file and edit the copy."
+        : (graphDocumentText_ || graphNewDocument_) ? "Save to a new file and edit the copy."
                              : "The built-in template is shared. Save a local copy to edit it.");
     ImGui::TextWrapped("Source: %s", io::pathUtf8(graphDocumentPath_).c_str());
     ImGui::TextDisabled("Runtime overrides are not saved.");
@@ -1986,20 +2522,22 @@ void EditorApplication::drawSaveRenderGraphModal()
     }
     ImGui::EndDisabled();
     ImGui::SameLine();
-    if (ImGui::Button("Cancel")) {
+    if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
         graphSaveDialog_ = false;
+        cancelPendingSceneAction();
         ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();
 }
 
-void EditorApplication::loadRenderGraph()
+void EditorApplication::loadRenderGraph(bool confirmed)
 {
     if (gpuDrivenScenesOnly_) {
         renderGraphStatus_ = "Select MiniZorah, ZorahFull or Forest to load its render graph.";
         return;
     }
-    if (scene_.dirty()) {
+    finishRenderGraphInput();
+    if (!confirmed && dirtyDocuments()) {
         requestPendingSceneAction(
             PendingSceneAction::LoadRenderGraph,
             resolveGraphAssetPath(graphFilePath_.c_str()));
@@ -2026,6 +2564,7 @@ void EditorApplication::loadRenderGraph()
     }
     samplePipelineCache_.reset();
     graphDocumentPath_ = path;
+    graphNewDocument_ = false;
     graphSaveDialog_ = false;
     std::error_code ec;
     const auto templates = std::filesystem::path(PROJECT_SOURCE_DIR) / "Pipelines" / "Samples";
@@ -2035,9 +2574,9 @@ void EditorApplication::loadRenderGraph()
     initializeLookDevRenderPath();
     viewportCompileFailed_ = false;
     initializeViewportView();
-    graphEditorPositionsInitialized_ = false;
-    selectedGraphNodeId_ = -1;
-    selectedGraphLinkId_ = -1;
+    resetGraphSelection();
+    renderHistory_.reset(renderGraph_);
+    retireDraft(Document::RenderGraph);
     viewportPreviewValid_ = false;
     historyResources_.invalidateAll();
     copyToBuffer(renderGraph_.firstOutputName(), graphOutputBuffer_, sizeof(graphOutputBuffer_));
@@ -2621,7 +3160,7 @@ void EditorApplication::loadScene(bool fromSample)
         }
         // Switch the entire preset so Full receives its own camera, compact
         // attribute upload and root-page/CLAS budgets, not Mini's old settings.
-        loadBuiltInSample(id);
+        loadBuiltInSample(id, true);
         return;
     }
     StartupLogScope scope(std::string("Editor scene load '") + sceneFilePath_ + "'");
@@ -2812,6 +3351,7 @@ void EditorApplication::pollSceneLoad()
 
 void EditorApplication::cancelSceneLoad()
 {
+    recoveringScene_ = false;
     reloadingPresetPath_.reset();
     pendingCharacterWatch_.reset();
     if (pendingSceneLoad_.valid() && !pendingSceneLoad_.complete()) {
@@ -2829,7 +3369,10 @@ void EditorApplication::cancelSceneLoad()
     pendingSceneLoadPath_.clear();
     pendingSceneStreamAssetPath_.clear();
     if (pendingSceneAction_ == PendingSceneAction::CommitLoadedScene) {
+        // Saving the scene can supersede the staged reload. Its conflict
+        // dialog must not resume a save after that request is gone.
         pendingSceneAction_ = PendingSceneAction::None;
+        resumePendingSave_ = false;
     }
 }
 
@@ -2862,6 +3405,7 @@ void EditorApplication::commitLoadedScene(std::unique_ptr<scene::SceneDocument> 
         graphExecutor_->acceptSceneResourcePreparation();
     }
     historyResources_.invalidateAll();
+    retireDraft(Document::Scene);
     scene_ = std::move(*loadedScene);
     const bool characterRefresh = reloadingPresetPath_.has_value();
     reloadingPresetPath_.reset();
@@ -2987,7 +3531,16 @@ void EditorApplication::commitLoadedScene(std::unique_ptr<scene::SceneDocument> 
     const auto& sourcePath = scene_.sourcePath();
     const auto& scenePath = openedPath.empty() ? sourcePath : openedPath;
     sceneFilePath_ = displayPathForProperty(scenePath);
-    addRecentScenePath(scenePath);
+    if (recoveringScene_) {
+        const auto copy = suggestDocumentCopy(localDocumentDirectory() / "recovered" /
+            io::pathFromUtf8(editor::draftSourceName(Document::Scene, scenePath)), "", editor::documentExtension(Document::Scene));
+        scene_.editAsNewDocument(copy);
+        sceneNonTransformDirty_ = true;
+        sceneFilePath_ = displayPathForProperty(copy);
+        recoveringScene_ = false;
+    } else {
+        addRecentScenePath(scenePath);
+    }
     // A same-path reload still replaces the runtime scene identity and may change
     // resident geometry. Force the preview passes to compile against the new scene
     // even when no RenderGraph property needs to change.

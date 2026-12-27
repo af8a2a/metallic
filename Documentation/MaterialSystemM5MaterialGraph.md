@@ -38,7 +38,7 @@ The built-in registered `"OrenNayar"` closure implements the Fujii (2012) improv
 ### Multi-Material Apply and Atomic Undo
 
 - Runtime helper (`Source/Runtime/Material/MaterialGraph.h`): `applyCompiledMaterialToScene(document, materialIndices, compiled, transaction, error)` validates every target index, lit-Surface compatibility, and the scene-wide 64-program budget before mutating `SceneDocument`. On failure, zero materials change and `error` pinpoints `Material[index] '<name>'`. On success, `undoMaterialBatchApply` / `redoMaterialBatchApply` restore or re-apply all N materials atomically.
-- Editor integration (`Source/Editor/EditorMaterialGraph.cpp`, `EditorApplicationScene.cpp`): Selecting a mesh or scene object with N materials enables `Apply to selected materials` and records a single `MaterialBatchEditValue` command so one `Ctrl+Z` rolls back all N materials atomically.
+- Applying a graph to several selected materials records one `MaterialBatchEditValue` in the scene history. Use `Edit → Undo Scene Edit` or focus the viewport and press `Ctrl+Z` to revert the batch. Inside Material Graph, `Ctrl+Z` and `Ctrl+S` target the graph or its SDK text according to the active mode. Each buffer has an independent history and save point.
 
 ### `MetallicMaterialCompile` Multi-Material Scene Batch Export
 

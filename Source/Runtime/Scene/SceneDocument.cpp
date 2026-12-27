@@ -2030,7 +2030,7 @@ bool SceneDocument::setObjectLocalMatrix(SceneEntity object, const float4x4& loc
         !Scene::setObjectLocalMatrix(object, localMatrix)) {
         return false;
     }
-    dirty_ = true;
+    setDirty(true);
     return true;
 }
 
@@ -2043,7 +2043,7 @@ bool SceneDocument::setObjectWorldMatrix(SceneEntity object, const float4x4& wor
         }
         placement->worldX = surface->position.x;
         placement->worldZ = surface->position.z;
-        dirty_ = true;
+        setDirty(true);
         return true;
     }
     const ConstSceneObject sceneObject = sceneGraph().object(object);
@@ -2051,7 +2051,7 @@ bool SceneDocument::setObjectWorldMatrix(SceneEntity object, const float4x4& wor
         !Scene::setObjectWorldMatrix(object, worldMatrix)) {
         return false;
     }
-    dirty_ = true;
+    setDirty(true);
     return true;
 }
 
@@ -2106,7 +2106,7 @@ std::optional<uint64_t> SceneDocument::addTerrainPlacement(TerrainPlacementKind 
         return std::nullopt;
     }
     terrainPlacements_.push_back(placement);
-    dirty_ = true;
+    setDirty(true);
     return placement.id;
 }
 
@@ -2123,42 +2123,42 @@ bool SceneDocument::setTerrainPlacementEnabled(uint64_t id, bool enabled, std::s
         return false;
     }
     found->enabled = enabled;
-    dirty_ = true;
+    setDirty(true);
     return true;
 }
 
 bool SceneDocument::setRenderNodeLocalTransform(int32_t renderNodeIndex, const float4x4& localTransform)
 {
     if (!Scene::setRenderNodeLocalTransform(renderNodeIndex, localTransform)) { return false; }
-    dirty_ = true;
+    setDirty(true);
     return true;
 }
 
 bool SceneDocument::setRenderNodeWorldTransform(int32_t renderNodeIndex, const float4x4& worldTransform)
 {
     if (!Scene::setRenderNodeWorldTransform(renderNodeIndex, worldTransform)) { return false; }
-    dirty_ = true;
+    setDirty(true);
     return true;
 }
 
 bool SceneDocument::setRenderNodeLocalOffset(int32_t renderNodeIndex, const float3& localOffset)
 {
     if (!Scene::setRenderNodeLocalOffset(renderNodeIndex, localOffset)) { return false; }
-    dirty_ = true;
+    setDirty(true);
     return true;
 }
 
 bool SceneDocument::setRenderNodeWorldPosition(int32_t renderNodeIndex, const float3& worldPosition)
 {
     if (!Scene::setRenderNodeWorldPosition(renderNodeIndex, worldPosition)) { return false; }
-    dirty_ = true;
+    setDirty(true);
     return true;
 }
 
 bool SceneDocument::setMaterialProperties(int32_t materialIndex, const RenderMaterial& properties)
 {
     if (!Scene::setMaterialProperties(materialIndex, properties)) { return false; }
-    dirty_ = true;
+    setDirty(true);
     return true;
 }
 
@@ -2166,7 +2166,7 @@ bool SceneDocument::setDecal(RenderDecal decal, const std::filesystem::path& bas
     const std::filesystem::path& roughnessFile)
 {
     if (!Scene::setDecal(decal, baseColorFile, roughnessFile)) { return false; }
-    dirty_ = true;
+    setDirty(true);
     return true;
 }
 
@@ -2174,56 +2174,56 @@ bool SceneDocument::removeDecal(uint32_t id)
 {
     if (!Scene::removeDecal(id)) { return false; }
     decalPresentations_.erase(id);
-    dirty_ = true;
+    setDirty(true);
     return true;
 }
 
 bool SceneDocument::setGroomInstance(GroomInstance instance)
 {
     if (!Scene::setGroomInstance(std::move(instance))) { return false; }
-    dirty_ = true;
+    setDirty(true);
     return true;
 }
 
 bool SceneDocument::removeGroomInstance(uint32_t id)
 {
     if (!Scene::removeGroomInstance(id)) { return false; }
-    dirty_ = true;
+    setDirty(true);
     return true;
 }
 
 bool SceneDocument::setGroomInstanceTransform(uint32_t id, const float4x4& localTransform)
 {
     if (!Scene::setGroomInstanceTransform(id, localTransform)) { return false; }
-    dirty_ = true;
+    setDirty(true);
     return true;
 }
 
 bool SceneDocument::setGroomInstanceVisible(uint32_t id, bool visible)
 {
     if (!Scene::setGroomInstanceVisible(id, visible)) { return false; }
-    dirty_ = true;
+    setDirty(true);
     return true;
 }
 
 bool SceneDocument::setShellFurInstance(ShellFurInstance instance)
 {
     if (!Scene::setShellFurInstance(std::move(instance))) { return false; }
-    dirty_ = true;
+    setDirty(true);
     return true;
 }
 
 bool SceneDocument::removeShellFurInstance(uint32_t id)
 {
     if (!Scene::removeShellFurInstance(id)) { return false; }
-    dirty_ = true;
+    setDirty(true);
     return true;
 }
 
 bool SceneDocument::setShellFurInstanceVisible(uint32_t id, bool visible)
 {
     if (!Scene::setShellFurInstanceVisible(id, visible)) { return false; }
-    dirty_ = true;
+    setDirty(true);
     return true;
 }
 
@@ -2292,7 +2292,7 @@ bool SceneDocument::setMaterialAsset(int32_t materialIndex, std::string_view uri
     if (!library.resolve(uri, instance, error) ||
         !applyMaterialInstance(materialIndex, instance, library, importedMaterials_[materialIndex], error, replaceOwned)) { return false; }
     materialAssets_[materialIndex] = {std::string(uri), library.root(), materials()[materialIndex], !instance.definition.surfaceProgram.empty()};
-    dirty_ = true;
+    setDirty(true);
     return true;
 }
 
@@ -2334,7 +2334,7 @@ bool SceneDocument::reloadMaterialAsset(int32_t materialIndex, std::string& erro
     auto edited = materials()[materialIndex];
     if (!parseMaterialProperties(overrides, edited, error)) { return false; }
     (void)Scene::setMaterialProperties(materialIndex, edited);
-    dirty_ = true;
+    setDirty(true);
     return true;
 }
 
@@ -2347,7 +2347,7 @@ bool SceneDocument::setObjectCameraProperties(
         !Scene::setObjectCameraProperties(object, properties)) {
         return false;
     }
-    dirty_ = true;
+    setDirty(true);
     return true;
 }
 
@@ -2369,7 +2369,7 @@ bool SceneDocument::setObjectLightProperties(
         return false;
     }
     if (native != lighting_->lights.end()) { native->properties = properties; }
-    dirty_ = true;
+    setDirty(true);
     return true;
 }
 
@@ -2380,7 +2380,7 @@ bool SceneDocument::setSourceMountMatrix(
     if (!Scene::setSourceMountMatrix(sourceId, mountMatrix)) {
         return false;
     }
-    dirty_ = true;
+    setDirty(true);
     return true;
 }
 
@@ -2389,7 +2389,7 @@ bool SceneDocument::setSourceEnabled(std::string_view sourceId, bool enabled)
     if (!Scene::setSourceEnabled(sourceId, enabled)) {
         return false;
     }
-    dirty_ = true;
+    setDirty(true);
     return true;
 }
 
@@ -2407,7 +2407,7 @@ bool SceneDocument::setEnvironment(EnvironmentSettings environment)
     environment_ = std::move(environment);
     ++environmentLightingRevision_;
     hasEnvironmentSettings_ = true;
-    dirty_ = true;
+    setDirty(true);
     return true;
 }
 
@@ -2439,7 +2439,7 @@ bool SceneDocument::setWorldEnvironment(environment::WorldEnvironment environmen
     (*worldEnvironment_) = std::move(environment);
     pruneWorldItemPresentations();
     ++environmentLightingRevision_;
-    dirty_ = true;
+    setDirty(true);
     return true;
 }
 
@@ -2499,7 +2499,7 @@ bool SceneDocument::setLighting(LightingSettings lighting)
     (*lighting_) = std::move(lighting);
     pruneWorldItemPresentations();
     ++environmentLightingRevision_;
-    dirty_ = true;
+    setDirty(true);
     return true;
 }
 

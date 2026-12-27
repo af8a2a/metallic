@@ -29,6 +29,10 @@ struct RenderGraphOutput {
     std::string fieldName;
 };
 
+// Drafts may be between wiring operations. Runtime loading and execution
+// always require the complete graph contract.
+enum class RenderGraphLoadMode { Executable, Draft };
+
 class RenderGraph {
 public:
     RenderGraph();
@@ -90,10 +94,12 @@ private:
     uint32_t nextEdgeId_ = 1;
     bool dirty_ = true;
 
+    bool validateForLoad(std::string& log, RenderGraphLoadMode mode) const;
     friend bool deserializeRenderGraphFromString(
         const std::string& text,
         RenderGraph& outGraph,
-        std::string& outMessage);
+        std::string& outMessage,
+        RenderGraphLoadMode mode);
 };
 
 bool splitRenderGraphFieldName(
@@ -106,7 +112,8 @@ std::string serializeRenderGraphToString(const RenderGraph& graph);
 bool deserializeRenderGraphFromString(
     const std::string& text,
     RenderGraph& outGraph,
-    std::string& outMessage);
+    std::string& outMessage,
+    RenderGraphLoadMode mode = RenderGraphLoadMode::Executable);
 // Editors pass the exact text returned by load. An empty version means
 // create-only. Exporters that own their destination may omit the version.
 bool saveRenderGraphToFile(

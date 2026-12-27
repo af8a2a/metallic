@@ -1040,6 +1040,11 @@ int EditorApplication::run(
             shutdown();
             return passed ? 0 : 1;
         }
+        if (environmentFlagEnabled("METALLIC_SMOKE_TEST_DOCUMENTS")) {
+            const bool passed = runDocumentSmokeTest();
+            shutdown();
+            return passed ? 0 : 1;
+        }
         if (environmentFlagEnabled("METALLIC_SMOKE_TEST_MATERIAL_GRAPH")) {
             const bool passed = runMaterialGraphSmokeTest();
             shutdown();
@@ -2384,6 +2389,7 @@ bool EditorApplication::renderFrame()
     {
         auto profileScope = profiler_.editorScope("Panels");
         drawPanels();
+        if (!smokeTest_) { updateDrafts(); }
     }
     if (smokeTest_ && !viewportPreviewValid_) {
         spdlog::error("Smoke test did not produce a valid viewport preview: {}", renderGraphStatus_);
@@ -2456,6 +2462,83 @@ void EditorApplication::setupDefaultDockLayout()
     ImGui::DockBuilderFinish(dockspaceId);
 }
 
+bool EditorApplication::canStepDocument(Document document, bool redo) const
+{
+    const auto available = [redo](const auto& history) {
+        return redo ? history.canRedo() : history.canUndo();
+    };
+    switch (document) {
+    case Document::Scene: return redo ? transformCommandCursor_ < transformCommands_.size() : transformCommandCursor_ > 0;
+    case Document::MaterialGraph: return available(materialGraphEditor_.graphHistory_);
+    case Document::MaterialSource: return available(materialGraphEditor_.sourceHistory_);
+    case Document::RenderGraph: return available(renderHistory_);
+    }
+    return false;
+}
+
+void EditorApplication::stepDocument(Document document, bool redo)
+{
+    switch (document) {
+    case Document::Scene:
+        if (redo) { redoTransform(); }
+        else { undoTransform(); }
+        break;
+    case Document::MaterialGraph:
+    case Document::MaterialSource:
+        materialGraphEditor_.step(document == Document::MaterialSource, redo);
+        break;
+    case Document::RenderGraph:
+        if (renderHistory_.step(redo)) { restoreRenderGraph(); }
+        break;
+    }
+}
+
+void EditorApplication::routeDocumentShortcuts()
+{
+    if (documentPromptOpen()) { return; }
+    const auto& g = *ImGui::GetCurrentContext();
+    if (renderGraphInput_ && renderGraphInput_->item != g.ActiveId) { finishRenderGraphInput(); }
+    const auto inWindow = [&](const char* name) {
+        auto* window = ImGui::FindWindowByName(name);
+        return window && ImGui::IsWindowChildOf(g.NavWindow, window, true, false);
+    };
+    // A menu temporarily owns keyboard focus. Remember the invoking document
+    // across that transition, including children in detached platform windows.
+    if (g.NavWindow && g.NavWindow != ImGui::GetCurrentWindow() &&
+        !(g.NavWindow->Flags & (ImGuiWindowFlags_Popup | ImGuiWindowFlags_Tooltip))) {
+        if (materialGraphEditor_.open && inWindow("Material Graph")) {
+            focusedDocument_ = materialGraphEditor_.textMode_ ? Document::MaterialSource : Document::MaterialGraph;
+        } else if (renderGraphEditorOpen_ && inWindow("Render Graph Editor")) {
+            focusedDocument_ = Document::RenderGraph;
+        } else {
+            focusedDocument_ = Document::Scene;
+        }
+    }
+    const bool sdk = focusedDocument_ == Document::MaterialSource && g.ActiveId &&
+        g.ActiveId == materialGraphEditor_.sourceInputId_;
+    const bool saveGraphField = renderGraphInput_ && focusedDocument_ == Document::RenderGraph &&
+        (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_S) ||
+            ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_S));
+    if (ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup) ||
+        (!sdk && !saveGraphField && (ImGui::GetInputTextState(g.ActiveId) || g.IO.WantTextInput)) ||
+        gizmoWasUsing_ || inspectorTransformEditing_ || inspectorPropertyEditing_ || ImGuizmo::IsUsingAny()) { return; }
+
+    if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_S)) {
+        requestPendingSceneAction(PendingSceneAction::SaveAll);
+    } else if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_S)) {
+        saveDocument(focusedDocument_);
+    } else if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Z)) {
+        stepDocument(focusedDocument_, false);
+    } else if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Y) ||
+        ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_Z)) {
+        stepDocument(focusedDocument_, true);
+    } else if (!sdk && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_O)) {
+        chooseEnvironmentFile();
+    } else if (!sdk && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_O)) {
+        chooseSceneFile();
+    }
+}
+
 void EditorApplication::drawDockspace()
 {
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
@@ -2483,24 +2566,7 @@ void EditorApplication::drawDockspace()
     setupDefaultDockLayout();
     ImGui::DockSpace(dockspaceId, ImVec2(0.0f, 0.0f), ImGuiDockNodeFlags_PassthruCentralNode);
 
-    if (!documentPromptOpen() && !ImGui::GetIO().WantTextInput) {
-        const bool transformEditing = gizmoWasUsing_ || inspectorTransformEditing_ ||
-            inspectorPropertyEditing_ ||
-            ImGuizmo::IsUsingAny();
-        if (!transformEditing) {
-            if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_S)) {
-                saveScene();
-            } else if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Z)) {
-                undoTransform();
-            } else if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Y)) {
-                redoTransform();
-            } else if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_O)) {
-                chooseEnvironmentFile();
-            } else if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_O)) {
-                chooseSceneFile();
-            }
-        }
-    }
+    routeDocumentShortcuts();
 
     if (!documentPromptOpen()) {
         pollSceneLoad();
@@ -2527,8 +2593,23 @@ void EditorApplication::drawDockspace()
             if (!gpuDrivenScenesOnly_ && ImGui::MenuItem("Load Render Graph")) {
                 loadRenderGraph();
             }
-            if (ImGui::MenuItem("Save Render Graph")) {
-                saveRenderGraph();
+            ImGui::Separator();
+            const auto dirty = dirtyDocuments();
+            for (auto document : editor::kDocuments) {
+                if (document == Document::MaterialGraph || document == Document::MaterialSource) {
+                    if (!materialGraphEditor_.open && !(dirty & editor::bit(document))) { continue; }
+                }
+                const auto label = std::string("Save ") + editor::documentName(document) +
+                    (dirty & editor::bit(document) ? " *" : "");
+                if (ImGui::MenuItem(label.c_str(), focusedDocument_ == document ? "Ctrl+S" : nullptr,
+                        false, document != Document::Scene || scene_.valid())) { saveDocument(document); }
+            }
+            if (ImGui::MenuItem("Save All", "Ctrl+Shift+S", false, dirty != 0)) {
+                requestPendingSceneAction(PendingSceneAction::SaveAll);
+            }
+            if (ImGui::MenuItem("Recover Drafts...")) {
+                refreshRecoveryList();
+                recoveryDialog_ = true;
             }
             if (ImGui::MenuItem("Save Render Graph As...")) {
                 saveRenderGraph(true);
@@ -2536,9 +2617,6 @@ void EditorApplication::drawDockspace()
             ImGui::Separator();
             if (ImGui::MenuItem("Open Scene...", "Ctrl+O")) {
                 chooseSceneFile();
-            }
-            if (ImGui::MenuItem("Save Scene", "Ctrl+S", false, scene_.valid())) {
-                saveScene();
             }
             if (ImGui::MenuItem("Load Environment...", "Ctrl+Shift+O")) {
                 chooseEnvironmentFile();
@@ -2665,7 +2743,10 @@ void EditorApplication::drawDockspace()
             }
             ImGui::SetItemTooltip("Save the window and docking layout to imgui.ini while enabled.");
             ImGui::Separator();
-            ImGui::MenuItem("Material Graph", nullptr, &materialGraphEditor_.open);
+            if (ImGui::MenuItem("Material Graph", nullptr, materialGraphEditor_.open)) {
+                if (materialGraphEditor_.open) { requestPendingSceneAction(PendingSceneAction::CloseMaterial); }
+                else { materialGraphEditor_.open = true; }
+            }
             if (ImGui::MenuItem("Open Render Graph Editor")) {
                 renderGraphEditorOpen_ = true;
             }
@@ -2690,15 +2771,19 @@ void EditorApplication::drawDockspace()
         }
 
         if (ImGui::BeginMenu("Edit")) {
-            if (ImGui::MenuItem("Undo Scene Edit", "Ctrl+Z", false, transformCommandCursor_ > 0)) {
-                undoTransform();
-            }
-            if (ImGui::MenuItem(
-                    "Redo Scene Edit",
-                    "Ctrl+Y",
-                    false,
-                    transformCommandCursor_ < transformCommands_.size())) {
-                redoTransform();
+            const auto name = focusedDocument_ == Document::Scene ? "Scene Edit" : editor::documentName(focusedDocument_);
+            if (ImGui::MenuItem((std::string("Undo ") + name).c_str(), "Ctrl+Z", false,
+                    canStepDocument(focusedDocument_, false))) { stepDocument(focusedDocument_, false); }
+            if (ImGui::MenuItem((std::string("Redo ") + name).c_str(), "Ctrl+Y", false,
+                    canStepDocument(focusedDocument_, true))) { stepDocument(focusedDocument_, true); }
+            if (focusedDocument_ != Document::Scene) {
+                ImGui::Separator();
+                if (ImGui::MenuItem("Undo Scene Edit", nullptr, false, canStepDocument(Document::Scene, false))) {
+                    undoTransform();
+                }
+                if (ImGui::MenuItem("Redo Scene Edit", nullptr, false, canStepDocument(Document::Scene, true))) {
+                    redoTransform();
+                }
             }
             if (ImGui::MenuItem("Align Selection to View", ImGui::GetKeyChordName(kAlignSelectionToViewShortcut),
                     false, canAlignSelectedObjectToView())) {
@@ -2711,12 +2796,24 @@ void EditorApplication::drawDockspace()
             renderGraphEditorOpen_ = true;
         }
         if (ImGui::Button("Material Graph")) { materialGraphEditor_.open = true; }
+        if (!recoveries_.empty() && ImGui::Button("Recover drafts...")) {
+            refreshRecoveryList();
+            recoveryDialog_ = true;
+        }
+        if (!draftError_.empty()) {
+            ImGui::TextColored({1, .65f, .25f, 1}, "Draft error");
+            ImGui::SetItemTooltip("%s", draftError_.c_str());
+        }
 
         ImGui::EndMenuBar();
     }
 
-    drawUnsavedSceneModal();
-    drawSaveRenderGraphModal();
+    if (graphSaveDialog_) { drawSaveRenderGraphModal(); }
+    else if (materialSaveDialog_) { drawMaterialSaveModal(); }
+    else if (recoveryDialog_) { drawRecoveryModal(); }
+    else if (scene_.hasSaveConflict()) { drawUnsavedSceneModal(); }
+    else if (resumePendingSave_) { savePendingDocuments(); }
+    else if (pendingSceneAction_ != PendingSceneAction::None) { drawDocumentModal(); }
 
     ImGui::End();
 }

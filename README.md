@@ -197,7 +197,11 @@ python Tools/FetchOrangeTabby.py
 #### LookDev 拖放与保存
 
 - 可直接拖入 glTF、GLB、`.metallic_scene.json`、`.metallic_graph.json` 或 HDR/EXR 环境贴图。路径支持中文和表情符号。保存提示打开时，请先处理弹窗，再拖入下一个文件。
-- `Ctrl+S` 保存当前场景。开启 `Watch character assets` 后，保存自己的修改不会触发场景重载，仍可撤销和重做。材质图草稿需在材质图窗口点击 `Save graph`。
+- 先点击要编辑的窗口。`Ctrl+S` 保存该文档，`Ctrl+Z` 撤销，`Ctrl+Y` 或 `Ctrl+Shift+Z` 重做。场景、材质图、SDK 文本和渲染图各自保留历史。`File` 和 `Edit` 菜单会标出当前目标。普通输入框保留文本撤销。
+- `Apply to selected materials` 记入场景历史。要撤销整批应用，使用 `Edit → Undo Scene Edit` 或点回视口再按 `Ctrl+Z`。开启 `Watch character assets` 后，保存自己的修改不会触发重载。编译和预览不会清除文档的未保存标记。
+- 视口工具栏里的渲染分辨率保存在渲染图中。即使修改时图窗口处于关闭状态，也可以重新打开渲染图窗口按 `Ctrl+Z` 撤销。相机位置保持不变。
+- `Ctrl+Shift+S` 保存全部已修改的文档。换源、关窗或退出前可逐项保存、保留草稿、放弃或取消。标为 `stays open` 的文档不会被放弃。中途取消另存时，已成功保存的文件保留，其余修改留在编辑器里。
+- 停止编辑约 2 秒后，编辑器会把自动草稿写入 `.metallic-local/drafts/`。正常保存或撤销回保存点会清除本次自动草稿。`Keep Drafts` 会先写入最新修改再继续。重启后用 `File → Recover Drafts...` 逐份恢复，副本保存在 `.metallic-local/recovered/`，重名会加编号。恢复列表按时间倒序排列，确认副本后可手动删除旧草稿。
 - 遇到 `Scene Changed on Disk` 时，`Save Copy` 将修改写入新文件，原窗口仍保留未保存状态。`Cancel` 可继续编辑。确认取舍后，可用 `Replace Disk Version` 覆盖提示中的磁盘版本，或用 `Discard Local and Reload` 放弃本地修改并读取磁盘内容。
 - `File → Save Render Graph` 保存内置模板时会提示另存副本，建议路径位于 `.metallic-local/graphs/`。在 `Deferred Only` 或 `Path Trace Only` 下仅导出当前分支，原对比图保持打开。要保存完整图，请先切回 `Comparison`。仅运行时生效的覆盖项不会写入图文件。
 - `Save Preset` 支持中文名称。要更新已有预设，请先在列表里点 `Load`。如果磁盘版本已变化，可换名保存，或先重新加载。

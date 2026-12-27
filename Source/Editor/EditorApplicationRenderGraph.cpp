@@ -682,6 +682,118 @@ void EditorApplication::drawRenderGraphNode(const render::RenderGraphNode& node)
     ImNodes::EndNode();
 }
 
+namespace {
+
+const auto& graphResolution(const render::RenderGraph& graph)
+{
+    // Older graphs omit the default resolution. Merely opening a comparison
+    // preview can make that default explicit, without changing the document.
+    static const auto defaults = render::RenderView{}.renderResolutionProperties();
+    const auto& view = graph.viewProperties();
+    const auto it = view.find("renderResolution");
+    return it == view.end() ? defaults : *it;
+}
+
+bool sameGraphContent(const render::RenderGraph& a, const render::RenderGraph& b, bool includeLayout)
+{
+    // Runtime overlays, camera motion and the compiler's dirty flag do not
+    // constitute an authored edit. Compare in place on idle editor frames.
+    return a.name() == b.name() && graphResolution(a) == graphResolution(b) &&
+        std::ranges::equal(a.nodes(), b.nodes(), [includeLayout](const auto& x, const auto& y) {
+            return x.id == y.id && x.type == y.type && x.name == y.name &&
+                (!includeLayout || (x.uiX == y.uiX && x.uiY == y.uiY)) && x.properties == y.properties;
+        }) &&
+        std::ranges::equal(a.edges(), b.edges(), [](const auto& x, const auto& y) {
+            return x.id == y.id && x.srcPass == y.srcPass && x.srcField == y.srcField &&
+                x.dstPass == y.dstPass && x.dstField == y.dstField;
+        }) &&
+        std::ranges::equal(a.outputs(), b.outputs(), [](const auto& x, const auto& y) {
+            return x.passName == y.passName && x.fieldName == y.fieldName;
+        });
+}
+
+} // namespace
+
+bool editor::AuthoredGraphEqual::operator()(const render::RenderGraph& a, const render::RenderGraph& b) const
+{
+    return sameGraphContent(a, b, true);
+}
+
+void EditorApplication::finishRenderGraphInput()
+{
+    if (!renderGraphInput_) { return; }
+    const auto edit = *std::exchange(renderGraphInput_, std::nullopt);
+    const auto* node = renderGraph_.findNode(edit.node);
+    if (!node) { return; } // The same interaction can remove the selected node.
+    if (edit.scenePath) {
+        auto properties = node->properties;
+        if (properties.contains("path") && properties["path"] == graphScenePathBuffer_) { return; }
+        properties["path"] = graphScenePathBuffer_;
+        renderGraph_.setNodeProperties(edit.node, std::move(properties));
+        historyResources_.invalidateAll();
+        renderGraphStatus_ = "Updated static scene path";
+    } else {
+        if (graphNodeNameBuffer_ == node->name) { return; }
+        if (!renderGraph_.renameNode(edit.node, graphNodeNameBuffer_)) {
+            graphNodeNameBuffer_ = node->name;
+            renderGraphStatus_ = "Node names must be unique and non-empty.";
+            return;
+        }
+        copyToBuffer(renderGraph_.firstOutputName(), graphOutputBuffer_, sizeof(graphOutputBuffer_));
+    }
+    viewportPreviewValid_ = false;
+    recordRenderGraphEdit();
+}
+
+void EditorApplication::recordRenderGraphEdit(bool editing)
+{
+    renderHistory_.record(renderGraph_, editing);
+}
+
+void EditorApplication::resetGraphSelection()
+{
+    graphEditorPositionsInitialized_ = false;
+    renderGraphInput_.reset();
+    editingGraphNodeId_ = editingGraphScenePathNodeId_ = -1;
+    selectedGraphNodeId_ = selectedGraphLinkId_ = -1;
+}
+
+void EditorApplication::restoreRenderGraph()
+{
+    const auto& snapshot = renderHistory_.current();
+    resetGraphSelection();
+    if (sameGraphContent(renderGraph_, snapshot, false)) {
+        for (const auto& node : snapshot.nodes()) { renderGraph_.setNodePosition(node.id, node.uiX, node.uiY); }
+        return;
+    }
+
+    auto restored = snapshot;
+    auto view = renderGraph_.viewProperties();
+    if (graphResolution(renderGraph_) != graphResolution(snapshot)) {
+        const auto& resolution = graphResolution(snapshot);
+        viewportView_.setRenderResolutionProperties(resolution);
+        view["renderResolution"] = resolution;
+    }
+    restored.setViewProperties(std::move(view));
+    for (const auto& node : snapshot.nodes()) {
+        const auto* current = renderGraph_.findNode(node.id);
+        if (current && current->type == node.type) {
+            restored.setNodeRuntimeProperties(node.id, current->runtimeProperties);
+        }
+    }
+    renderGraph_ = std::move(restored);
+    if (scene_.valid()) { applyLoadedSceneToRenderGraph(scene_.sourcePath()); }
+    renderGraph_.markDirty();
+    pendingVisibilityPreviewNodeId_ = 0;
+    visibilityPreviewOutput_.clear();
+    visibilityPreviewReturnOutput_.clear();
+    viewportCompileFailed_ = false;
+    viewportPreviewValid_ = false;
+    historyResources_.invalidateAll();
+    copyToBuffer(renderGraph_.firstOutputName(), graphOutputBuffer_, sizeof(graphOutputBuffer_));
+    setActivePreviewOutput(renderGraph_.firstOutputName());
+}
+
 void EditorApplication::drawRenderGraphEditorWindow()
 {
     resourceInspectorVisible_ = false;
@@ -703,8 +815,12 @@ void EditorApplication::drawRenderGraphEditorWindow()
         ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(1220.0f * mainScale_, 760.0f * mainScale_), ImGuiCond_FirstUseEver);
 
-    if (!ImGui::Begin("Render Graph Editor", &renderGraphEditorOpen_,
-            ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoTitleBar)) {
+    bool open = true;
+    const bool visible = ImGui::Begin("Render Graph Editor", &open,
+        ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoTitleBar |
+        (renderHistory_.dirty() ? ImGuiWindowFlags_UnsavedDocument : 0));
+    if (!open && !documentPromptOpen()) { requestPendingSceneAction(PendingSceneAction::CloseRender); }
+    if (!visible || !open) {
         ImGui::End();
         return;
     }
@@ -725,6 +841,12 @@ void EditorApplication::drawRenderGraphEditorWindow()
         saveRenderGraph(true);
     }
     ImGui::SameLine();
+    if (ImGui::Button("Close")) { requestPendingSceneAction(PendingSceneAction::CloseRender); }
+    ImGui::SameLine();
+    if (renderHistory_.dirty()) {
+        ImGui::TextUnformatted("Modified");
+        ImGui::SameLine();
+    }
     if (ImGui::Button("Validate")) {
         std::string log;
         renderGraph_.validate(log);
@@ -797,6 +919,7 @@ void EditorApplication::drawRenderGraphEditorWindow()
         }
         ImGui::EndTabBar();
     }
+    recordRenderGraphEdit(ImGui::IsMouseDown(ImGuiMouseButton_Left));
     ImGui::End();
 }
 
@@ -886,7 +1009,9 @@ void EditorApplication::drawRenderGraphPanel()
 
     for (const render::RenderGraphNode& node : renderGraph_.nodes()) {
         const ImVec2 position = ImNodes::GetNodeGridSpacePos(static_cast<int>(node.id));
-        renderGraph_.setNodePosition(node.id, position.x, position.y);
+        if (node.uiX != position.x || node.uiY != position.y) {
+            renderGraph_.setNodePosition(node.id, position.x, position.y);
+        }
     }
 
     int hoveredAttribute = 0;
@@ -973,6 +1098,7 @@ void EditorApplication::drawRenderGraphPanel()
     }
 
     if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+        !ImGui::GetInputTextState(ImGui::GetActiveID()) && !documentPromptOpen() &&
         ImGui::IsKeyPressed(ImGuiKey_Delete)) {
         if (selectedGraphLinkId_ >= 0 && renderGraph_.removeEdge(static_cast<uint32_t>(selectedGraphLinkId_))) {
             selectedGraphLinkId_ = -1;
@@ -998,6 +1124,8 @@ void EditorApplication::drawRenderGraphSettingsPanel()
     ImGui::PopItemWidth();
     if (isSinglePathPreview()) {
         ImGui::TextDisabled("Single-path preview. Save exports a separate graph.");
+    } else if (graphNewDocument_) {
+        ImGui::TextDisabled("Recovered draft. Save creates a local copy.");
     } else if (!graphDocumentText_) {
         ImGui::TextDisabled("Built-in template. Save creates a local copy.");
     }
@@ -1275,10 +1403,10 @@ void EditorApplication::drawRenderGraphRenderUiPanel()
         return;
     }
 
-    static int editingNodeId = -1;
-    if (editingNodeId != static_cast<int>(node->id)) {
-        copyToBuffer(node->name, graphNodeNameBuffer_, sizeof(graphNodeNameBuffer_));
-        editingNodeId = static_cast<int>(node->id);
+    if (renderGraphInput_ && renderGraphInput_->node != node->id) { finishRenderGraphInput(); }
+    if (editingGraphNodeId_ != static_cast<int>(node->id)) {
+        graphNodeNameBuffer_ = node->name;
+        editingGraphNodeId_ = static_cast<int>(node->id);
     }
 
     std::unique_ptr<render::RenderGraphPass> pass = render::createRenderGraphPass(node->type);
@@ -1293,15 +1421,10 @@ void EditorApplication::drawRenderGraphRenderUiPanel()
     }
     ImGui::TextUnformatted("Name");
     ImGui::SetNextItemWidth(-std::numeric_limits<float>::min());
-    ImGui::InputText("##NodeName", graphNodeNameBuffer_, sizeof(graphNodeNameBuffer_));
-    if (ImGui::IsItemDeactivatedAfterEdit() && std::strlen(graphNodeNameBuffer_) > 0) {
-        if (!renderGraph_.renameNode(node->id, graphNodeNameBuffer_)) {
-            renderGraphStatus_ = "Node rename failed";
-        } else {
-            copyToBuffer(renderGraph_.firstOutputName(), graphOutputBuffer_, sizeof(graphOutputBuffer_));
-            viewportPreviewValid_ = false;
-        }
+    if (inputUtf8Text("##NodeName", graphNodeNameBuffer_)) {
+        renderGraphInput_ = RenderGraphInput{ImGui::GetItemID(), node->id, false};
     }
+    if (ImGui::IsItemDeactivatedAfterEdit()) { finishRenderGraphInput(); }
 
     const bool hasStaticScenePath =
         node->type == "VisibilityBufferPass" ||
@@ -1312,32 +1435,22 @@ void EditorApplication::drawRenderGraphRenderUiPanel()
         node->type == "VisibilityBufferDeferredPass" ||
         node->type == "SceneRealtimeLightingPass";
     if (hasStaticScenePath) {
-        static int editingScenePathNodeId = -1;
-        static std::string scenePathBuffer;
-        render::RenderGraphProperties properties = node->properties.is_object()
-            ? node->properties
-            : render::RenderGraphProperties::object();
-        render::RenderGraphProperties defaults = defaultPropertiesForPass(node->type);
-        if (!properties.contains("path") || !properties["path"].is_string()) {
-            properties["path"] = defaults.contains("path") && defaults["path"].is_string()
-                ? defaults["path"]
-                : "";
-        }
-        if (editingScenePathNodeId != static_cast<int>(node->id)) {
-            scenePathBuffer = properties["path"].get<std::string>();
-            editingScenePathNodeId = static_cast<int>(node->id);
+        if (editingGraphScenePathNodeId_ != static_cast<int>(node->id)) {
+            const auto& properties = node->properties;
+            if (properties.contains("path") && properties["path"].is_string()) {
+                graphScenePathBuffer_ = properties["path"].get<std::string>();
+            } else {
+                graphScenePathBuffer_ = defaultPropertiesForPass(node->type).value("path", std::string{});
+            }
+            editingGraphScenePathNodeId_ = static_cast<int>(node->id);
         }
 
         ImGui::TextUnformatted("Scene Path");
         ImGui::SetNextItemWidth(-std::numeric_limits<float>::min());
-        inputUtf8Text("##ScenePath", scenePathBuffer);
-        if (ImGui::IsItemDeactivatedAfterEdit()) {
-            properties["path"] = scenePathBuffer;
-            renderGraph_.setNodeProperties(node->id, std::move(properties));
-            historyResources_.invalidateAll();
-            viewportPreviewValid_ = false;
-            renderGraphStatus_ = "Updated static scene path";
+        if (inputUtf8Text("##ScenePath", graphScenePathBuffer_)) {
+            renderGraphInput_ = RenderGraphInput{ImGui::GetItemID(), node->id, true};
         }
+        if (ImGui::IsItemDeactivatedAfterEdit()) { finishRenderGraphInput(); }
     }
 
     bool drewRuntimeSettings = false;

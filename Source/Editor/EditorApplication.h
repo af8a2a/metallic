@@ -9,6 +9,7 @@
 #include "Editor/EditorResourceInspector.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanImGuiBackend.h"
 #include "Editor/EditorMaterialGraph.h"
+#include "Editor/EditorDocuments.h"
 #include "Editor/WorldItemGizmoTransform.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
 #include "Runtime/Render/Debug/WorkControlShaderTrace.h"
@@ -110,6 +111,8 @@ public:
 
 private:
     enum class PendingSceneAction : int32_t;
+    using Document = editor::Document;
+    using DocumentMask = editor::DocumentMask;
     using GizmoOperation = editor::WorldItemGizmoOperation;
 
     bool initialize();
@@ -143,6 +146,7 @@ private:
     bool runVisibilityPreviewSmokeTest();
     bool runMaterialInspectorSmokeTest();
     bool runMaterialGraphSmokeTest();
+    bool runDocumentSmokeTest();
     bool runShellFurInspectorSmokeTest();
     bool runResourceInspectorSmokeTest(const char* outputDirectory = nullptr);
     bool runDebugControlPanelSmokeTest(bool expectEnabled);
@@ -324,7 +328,30 @@ private:
     void resetTransformHistory();
     bool saveScene(scene::SceneDocument::SaveMode mode = scene::SceneDocument::SaveMode::CheckDisk);
     void syncSavedSceneWatch();
+    void routeDocumentShortcuts();
+    bool canStepDocument(Document document, bool redo) const;
+    void stepDocument(Document document, bool redo);
+    bool saveDocument(Document document, bool useInput = false);
+    void savePendingDocuments();
+    void drawMaterialSaveModal();
+    void drawDocumentModal();
+    bool resolveUnsavedDocuments(bool keepDrafts);
+    DocumentMask dirtyDocuments() const;
+    DocumentMask affectedDocuments(PendingSceneAction action) const;
+    DocumentMask promptedDocuments() const;
+    std::filesystem::path documentPath(Document document) const;
     bool documentPromptOpen() const;
+    void finishRenderGraphInput();
+    void recordRenderGraphEdit(bool editing = false);
+    void restoreRenderGraph();
+    void resetGraphSelection();
+    void updateDrafts();
+    void refreshRecoveryList();
+    void drawRecoveryModal();
+    bool writeDraft(Document document, bool immediate);
+    void retireDraft(Document document, bool keep = false);
+    void recoverDraft(const std::filesystem::path& path);
+    std::filesystem::path localDocumentDirectory() const;
     bool discardSceneChanges();
     void cancelPendingSceneAction();
     void requestPendingSceneAction(
@@ -342,17 +369,17 @@ private:
     void drawRenderGraphRenderUiPanel();
     void drawRenderGraphNode(const render::RenderGraphNode& node);
     void setupDefaultDockLayout();
-    void loadBuiltInSample(const char* sampleId);
+    void loadBuiltInSample(const char* sampleId, bool confirmed = false);
     bool prepareBuiltInSample(const char* sampleId, render::RenderSampleLoadResult& outSample);
     void applyBuiltInSample(render::RenderSampleLoadResult&& sample, bool sceneAlreadyScheduled, bool sampleCacheAlreadyOpened);
     void initializeLookDevRenderPath();
     void setLookDevRenderPath(render::LookDevRenderPath path);
     void resetDefaultRenderGraph();
-    void saveRenderGraph(bool saveAs = false);
+    void saveRenderGraph(bool saveAs = false, bool useInput = true);
     bool writeRenderGraph(const std::filesystem::path& path, bool saveAs);
     void drawSaveRenderGraphModal();
     bool isSinglePathPreview() const;
-    void loadRenderGraph();
+    void loadRenderGraph(bool confirmed = false);
     void chooseSceneFile();
     void chooseEnvironmentFile();
     void loadScene(bool fromSample = false);
@@ -455,6 +482,14 @@ private:
         LoadRenderGraph,
         LoadSample,
         CommitLoadedScene,
+        SaveAll,
+        CloseMaterial,
+        CloseRender,
+        LoadMaterialGraph,
+        LoadMaterialSource,
+        LoadFromMaterial,
+        ChangeRenderPath,
+        RecoverDraft,
     };
 
     enum class NsightGraphicsCaptureFramePhase : uint8_t {
@@ -526,6 +561,9 @@ private:
     NVMLMonitor nvmlMonitor_;
     render::profiling::NsightGraphicsCapture nsightGraphicsCapture_;
     render::RenderGraph renderGraph_;
+    using RenderGraphHistory = editor::DocumentHistory<render::RenderGraph, editor::AuthoredGraphEqual>;
+    RenderGraphHistory renderHistory_{renderGraph_};
+    std::optional<RenderGraphHistory> comparisonHistory_;
     std::optional<render::RenderGraph> lookDevComparisonGraph_;
     render::LookDevRenderPath lookDevRenderPath_ = render::LookDevRenderPath::Comparison;
     scene::SceneDocument scene_;
@@ -669,11 +707,35 @@ private:
     std::vector<SceneEditCommand> transformCommands_;
     size_t transformCommandCursor_ = 0;
     int64_t savedTransformCommandCursor_ = 0;
+    Document focusedDocument_ = Document::Scene;
+    bool resumePendingSave_ = false;
+    std::optional<Document> materialSaveDialog_;
+    std::string materialCopyPath_;
+    std::string documentError_;
+    bool recoveryDialog_ = false;
+    bool recoveryListInitialized_ = false;
+    Document recoveryDocument_ = Document::Scene;
+    bool recoveringScene_ = false;
+    std::array<editor::DraftSlot, editor::kDocuments.size()> drafts_;
+    std::vector<editor::RecoveryEntry> recoveries_;
+    std::string draftError_;
+    std::filesystem::path deleteDraftPath_;
+    render::LookDevRenderPath pendingRenderPath_ = render::LookDevRenderPath::Comparison;
     PendingSceneAction pendingSceneAction_ = PendingSceneAction::None;
     std::filesystem::path pendingScenePath_;
     std::string pendingSceneValue_;
     float mainScale_ = 1.0f;
     float clearColor_[4] = {0.07f, 0.08f, 0.10f, 1.0f};
+    struct RenderGraphInput {
+        uint32_t item;
+        uint32_t node;
+        bool scenePath;
+    };
+    std::optional<RenderGraphInput> renderGraphInput_;
+    int editingGraphNodeId_ = -1;
+    int editingGraphScenePathNodeId_ = -1;
+    std::string graphScenePathBuffer_;
+    std::string graphNodeNameBuffer_;
     int selectedGraphNodeId_ = -1;
     int selectedGraphLinkId_ = -1;
     std::filesystem::path graphDocumentPath_;
@@ -682,9 +744,9 @@ private:
     std::string sceneCopyPath_;
     std::string sceneSaveError_;
     bool graphSaveDialog_ = false;
+    bool graphNewDocument_ = false;
     std::string graphFilePath_ = "Pipelines/Samples/pathtracing_abeautiful_game_openpbr_dlss_rr.metallic_graph.json";
     std::string sceneFilePath_ = "Asset/ABeautifulGame/glTF/ABeautifulGame.gltf";
-    char graphNodeNameBuffer_[128] = {};
     char renderPassSearch_[128] = {};
     char characterMorphFilter_[128] = {};
     char graphOutputBuffer_[128] = "Bunny.color";
