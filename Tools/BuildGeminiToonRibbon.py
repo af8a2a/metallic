@@ -292,10 +292,10 @@ def base_view(payload, old, replaced=REPLACED):
     return doc
 
 
-def garment_view(scene, rig, payload, credit, g, source_id, materials):
-    """Export a fitted pattern and attach its material and skin slices to the scene."""
+def garment_meshes(payload, credit, g, source_id, materials):
+    """Pack a fitted pattern without replacing the scene or writing skin data."""
     doc = fit.new_document(g.label, credit)
-    weights, entries = bytearray(), []
+    weights, entries, draws = bytearray(), [], []
     for i, (color, p, f, j, w, n) in enumerate(g.merged()):
         name = g.label+"_"+color
         prim = fit.append_mesh(doc, name, {
@@ -324,7 +324,14 @@ def garment_view(scene, rig, payload, credit, g, source_id, materials):
         else:
             uv = p[:, :2]/2000+[.5, 0.]
         entries.append(fit.write_streams(doc, prim, payload, weights, 0, name, p, f, j, w, n, uv))
-        scene["materials"].append(material)
+        draws.append(material)
+    return doc, weights, entries, draws
+
+
+def garment_view(scene, rig, payload, credit, g, source_id, materials):
+    """Export a fitted pattern and attach its material and skin slices to the scene."""
+    doc, weights, entries, draws = garment_meshes(payload, credit, g, source_id, materials)
+    scene["materials"].extend(draws)
     (TOON / (g.label+".mcskin.bin")).write_bytes(weights)
     rig["sources"].append({"sourceId": source_id, "skinBinary": fit.SOURCE+g.label+".mcskin.bin",
                            "meshes": entries})

@@ -1,0 +1,117 @@
+{
+  "type": "Metallic.MaterialInstance",
+  "version": 1,
+  "definitionVersion": 1,
+  "definition": "asset://Characters/Gemini/Toon/Materials/IndigoFabric.materialdef",
+  "features": {
+    "doubleSided": true,
+    "alphaMode": "opaque"
+  },
+  "parameters": {
+    "normalScale": 0.0,
+    "occlusionStrength": 0.0,
+    "ior": 1.45
+  },
+  "valueParameters": {
+    "0": [
+      0.454,
+      0.398,
+      0.655,
+      1.0
+    ],
+    "1": [
+      0.61,
+      0.545,
+      0.86,
+      1.0
+    ],
+    "2": [
+      0.795,
+      0.745,
+      1.0,
+      1.0
+    ],
+    "3": [
+      0.84,
+      0.84,
+      0.84,
+      0.84
+    ],
+    "4": [
+      0.46,
+      0.46,
+      0.46,
+      0.46
+    ],
+    "5": [
+      0.064,
+      0.064,
+      0.064,
+      0.064
+    ],
+    "6": [
+      0.055,
+      0.055,
+      0.055,
+      0.055
+    ],
+    "7": [
+      0.023,
+      0.023,
+      0.023,
+      0.023
+    ],
+    "8": [
+      0.57,
+      0.57,
+      0.57,
+      0.57
+    ],
+    "9": [
+      0.79,
+      0.79,
+      0.79,
+      0.79
+    ],
+    "10": [
+      0.84,
+      0.84,
+      0.84,
+      0.84
+    ],
+    "11": [
+      0.083,
+      0.076,
+      0.241,
+      1.0
+    ],
+    "12": [
+      0.26,
+      0.264,
+      0.62,
+      1.0
+    ],
+    "13": [
+      0.53,
+      0.53,
+      0.53,
+      0.53
+    ],
+    "14": [
+      0.57,
+      0.57,
+      0.57,
+      0.57
+    ],
+    "15": [
+      0.081,
+      0.077,
+      0.092,
+      1.0
+    ]
+  },
+  "resources": {
+    "customTexture0": "asset://Characters/Gemini/Toon/Textures/WaistHem_Folds.png",
+    "customTexture1": "asset://Characters/Gemini/Toon/Textures/WaistHem_Reflection.png"
+  }
+}

@@ -1,0 +1,110 @@
+{
+  "type": "Metallic.MaterialInstance",
+  "version": 1,
+  "definitionVersion": 1,
+  "definition": "asset://Characters/Gemini/Toon/Materials/ToonFabric.materialdef",
+  "features": {
+    "doubleSided": true,
+    "alphaMode": "opaque"
+  },
+  "parameters": {
+    "normalScale": 0.0,
+    "occlusionStrength": 0.0,
+    "ior": 1.45
+  },
+  "valueParameters": {
+    "0": [
+      0.47,
+      0.41,
+      0.67,
+      1.0
+    ],
+    "1": [
+      0.96,
+      0.79,
+      0.93,
+      1.0
+    ],
+    "2": [
+      1.0,
+      0.98,
+      1.0,
+      1.0
+    ],
+    "3": [
+      0.84,
+      0.84,
+      0.84,
+      0.84
+    ],
+    "4": [
+      0.45,
+      0.45,
+      0.45,
+      0.45
+    ],
+    "5": [
+      0.096,
+      0.096,
+      0.096,
+      0.096
+    ],
+    "6": [
+      0.049,
+      0.049,
+      0.049,
+      0.049
+    ],
+    "7": [
+      0.017,
+      0.017,
+      0.017,
+      0.017
+    ],
+    "8": [
+      0.57,
+      0.57,
+      0.57,
+      0.57
+    ],
+    "9": [
+      0.83,
+      0.83,
+      0.83,
+      0.83
+    ],
+    "10": [
+      0.97,
+      0.97,
+      0.97,
+      0.97
+    ],
+    "11": [
+      0.91,
+      0.84,
+      0.88,
+      1.0
+    ],
+    "12": [
+      1.0,
+      0.98,
+      0.95,
+      1.0
+    ],
+    "13": [
+      0.71,
+      0.71,
+      0.71,
+      0.71
+    ],
+    "14": [
+      0.41,
+      0.41,
+      0.41,
+      0.41
+    ]
+  },
+  "resources": {
+    "customTexture0": "asset://Characters/Gemini/Toon/Textures/Bell_Folds.png"
+  }
+}

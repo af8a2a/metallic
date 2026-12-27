@@ -1,0 +1,9 @@
+{
+  "name": "GeminiStance",
+  "label": "Gemini / Stance",
+  "category": "Pose",
+  "durationSeconds": 0.03333333333333333,
+  "frameCount": 1,
+  "sampleRateHz": 30,
+  "loopHint": false
+}

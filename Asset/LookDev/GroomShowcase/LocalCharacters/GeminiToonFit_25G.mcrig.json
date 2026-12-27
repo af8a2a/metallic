@@ -373,34 +373,34 @@
         },
         {
           "meshName": "GeminiToonCouture_Violet",
-          "vertexCount": 404,
+          "vertexCount": 504,
           "jointsByteOffset": 188664,
-          "jointsByteLength": 3232,
-          "weightsByteOffset": 191896,
-          "weightsByteLength": 6464
+          "jointsByteLength": 4032,
+          "weightsByteOffset": 192696,
+          "weightsByteLength": 8064
         },
         {
           "meshName": "GeminiToonCouture_Ivory",
           "vertexCount": 2159,
-          "jointsByteOffset": 198360,
+          "jointsByteOffset": 200760,
           "jointsByteLength": 17272,
-          "weightsByteOffset": 215632,
+          "weightsByteOffset": 218032,
           "weightsByteLength": 34544
         },
         {
           "meshName": "GeminiToonCouture_Iris",
-          "vertexCount": 512,
-          "jointsByteOffset": 250176,
-          "jointsByteLength": 4096,
-          "weightsByteOffset": 254272,
-          "weightsByteLength": 8192
+          "vertexCount": 444,
+          "jointsByteOffset": 252576,
+          "jointsByteLength": 3552,
+          "weightsByteOffset": 256128,
+          "weightsByteLength": 7104
         },
         {
           "meshName": "GeminiToonCouture_Filigree",
           "vertexCount": 256,
-          "jointsByteOffset": 262464,
+          "jointsByteOffset": 263232,
           "jointsByteLength": 2048,
-          "weightsByteOffset": 264512,
+          "weightsByteOffset": 265280,
           "weightsByteLength": 4096
         }
       ]
