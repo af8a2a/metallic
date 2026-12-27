@@ -3,15 +3,15 @@
   "sources": [
     {
       "id": "toonFace",
-      "path": "../../../Characters/Gemini/Toon/GeminiToonFace.glb"
+      "path": "../../../Characters/Gemini/Toon/GeminiToonOptimized_Face.glb"
     },
     {
       "id": "main",
-      "path": "../../../Characters/Gemini/Toon/GeminiToonBase.gltf"
+      "path": "../../../Characters/Gemini/Toon/GeminiToonOptimized_Main.glb"
     },
     {
       "id": "toonHair",
-      "path": "../../../Characters/Gemini/Toon/GeminiToonHair.glb"
+      "path": "../../../Characters/Gemini/Toon/GeminiToonOptimized_Hair.glb"
     },
     {
       "id": "studio",
@@ -437,6 +437,38 @@
       },
       "properties": {
         "toonSurfaceMask": 152
+      }
+    },
+    {
+      "sourceId": "toonFace",
+      "materialIndex": 2,
+      "sourceName": "GeminiToon_Lacrimal",
+      "properties": {
+        "toonSurfaceMask": 8
+      }
+    },
+    {
+      "sourceId": "main",
+      "materialIndex": 9,
+      "sourceName": "Gemini_StarLace",
+      "properties": {
+        "toonSurfaceMask": 8
+      }
+    },
+    {
+      "sourceId": "main",
+      "materialIndex": 10,
+      "sourceName": "Gemini_NightRibbon",
+      "properties": {
+        "toonSurfaceMask": 72
+      }
+    },
+    {
+      "sourceId": "main",
+      "materialIndex": 17,
+      "sourceName": "Gemini_Onyx",
+      "properties": {
+        "toonSurfaceMask": 120
       }
     }
   ],
