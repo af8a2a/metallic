@@ -752,17 +752,26 @@ Result<> RenderGraphExecutor::Impl::refreshFrameSceneBindings(HistoryResourceMan
     const bool forceRefresh = !sceneBindingsReady;
     bool changed = forceRefresh;
     bool geometryMotion = !forceRefresh;
+    bool needsRecompile = forceRefresh;
     for (size_t index = 0; index < executionList.size(); ++index) {
-        const auto& previous = executionList[index].sceneBinding;
+        const auto& node = executionList[index];
+        const auto& previous = node.sceneBinding;
         if (bindings[index] == previous) { continue; }
         changed = true;
-        geometryMotion &= bindings[index].matchesExceptTransform(previous);
+        const bool dynamicOnly = bindings[index].matchesExceptTransform(previous);
+        geometryMotion &= dynamicOnly;
+        if (node.sceneDependency.source != RenderGraphSceneSource::None &&
+            (!dynamicOnly || node.sceneDependency.recompileOnTransform)) {
+            needsRecompile = true;
+        }
     }
     if (!changed) { return {}; }
     // Prepare the entire scene dependency set before recording any pass. Old
     // GPU resources remain valid until their submitted work has completed.
-    result = waitForSubmittedWork(UINT64_MAX);
-    if (!result) { return result; }
+    if (needsRecompile) {
+        result = waitForSubmittedWork(UINT64_MAX);
+        if (!result) { return result; }
+    }
     sceneBindingsReady = false;
     const auto reason = geometryMotion ? HistoryInvalidationReason::GeometryMotion : HistoryInvalidationReason::Discontinuity;
     if (history != nullptr) { history->invalidateAll(reason); }
