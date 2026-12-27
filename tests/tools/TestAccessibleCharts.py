@@ -378,8 +378,8 @@ class AccessibleChartsUnitTests(unittest.TestCase):
                         self.assertTrue(all(th.get("scope") == "col" for th in ths))
 
                     plot_script = (report_dir / "plot_report.py").read_text(encoding="utf-8")
-                    self.assertIn(str(TOOLS_DIR), plot_script)
-                    self.assertIn(str(PERF_DIR), plot_script)
+                    self.assertIn(repr(str(TOOLS_DIR)), plot_script)
+                    self.assertIn(repr(str(PERF_DIR)), plot_script)
 
                     # Verify standalone plot_report.py can import Tools/AccessibleCharts and MeasureOpenPBRFresnel
                     # in a clean Python process (with verify patched to return our fixture).
