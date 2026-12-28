@@ -134,10 +134,36 @@ struct RenderGraphExecutor::Impl {
 
         bool matchesExceptTransform(const SceneBinding& previous) const
         {
+            return matches(previous, true, false);
+        }
+
+        bool matchesExceptMaterialParameters(const SceneBinding& previous) const
+        {
+            return matches(previous, false, true);
+        }
+
+        bool canReusePass(const SceneBinding& previous, const RenderGraphSceneDependency& dependency) const
+        {
+            return matches(previous, !dependency.recompileOnTransform,
+                dependency.materialParameters != MaterialParameterUpdate::Recompile);
+        }
+
+    private:
+        bool matches(const SceneBinding& previous, bool allowTransform, bool allowMaterialParameters) const
+        {
+            if (source != previous.source || path != previous.path || localView != previous.localView) { return false; }
             auto previousVersion = previous.version;
-            previousVersion[4] = version[4]; // World transform revision.
-            return source == previous.source && path == previous.path &&
-                localView == previous.localView && version == previousVersion;
+            if (allowTransform) {
+                previousVersion[4] = version[4]; // World transform revision.
+                previousVersion[5] = version[5]; // Visibility revision.
+            }
+            if (allowMaterialParameters && source && source->onlyMaterialParametersChangedSince(previous.version[6])) {
+                // Scene content is graph content + material revision. Preserve
+                // any simultaneous change to the underlying graph content.
+                previousVersion[3] += version[6] - previous.version[6];
+                previousVersion[6] = version[6];
+            }
+            return version == previousVersion;
         }
     };
 
@@ -432,7 +458,27 @@ struct RenderGraphExecutor::Impl {
     uint64_t profilingGeneration = 0;
     inline static std::atomic_uint64_t nextProfilingGeneration{1};
     std::vector<GPUCompletionPoint> externalCompletions;
-    std::array<uint64_t, 5> recordedSceneStamp{};
+    struct SceneStamp {
+        std::array<uint64_t, 3> structure{};
+        std::array<uint64_t, 2> transforms{};
+        uint64_t materials = 0;
+
+        explicit SceneStamp(const scene::Scene* source = nullptr)
+        {
+            if (!source) { return; }
+            const auto& graph = source->sceneGraph();
+            structure = {source->resourceIdentity(), graph.contentRevision(), graph.structuralRevision()};
+            transforms = {source->transformRevision(), source->visibilityRevision()};
+            materials = source->materialRevision();
+        }
+
+        bool requiresDrain(const SceneStamp& previous, bool recompileTransforms, bool overlapParameters) const
+        {
+            return structure != previous.structure || (!overlapParameters && materials != previous.materials) ||
+                (recompileTransforms && transforms != previous.transforms);
+        }
+    };
+    SceneStamp recordedSceneStamp;
     bool hasSubmittedWork = false;
     bool isCompiled = false;
     bool sceneBindingsReady = true;
@@ -533,7 +579,7 @@ struct RenderGraphExecutor::Impl {
     void applySceneProperties(CompiledNode& node, const SceneBinding& binding);
     Result<> resolveSceneBindings(std::vector<SceneBinding>& bindings, std::string& log);
     Result<> refreshFrameSceneBindings(HistoryResourceManager* history, std::string& log,
-        CPUProfileScope* profile = nullptr);
+        CPUProfileScope* profile = nullptr, bool overlapParameters = false);
     Result<> refreshReusablePasses(
         const RenderGraph& graph,
         const detail::ActiveGraph& activeGraph,

@@ -123,15 +123,21 @@ public:
         uint64_t sourceRevision, std::string& diagnostics);
 
     uint64_t serial() const { return serial_; }
+    // Stable while successive parameter uploads select the same compiled bins.
+    uint64_t classificationSerial() const { return classificationSerial_; }
     uint64_t sourceRevision() const { return sourceRevision_; }
     std::span<const MaterialInstance> instances() const { return instances_; }
     std::span<const SceneMaterialData> parameters() const { return parameters_; }
     std::span<const material::MaterialFeatureResolution> features() const { return features_; }
     uint32_t programCount() const { return programCount_; }
+    std::shared_ptr<const MaterialGeneration> withUpdatedParameters(
+        std::span<const SceneMaterialData> parameters, uint64_t sourceRevision,
+        std::span<const scene::RenderMaterial> authored) const;
     bool supports(MaterialEvaluationTarget target, std::string& diagnostics) const;
 
 private:
     uint64_t serial_ = 0;
+    uint64_t classificationSerial_ = 0;
     uint64_t sourceRevision_ = 0;
     uint32_t programCount_ = 0;
     std::vector<MaterialInstance> instances_;
@@ -146,11 +152,12 @@ class MaterialBindingGeneration final
 {
 public:
     MaterialBindingGeneration(std::shared_ptr<const MaterialGeneration> generation, std::unique_ptr<Buffer> buffer,
-        std::shared_ptr<const MaterialValueProgramSet> values = {}, std::unique_ptr<Buffer> valueBuffer = {});
+        std::shared_ptr<const MaterialValueProgramSet> values = {}, std::shared_ptr<Buffer> valueBuffer = {});
     const std::shared_ptr<const MaterialGeneration>& generation() const { return generation_; }
     Buffer* buffer() const { return buffer_.get(); }
     const std::shared_ptr<const MaterialValueProgramSet>& values() const { return values_; }
     Buffer* valueBuffer() const { return valueBuffer_.get(); }
+    const std::shared_ptr<Buffer>& valueBufferOwner() const { return valueBuffer_; }
     // Derived once from this exact immutable GPU publication, including custom programs.
     bool strictlyOpaqueShadows() const { return strictlyOpaqueShadows_; }
     bool hasFiberMaterials() const { return hasFiberMaterials_; }
@@ -160,7 +167,7 @@ private:
     std::shared_ptr<const MaterialGeneration> generation_;
     std::unique_ptr<Buffer> buffer_;
     std::shared_ptr<const MaterialValueProgramSet> values_;
-    std::unique_ptr<Buffer> valueBuffer_;
+    std::shared_ptr<Buffer> valueBuffer_;
     bool strictlyOpaqueShadows_ = false;
     bool hasFiberMaterials_ = false;
     bool strictlyOpaqueSurface_ = false;

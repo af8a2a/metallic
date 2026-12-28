@@ -1950,12 +1950,14 @@ void EditorApplication::drawViewportPanel()
         customRenderResolution_[1] = static_cast<int>(viewportView_.renderHeight());
         ImGui::OpenPopup("Render Resolution");
     }
-    ImGui::SetItemTooltip("Auto follows the viewport pixel size. Fixed resolutions fit the viewport at their aspect ratio.");
+    ImGui::SetItemTooltip("Auto follows the viewport pixel size. Fixed resolutions keep their aspect ratio. "
+        "Save and undo resolution changes in the Render Graph Editor.");
     if (ImGui::BeginPopup("Render Resolution")) {
         const auto saveResolution = [this]() {
             auto properties = renderGraph_.viewProperties();
             properties["renderResolution"] = viewportView_.renderResolutionProperties();
             renderGraph_.setViewProperties(std::move(properties));
+            recordRenderGraphEdit();
             ImGui::CloseCurrentPopup();
         };
         const auto applyResolution = [this, &saveResolution](uint32_t width, uint32_t height) {

@@ -15,6 +15,7 @@ struct SceneProbeState {
     bool failConsumer = false;
     std::unordered_map<std::string, uint64_t> identities;
     std::unordered_map<std::string, bool> views;
+    std::unordered_map<std::string, bool> dynamicParameters;
     std::unordered_map<std::string, const render::SceneResourceSnapshot*> resources;
     std::unordered_map<std::string, render::RenderGraphProperties> cameras;
 };
@@ -31,7 +32,8 @@ public:
     render::RenderGraphSceneDependency sceneDependency() const override
     {
         return consumer_
-            ? render::RenderGraphSceneDependency{render::RenderGraphSceneSource::Input, {"first", "second", "third"}}
+            ? render::RenderGraphSceneDependency{.source = render::RenderGraphSceneSource::Input,
+                .inputs = {"first", "second", "third"}, .materialParameters = render::MaterialParameterUpdate::Refresh}
             : render::RenderGraphSceneDependency{render::RenderGraphSceneSource::World};
     }
     render::RenderPassReflection reflect(const render::RenderGraphCompileContext&) const override
@@ -67,6 +69,7 @@ public:
         identity_ = context.runtimeScene->resourceIdentity();
         materialRevision_ = context.runtimeScene->materialRevision();
         hasView_ = context.renderView != nullptr;
+        dynamicParameters_ = context.dynamicMaterialParameters;
         if (consumer_ && probe.failConsumer) {
             log = "Injected consumer scene preparation failure";
             return render::makeError(render::Error::Failure);
@@ -78,16 +81,18 @@ public:
         ++probe.executions;
         if (hasView_ != (context.viewConstants() != nullptr)) { return render::makeError(render::Error::Failure); }
         probe.views[context.passName()] = hasView_;
+        probe.dynamicParameters[context.passName()] = dynamicParameters_;
         if (hasView_) { probe.cameras[context.passName()] = context.properties().at("camera"); }
         if (context.runtimeScene() == nullptr || identity_ != context.runtimeScene()->resourceIdentity() ||
-            materialRevision_ != context.runtimeScene()->materialRevision() ||
+            (materialRevision_ != context.runtimeScene()->materialRevision() &&
+                !(consumer_ && context.runtimeScene()->onlyMaterialParametersChangedSince(materialRevision_))) ||
             render::runtimeSceneForPath(context.runtimeScene(), context.properties().value("path", "")) == nullptr) {
             return render::makeError(render::Error::InvalidArgument);
         }
         const auto* prepared = context.preparedScene();
         if (!prepared || !prepared->ready || !prepared->snapshot ||
             prepared->snapshot->sourceResourceIdentity != identity_ ||
-            prepared->snapshot->sourceMaterialRevision != materialRevision_) {
+            prepared->snapshot->sourceMaterialRevision != context.runtimeScene()->materialRevision()) {
             return render::makeError(render::Error::Failure);
         }
         probe.resources[context.passName()] = prepared->snapshot.get();
@@ -99,6 +104,7 @@ private:
     uint64_t identity_ = 0;
     uint64_t materialRevision_ = 0;
     bool hasView_ = false;
+    bool dynamicParameters_ = false;
 };
 
 class RenderGraphSceneBindingContractTest final : public RHITest {
@@ -181,6 +187,10 @@ public:
                     executor.outputResource("Consumer.value") == originalOutput && originalOutput->buffer == originalBuffer;
             };
             if (!renderFrame() || !matches(first.resourceIdentity())) { return RHITestResult::fail("Initial frame binding mismatch"); }
+            if (!probe.dynamicParameters["Root"] || !probe.dynamicParameters["Consumer"] ||
+                probe.dynamicParameters["Independent"] || probe.dynamicParameters["ViewportConsumer"]) {
+                return RHITestResult::fail("Only world-bound passes should expect live material parameters");
+            }
             if (!probe.views["Root"] || !probe.views["Consumer"] || probe.views["Independent"]) {
                 return RHITestResult::fail("World and independent asset view bindings");
             }
@@ -204,9 +214,27 @@ public:
                 return RHITestResult::fail("Same-address scene replacement was not refreshed automatically");
             }
             auto material = first.materials().front();
+            const uint32_t beforeColor = probe.compiles;
             material.baseColorFactor.x *= 0.5f;
-            if (!first.setMaterialProperties(0, material) || !renderFrame() || !matches(first.resourceIdentity())) {
-                return RHITestResult::fail("Material generation was not refreshed automatically");
+            if (!first.setMaterialProperties(0, material) || !renderFrame() || !matches(first.resourceIdentity()) ||
+                probe.compiles != beforeColor + 1) {
+                return RHITestResult::fail("Color edit must refresh both snapshots and recompile only the default root");
+            }
+            material.baseColorFactor.w = 0.45f;
+            if (!first.setMaterialProperties(0, material)) { return RHITestResult::fail("Alpha edit rejected"); }
+            material.roughnessFactor = 0.35f;
+            material.metallicFactor = 0.7f;
+            material.valueParameters[0] = 0.625f;
+            if (!first.setMaterialProperties(0, material) || !renderFrame() || !matches(first.resourceIdentity()) ||
+                probe.compiles != beforeColor + 2) {
+                return RHITestResult::fail("Alpha, scalar and slot edits must reuse the dynamic consumer");
+            }
+            material.alphaMode = material.alphaMode == "MASK" ? "OPAQUE" : "MASK";
+            if (!first.setMaterialProperties(0, material)) { return RHITestResult::fail("Coverage mode edit rejected"); }
+            material.baseColorFactor.x *= 0.5f;
+            if (!first.setMaterialProperties(0, material) || !renderFrame() || !matches(first.resourceIdentity()) ||
+                probe.compiles != beforeColor + 4) {
+                return RHITestResult::fail("RGB after a coverage mode change must not hide the structural update");
             }
             // Fail after the root has prepared the new source. No pass may execute.
             const uint32_t previousExecutions = probe.executions;

@@ -139,6 +139,13 @@ void RenderWorld::notifySceneTransformChanged(bool geometryChanged)
         (geometryChanged ? RenderChangeBits::Geometry : RenderChangeBits::Lighting), false);
 }
 
+void RenderWorld::notifySceneMaterialsChanged()
+{
+    // Authored edits already carry Scene::materialRevision(). A generic external
+    // content notification would force validation of all primitive payloads.
+    publishSceneChange(RenderChangeBits::Material | RenderChangeBits::InvalidateTemporalHistory, false);
+}
+
 void RenderWorld::publishSceneChange(RenderChangeBits changes, bool contentChanged)
 {
     if (scene_ != nullptr && scene_->sceneGraph().lifetimeRevision() != sceneGraphLifetimeRevision_) {

@@ -1,3 +1,4 @@
+#include "Runtime/IO/Utf8Path.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/Streamer/SceneResourceManager.h"
 
@@ -21,14 +22,14 @@ std::filesystem::path propertyPath(
     const char* name)
 {
     if (properties.contains(name) && properties[name].is_string()) {
-        return properties[name].get<std::string>();
+        return io::pathFromUtf8(properties[name].get_ref<const std::string&>());
     }
     return {};
 }
 
 std::string resourceKey(const std::filesystem::path& scenePath, const RenderGraphProperties& properties)
 {
-    return normalizedScenePath(scenePath).generic_string() + "#textures:" +
+    return io::pathUtf8(normalizedScenePath(scenePath)) + "#textures:" +
         std::to_string(properties.value("materialTextureMaxDimension",512)) + ":" +
         std::to_string(properties.value("materialTextureBudgetMiB",2048)) + ":" +
         std::to_string(properties.value("materialTextureMaskMaxDimension",0)) + ":" +
@@ -97,7 +98,7 @@ Result<const scene::Scene*> SceneResourceManager::resolveScene(
     }
 
     const std::filesystem::path resolvedPath = normalizedScenePath(scenePath);
-    const std::string baseKey = resolvedPath.generic_string();
+    const std::string baseKey = io::pathUtf8(resolvedPath);
     const std::string key = requireCpuGeometry ? (baseKey + "|cpu") : baseKey;
     const auto found = impl_->scenes.find(key);
     if (found != impl_->scenes.end()) {

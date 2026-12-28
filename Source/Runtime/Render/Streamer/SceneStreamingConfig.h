@@ -1,4 +1,5 @@
 #pragma once
+#include "Runtime/IO/Utf8Path.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
 #include "Runtime/Render/RenderGraph/RenderGraphTypes.h"
@@ -67,7 +68,7 @@ std::filesystem::path sceneStreamAssetPath(
     if (iter == properties.end() || !iter->is_string()) {
         return scene::meshletStreamAssetPathFor(sourcePath);
     }
-    std::filesystem::path path = iter->get<std::string>();
+    const auto path = io::pathFromUtf8(iter->get_ref<const std::string&>());
     return path.is_relative()
         ? std::filesystem::path(PROJECT_SOURCE_DIR) / path
         : path;

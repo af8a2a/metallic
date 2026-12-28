@@ -255,6 +255,15 @@ if(WIN32)
     set_tests_properties(MetallicLookDevMaterialInspectorSmoke PROPERTIES
         LABELS "editor" TIMEOUT 90 RESOURCE_LOCK MetallicEditor
     )
+    add_test(NAME MetallicLookDevEditorDocumentsSmoke
+        COMMAND "${CMAKE_COMMAND}"
+            "-DLOOKDEV_EXECUTABLE=$<TARGET_FILE:LookDev>"
+            "-DTEST_DIRECTORY=${CMAKE_CURRENT_BINARY_DIR}/lookdev-editor-documents"
+            "-DSOURCE_DIRECTORY=${CMAKE_SOURCE_DIR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/editor/RunEditorDocumentsSmoke.cmake")
+    set_tests_properties(MetallicLookDevEditorDocumentsSmoke PROPERTIES
+        LABELS "editor;lookdev;gpu" TIMEOUT 510 RESOURCE_LOCK MetallicEditor
+    )
     # Local Painter references are generated explicitly, never a build dependency.
     if(EXISTS "${CMAKE_SOURCE_DIR}/build/MaterialValidation/PainterLookDev/Catalog.json")
         add_test(NAME MetallicLookDevPainterSceneSwitchSmoke

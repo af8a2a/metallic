@@ -1,3 +1,4 @@
+#include "Runtime/IO/Utf8Path.h"
 #include "Runtime/Render/RenderGraph/RenderGraphExecutorInternal.h"
 #include "Runtime/Environment/WorldEnvironment.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
@@ -23,7 +24,7 @@ RenderGraphExecutor::Impl::SceneBinding RenderGraphExecutor::Impl::captureSceneB
     if (source == nullptr) { return {}; }
     return {source, {source->resourceIdentity(), source->sceneGraph().lifetimeRevision(),
         source->sceneGraph().structuralRevision(), source->contentRevision(),
-        source->transformRevision(), source->visibilityRevision(), source->materialRevision()}, source->filename().generic_string()};
+        source->transformRevision(), source->visibilityRevision(), source->materialRevision()}, io::pathUtf8(source->filename())};
 }
 
 void RenderGraphExecutor::Impl::publishDebugGraph(const RenderGraph& graph)
@@ -658,6 +659,7 @@ RenderGraphCompileContext RenderGraphExecutor::Impl::contextForScene(
 {
     auto result = context;
     result.preparedScene = prepared;
+    result.dynamicMaterialParameters = binding.source != nullptr && binding.source == runtimeScene;
     if (binding.source != nullptr) { result.runtimeScene = binding.source; }
     if (binding.localView) { result.renderView = nullptr; }
     return result;
@@ -744,7 +746,7 @@ Result<> RenderGraphExecutor::Impl::resolveSceneBindings(std::vector<SceneBindin
 }
 
 Result<> RenderGraphExecutor::Impl::refreshFrameSceneBindings(HistoryResourceManager* history, std::string& log,
-    CPUProfileScope* profile)
+    CPUProfileScope* profile, bool overlapParameters)
 {
     std::vector<SceneBinding> bindings;
     Result<> result = resolveSceneBindings(bindings, log);
@@ -752,17 +754,29 @@ Result<> RenderGraphExecutor::Impl::refreshFrameSceneBindings(HistoryResourceMan
     const bool forceRefresh = !sceneBindingsReady;
     bool changed = forceRefresh;
     bool geometryMotion = !forceRefresh;
+    bool needsDrain = forceRefresh;
     for (size_t index = 0; index < executionList.size(); ++index) {
-        const auto& previous = executionList[index].sceneBinding;
+        const auto& node = executionList[index];
+        const auto& previous = node.sceneBinding;
         if (bindings[index] == previous) { continue; }
         changed = true;
-        geometryMotion &= bindings[index].matchesExceptTransform(previous);
+        const bool dynamicOnly = bindings[index].matchesExceptTransform(previous);
+        geometryMotion &= dynamicOnly;
+        // Material changes still invalidate accumulation and refresh tables.
+        // Only the previous frame's GPU lifetime can be handled asynchronously.
+        if (overlapParameters && bindings[index].source == runtimeScene &&
+            bindings[index].canReusePass(previous, node.sceneDependency)) { continue; }
+        if (node.sceneDependency.source != RenderGraphSceneSource::None &&
+            (!dynamicOnly || node.sceneDependency.recompileOnTransform)) {
+            needsDrain = true;
+        }
     }
     if (!changed) { return {}; }
-    // Prepare the entire scene dependency set before recording any pass. Old
-    // GPU resources remain valid until their submitted work has completed.
-    result = waitForSubmittedWork(UINT64_MAX);
-    if (!result) { return result; }
+    // Destructive changes must retire all old recordings before preparation.
+    if (needsDrain) {
+        result = waitForSubmittedWork(UINT64_MAX);
+        if (!result) { return result; }
+    }
     sceneBindingsReady = false;
     const auto reason = geometryMotion ? HistoryInvalidationReason::GeometryMotion : HistoryInvalidationReason::Discontinuity;
     if (history != nullptr) { history->invalidateAll(reason); }
@@ -781,13 +795,17 @@ Result<> RenderGraphExecutor::Impl::refreshFrameSceneBindings(HistoryResourceMan
     for (size_t index = 0; index < executionList.size(); ++index) {
         auto& node = executionList[index];
         if (node.sceneDependency.source == RenderGraphSceneSource::None || (!forceRefresh && bindings[index] == node.sceneBinding)) { continue; }
-        const bool keepCompiledPass = !forceRefresh && !node.sceneDependency.recompileOnTransform &&
-            bindings[index].matchesExceptTransform(node.sceneBinding);
+        const bool keepCompiledPass = !forceRefresh && bindings[index].canReusePass(node.sceneBinding, node.sceneDependency);
         if (keepCompiledPass) {
             if (node.preparedScene != nullptr) {
                 ScopedShaderDependencyCapture sceneCapture(node.sceneShaderDependencies.get());
-                result = streamerSubsystem()->prepareScene(node.sceneRequirements, node.effectiveProperties,
-                    bindings[index].source, node.preparedScene, log, context.debugReadback);
+                if (overlapParameters && bindings[index].source == runtimeScene &&
+                    bindings[index].matchesExceptMaterialParameters(node.sceneBinding)) {
+                    result = streamerSubsystem()->refreshMaterialParameters(*runtimeScene, *node.preparedScene, log);
+                } else {
+                    result = streamerSubsystem()->prepareScene(node.sceneRequirements, node.effectiveProperties,
+                        bindings[index].source, node.preparedScene, log, context.debugReadback);
+                }
                 if (!result) { return result; }
             }
             continue;

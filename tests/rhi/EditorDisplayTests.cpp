@@ -146,6 +146,24 @@ public:
             .loadOp = render::LoadOp::Clear, .storeOp = render::StoreOp::Store, .clearColor = {12.5f, 5.0f, 1.0f, 1.0f}};
         if (auto commandResult = commands->beginRendering({.renderArea = {0, 0, 32, 32}, .colorAttachments = {&attachment, 1}}); !commandResult) { return RHITestResult::fail(std::string("beginRendering failed: ") + render::resultToString(commandResult)); }
         commands->endRendering();
+        // The upper half of the source maps to rows 16..23 of the 32x32 UI.
+        // Keep the colored lower half for the independent gamut and blend checks.
+        constexpr float patchNits[] = {80.0f, 203.0f, 400.0f, 1000.0f};
+        const render::TextureBarrierDesc nextPatch{
+            .texture = source.get(),
+            .oldLayout = render::TextureLayout::ColorAttachment,
+            .newLayout = render::TextureLayout::ColorAttachment,
+            .before = {render::PipelineStageBits::ColorAttachment, render::AccessBits::ColorWrite},
+            .after = {render::PipelineStageBits::ColorAttachment, render::AccessBits::ColorRead | render::AccessBits::ColorWrite}};
+        for (int32_t i = 0; i < 4; ++i) {
+            const float level = patchNits[i] / 80.0f;
+            attachment.clearColor = {level, level, level, 1.0f};
+            if (!commands->synchronize({.textures = {&nextPatch, 1}}) ||
+                !commands->beginRendering({.renderArea = {8 * i, 0, 8, 16}, .colorAttachments = {&attachment, 1}})) {
+                return RHITestResult::fail("HDR calibration patch rendering failed");
+            }
+            commands->endRendering();
+        }
         render::TextureBarrierDesc readable{
             .texture = source.get(),
             .oldLayout = render::TextureLayout::ColorAttachment,
@@ -205,6 +223,15 @@ public:
             near(channel(8, 24, 0), 12.5f) && near(channel(8, 24, 1), 5.0f) &&
             near(channel(8, 24, 2), 1.0f) && near(channel(8, 24, 3), 1.0f) &&
             near(channel(28, 28, 0), std::pow((128.0f / 255.0f + 0.055f) / 1.055f, 2.4f) * 203.0f / 80.0f);
+        for (uint32_t i = 0; i < 4; ++i) {
+            const uint32_t x = 4 + 8 * i;
+            for (uint32_t c = 0; c < 4; ++c) {
+                if (!near(channel(x, 20, c), c == 3 ? 1.0f : patchNits[i] / 80.0f)) {
+                    readback->unmap();
+                    return RHITestResult::fail("HDR FP16 patch mismatch at " + std::to_string(patchNits[i]) + " nits");
+                }
+            }
+        }
         readback->unmap();
         if (!correct) { return RHITestResult::fail("ImGui clipped HDR, applied gamma twice, or failed to restore UI brightness"); }
 
@@ -262,6 +289,13 @@ public:
             }
             return (pixel >> 30) == 3;
         };
+        for (uint32_t i = 0; i < 4; ++i) {
+            const double nits = patchNits[i];
+            if (!check(4 + 8 * i, 20, nits, nits, nits)) {
+                readback->unmap();
+                return RHITestResult::fail("HDR10 PQ patch mismatch at " + std::to_string(nits) + " nits");
+            }
+        }
         const double alpha = 128.0 / 255.0;
         const bool pqCorrect = check(1, 1, 0, 0, 0) && check(8, 8, 203, 203, 203) &&
             check(8, 24, 1000, 400, 80) &&

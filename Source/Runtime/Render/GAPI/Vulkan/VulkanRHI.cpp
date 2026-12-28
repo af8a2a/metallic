@@ -649,6 +649,10 @@ VmaAllocationCreateInfo allocationInfoForMemory(MemoryLocation location)
     case MemoryLocation::HostReadback:
         info.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
         break;
+    case MemoryLocation::HostCached:
+        info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+        info.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
+        break;
     }
 
     return info;

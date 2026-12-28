@@ -46,7 +46,7 @@ public:
         describeStreamRayView(camera, context.width(), context.height(), context.displayHeight(), context.properties(), view);
     }
 
-    RenderGraphSceneDependency sceneDependency() const override { return {RenderGraphSceneSource::World}; }
+    RenderGraphSceneDependency sceneDependency() const override { return {.source = RenderGraphSceneSource::World, .materialParameters = MaterialParameterUpdate::Refresh}; }
 
     ~SceneRTXDIPass() override = default;
 

@@ -5,11 +5,12 @@
 #include "Runtime/Render/RenderGraph/RenderGraphInternal.h"
 #include "Runtime/Render/Profiling/CPUProfile.h"
 #include "Runtime/Task/TaskSystem.h"
+#include "Runtime/IO/DocumentFile.h"
 
 #include <algorithm>
+#include <cmath>
 #include <exception>
-#include <fstream>
-#include <sstream>
+#include <limits>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -1487,10 +1488,16 @@ void RenderGraph::clearOutputs()
 
 bool RenderGraph::validate(std::string& log) const
 {
+    return validateForLoad(log, RenderGraphLoadMode::Executable);
+}
+
+bool RenderGraph::validateForLoad(std::string& log, RenderGraphLoadMode mode) const
+{
+    const bool draft = mode == RenderGraphLoadMode::Draft;
     registerBuiltInRenderGraphPasses();
     log.clear();
 
-    if (nodes_.empty()) {
+    if (!draft && nodes_.empty()) {
         log = validationPrefix("graph has no nodes");
         return false;
     }
@@ -1535,7 +1542,7 @@ bool RenderGraph::validate(std::string& log) const
                     return false;
                 }
                 const std::string fullName = makeRenderGraphFieldName(node.name, field.name);
-                if (!presentationOutput.empty()) {
+                if (!draft && !presentationOutput.empty()) {
                     log = validationPrefix("multiple presentation outputs: '" + presentationOutput +
                         "' and '" + fullName + "'");
                     return false;
@@ -1616,7 +1623,7 @@ bool RenderGraph::validate(std::string& log) const
         reflections.emplace(node.name, std::move(reflection));
     }
 
-    if (outputs_.empty() && presentationOutput.empty()) {
+    if (!draft && outputs_.empty() && presentationOutput.empty()) {
         log = validationPrefix("graph has no marked output or presentation output");
         return false;
     }
@@ -1678,7 +1685,7 @@ bool RenderGraph::validate(std::string& log) const
                 "'");
             return false;
         }
-        if (!dstField->sharedProducerInput.empty()) {
+        if (!draft && !dstField->sharedProducerInput.empty()) {
             const auto sharedEdge = [&](const std::string& pass) {
                 return std::find_if(edges_.begin(), edges_.end(), [&](const RenderGraphEdge& candidate) {
                     return candidate.dstPass == pass && candidate.dstField == dstField->sharedProducerInput;
@@ -1708,6 +1715,10 @@ bool RenderGraph::validate(std::string& log) const
             return false;
         }
     }
+
+    // Retain identity, pass reflection and endpoint checks for editor input.
+    // The executor still validates connectivity and cycles before compilation.
+    if (draft) { return true; }
 
     for (const auto& [passName, reflection] : reflections) {
         for (const RenderGraphField& field : reflection.fields()) {
@@ -1883,12 +1894,20 @@ std::string serializeRenderGraphToString(const RenderGraph& graph)
 bool deserializeRenderGraphFromString(
     const std::string& text,
     RenderGraph& outGraph,
-    std::string& outMessage)
+    std::string& outMessage,
+    RenderGraphLoadMode mode)
 {
     try {
         nlohmann::json root = nlohmann::json::parse(text);
         if (!root.is_object() || root.value("version", 0) != 1) {
             outMessage = "Unsupported RenderGraph JSON version";
+            return false;
+        }
+
+        if (!root.at("nodes").is_array() ||
+            (root.contains("edges") && !root.at("edges").is_array()) ||
+            (root.contains("outputs") && !root.at("outputs").is_array())) {
+            outMessage = "RenderGraph nodes, edges and outputs must be arrays";
             return false;
         }
 
@@ -1906,17 +1925,27 @@ bool deserializeRenderGraphFromString(
         uint32_t maxEdgeId = 0;
         for (const nlohmann::json& nodeJson : root.at("nodes")) {
             RenderGraphNode node;
-            node.id = nodeJson.value("id", 0u);
+            const auto& id = nodeJson.at("id");
+            if (!id.is_number_unsigned() || id.get<uint64_t>() >= std::numeric_limits<uint32_t>::max()) {
+                outMessage = "Invalid RenderGraph node id";
+                return false;
+            }
+            node.id = id.get<uint32_t>();
             node.name = nodeJson.value("name", "");
             node.type = nodeJson.value("type", "");
             // Saved graphs use the current type without adding legacy entries
             // to the editor registry or changing node names and connections.
             normalizeSavedPassType(node.type);
             node.properties = nodeJson.value("properties", RenderGraphProperties::object());
+            if (!node.properties.is_object()) { outMessage = "RenderGraph node properties must be an object"; return false; }
             normalizeNodeDepthProperties(node.type, node.properties);
             if (nodeJson.contains("position")) {
                 node.uiX = nodeJson["position"].value("x", 0.0f);
                 node.uiY = nodeJson["position"].value("y", 0.0f);
+                if (!std::isfinite(node.uiX) || !std::isfinite(node.uiY)) {
+                    outMessage = "Invalid RenderGraph node position";
+                    return false;
+                }
             }
             maxNodeId = std::max(maxNodeId, node.id);
             graph.nodes_.push_back(std::move(node));
@@ -1924,6 +1953,11 @@ bool deserializeRenderGraphFromString(
 
         const nlohmann::json edgesJson = root.value("edges", nlohmann::json::array());
         for (const nlohmann::json& edgeJson : edgesJson) {
+            if (edgeJson.contains("id") && (!edgeJson["id"].is_number_unsigned() ||
+                    edgeJson["id"].get<uint64_t>() >= std::numeric_limits<uint32_t>::max())) {
+                outMessage = "Invalid RenderGraph edge id";
+                return false;
+            }
             maxEdgeId = std::max(maxEdgeId, edgeJson.value("id", 0u));
         }
         uint32_t generatedEdgeId = maxEdgeId + 1u;
@@ -1969,7 +2003,7 @@ bool deserializeRenderGraphFromString(
         graph.markDirty();
 
         std::string validationLog;
-        if (!graph.validate(validationLog)) {
+        if (!graph.validateForLoad(validationLog, mode)) {
             outMessage = validationLog;
             return false;
         }
@@ -1986,40 +2020,38 @@ bool deserializeRenderGraphFromString(
 bool saveRenderGraphToFile(
     const RenderGraph& graph,
     const std::filesystem::path& path,
-    std::string& outMessage)
+    std::string& outMessage,
+    std::optional<std::string>* version)
 {
-    std::error_code error;
-    if (path.has_parent_path()) {
-        std::filesystem::create_directories(path.parent_path(), error);
-        if (error) {
-            outMessage = error.message();
+    try {
+        auto text = serializeRenderGraphToString(graph);
+        if (io::writeDocument(path, text, outMessage, version) != io::DocumentWrite::Saved) {
             return false;
         }
-    }
-
-    std::ofstream file(path, std::ios::binary | std::ios::trunc);
-    if (!file) {
-        outMessage = "Failed to open RenderGraph file for writing";
+        if (version) { *version = std::move(text); }
+        outMessage = "Saved RenderGraph to " + io::pathUtf8(path);
+        return true;
+    } catch (const std::exception& e) {
+        outMessage = "Cannot save RenderGraph " + io::pathUtf8(path) + ": " + e.what();
         return false;
     }
-    file << serializeRenderGraphToString(graph);
-    outMessage = std::string("Saved RenderGraph to ") + path.string();
-    return true;
 }
 
 bool loadRenderGraphFromFile(
     const std::filesystem::path& path,
     RenderGraph& outGraph,
-    std::string& outMessage)
+    std::string& outMessage,
+    std::optional<std::string>* version)
 {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) {
-        outMessage = "Failed to open RenderGraph file";
+    io::DocumentText text;
+    if (!io::readDocument(path, text, outMessage)) { return false; }
+    if (!text) {
+        outMessage = "RenderGraph file not found: " + io::pathUtf8(path);
         return false;
     }
-    std::ostringstream stream;
-    stream << file.rdbuf();
-    return deserializeRenderGraphFromString(stream.str(), outGraph, outMessage);
+    if (!deserializeRenderGraphFromString(*text, outGraph, outMessage)) { return false; }
+    if (version) { *version = std::move(text); }
+    return true;
 }
 
 } // namespace metallic::render

@@ -366,6 +366,9 @@ struct RenderGraphCompileContext {
 
     // Reload must keep the last successful graph instead of an initial error material.
     bool shaderReload = false;
+    // World-bound material factors can change without rebuilding the graph.
+    // Immutable asset bindings can still specialize for opaque-only transport.
+    bool dynamicMaterialParameters = false;
 
     RenderWorld* world() const { return renderWorld; }
     RenderSubsystemHost* subsystems() const { return subsystemHost; }
@@ -818,6 +821,10 @@ private:
 // Input inherits one producer's scene; every connected listed input must come from it.
 // Unconnected inputs are allowed only when their reflection declares them optional.
 enum class RenderGraphSceneSource { None, World, Input };
+// Refresh reuses compiled code but must retire prior submissions first.
+// PerFrame also preserves every binding used by earlier submissions. It is
+// honored only when the entire submitted graph supports frame overlap.
+enum class MaterialParameterUpdate { Recompile, Refresh, PerFrame };
 struct RenderGraphSceneDependency {
     RenderGraphSceneSource source = RenderGraphSceneSource::None;
     std::vector<std::string> inputs;
@@ -827,6 +834,7 @@ struct RenderGraphSceneDependency {
     // Passes that read CPU primitive positions/indices directly (rather than
     // streaming through StreamerSubsystem) require full CPU geometry import.
     bool requireCpuGeometry = false;
+    MaterialParameterUpdate materialParameters = MaterialParameterUpdate::Recompile;
     bool operator==(const RenderGraphSceneDependency&) const = default;
 };
 

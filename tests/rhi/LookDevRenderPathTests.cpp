@@ -1,5 +1,6 @@
 #include "RHITest.h"
 #include "SharedPreviewDevice.h"
+#include "MaterialAccumulation.h"
 #include "Runtime/Render/RenderSample.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
 #include "Runtime/Render/Subsystem/RenderSubsystem.h"
@@ -14,11 +15,83 @@
 namespace metallic::tests {
 namespace {
 
+class RenderGraphDocumentSaveTest final : public RHITest
+{
+public:
+    RenderGraphDocumentSaveTest() { name = "render_graph_document_save"; type = RHITestType::Resource; }
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        namespace fs = std::filesystem;
+        const auto directory = context.outputDirectory / "render_graph_document_save";
+        fs::create_directories(directory);
+        const auto file = directory / u8"渲染图_🌕.metallic_graph.json";
+        fs::remove(file);
+        const auto contents = [&] {
+            std::ifstream input(file, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(input), {});
+        };
+        RenderSampleLoadResult sample;
+        std::string log;
+        if (!loadBuiltInRenderSample("lookdev-vbuffer", sample, log)) { return RHITestResult::fail(log); }
+        RenderGraph graph = sample.graph;
+        auto* scene = graph.findNode("VBuffer");
+        if (!scene) { return RHITestResult::fail("Missing VBuffer"); }
+        const auto id = scene->id;
+        auto properties = scene->properties;
+        properties["path"] = "资产/着色球_🌕.gltf";
+        graph.setNodeProperties(id, properties);
+        std::optional<std::string> version;
+        if (!saveRenderGraphToFile(graph, file, log, &version) || !version || *version != contents()) {
+            return RHITestResult::fail("Create-only save failed: " + log);
+        }
+        const auto original = *version;
+        RenderGraph copy;
+        std::optional<std::string> other;
+        if (saveRenderGraphToFile(graph, file, log, &other) || other ||
+            !loadRenderGraphFromFile(file, copy, log, &other) || other != version ||
+            !copy.findNode("VBuffer") || copy.findNode("VBuffer")->properties["path"] != properties["path"]) {
+            return RHITestResult::fail("Create-only or UTF-8 round trip failed: " + log);
+        }
+
+        properties["path"] = std::string(1, static_cast<char>(0xCA));
+        graph.setNodeProperties(id, properties);
+        if (saveRenderGraphToFile(graph, file, log, &version) || log.empty() ||
+            version != original || contents() != original) {
+            return RHITestResult::fail("Serialization failure replaced the old graph or its baseline");
+        }
+        properties["path"] = "edited.gltf";
+        graph.setNodeProperties(id, properties);
+        if (saveRenderGraphToFile(graph, file / "nested.json", log) || log.empty() || contents() != original) {
+            return RHITestResult::fail("Saving under a regular file must report a directory error");
+        }
+#if defined(_WIN32)
+        {
+            // MSVC file streams allow other readers but deny renaming the open file.
+            std::ifstream held(file, std::ios::binary);
+            if (!held || saveRenderGraphToFile(graph, file, log, &version) ||
+                !log.contains("Cannot publish") || contents() != original || version != original) {
+                return RHITestResult::fail("Failed replacement lost the original file or baseline: " + log);
+            }
+        }
+#endif
+        if (!saveRenderGraphToFile(graph, file, log, &version) || version == original ||
+            saveRenderGraphToFile(copy, file, log, &other) || contents() != version || other != original) {
+            return RHITestResult::fail("A stale graph replaced a more recent edit");
+        }
+        for (const auto& entry : fs::directory_iterator(directory)) {
+            if (entry.path().extension() == ".tmp") { return RHITestResult::fail("A temporary file leaked"); }
+        }
+        return RHITestResult::pass("UTF-8, create-only, serialization and I/O failures, stale graph writes");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(RenderGraphDocumentSaveTest);
+
 class LookDevRenderPathContractTest final : public RHITest
 {
 public:
     LookDevRenderPathContractTest() { name = "lookdev_render_path_contract"; type = RHITestType::Resource; }
-    RHITestResult run(RHITestContext&) override
+    RHITestResult run(RHITestContext& context) override
     {
         using namespace render;
         std::string log;
@@ -52,6 +125,17 @@ public:
                 RenderGraph reloaded;
                 if (!deserializeRenderGraphFromString(serializeRenderGraphToString(graph), reloaded, log) || !reloaded.validate(log)) {
                     return RHITestResult::fail("Standalone graph roundtrip failed: " + log);
+                }
+                if (desc.graphPath == "Pipelines/Samples/lookdev_vbuffer.metallic_graph.json") {
+                    const char* mode = !pt ? "deferred" : !deferred ? "pathtrace" : "comparison";
+                    const auto file = context.outputDirectory / "lookdev-exports" /
+                        (desc.id + "-" + mode + ".metallic_graph.json");
+                    if (!saveRenderGraphToFile(graph, file, log) || !loadRenderGraphFromFile(file, reloaded, log) ||
+                        !reloaded.validate(log) || supportsLookDevRenderPaths(reloaded) != (pt && deferred) ||
+                        serializeRenderGraphToString(reloaded) != serializeRenderGraphToString(graph) ||
+                        bool(reloaded.findNode("Reference")) != pt || bool(reloaded.findNode("Deferred")) != deferred) {
+                        return RHITestResult::fail(desc.id + ": standalone " + mode + " file failed: " + log);
+                    }
                 }
             }
             if (serializeRenderGraphToString(sample.graph) != original) { return RHITestResult::fail("Source graph was mutated"); }
@@ -97,6 +181,7 @@ public:
             for (bool isolated : {false, true}) {
                 RenderGraph graph = sample.graph;
                 if (isolated && !makeLookDevRenderGraph(sample.graph, path, graph, log)) { return RHITestResult::fail(log); }
+                AccumulationCountReceipt history("Reference");
                 RenderGraphPreviewRenderer preview;
                 preview.bindRuntimeScene(&document);
                 preview.setEnvironment(document.environment());
@@ -104,10 +189,26 @@ public:
                 if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
                         {.initialDecodeTimeoutMilliseconds = 10000}, log) ||
                     !metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)) { return RHITestResult::fail("Preview setup failed: " + log); }
-                for (uint32_t frame = 0; frame < 32; ++frame) {
-                    preview.setRawReadbackEnabled(frame == 31);
-                    if (!preview.render(graph, kSize, kSize, output, frame == 31)) { return RHITestResult::fail(preview.lastLog()); }
+                // A new geometry cut resets PT history on the GPU. Submitting 32
+                // frames from cold can therefore compare different sample counts.
+                // Prime HDRI scenes as in the LookDev material baseline, then check
+                // the actual count in the final history texture on both paths.
+                const auto* referencePass = graph.findNode("Reference");
+                const bool prime = pt && document.environment().enabled && !document.environment().path.empty() &&
+                    referencePass && referencePass->runtimeProperties.value("accumulate",
+                        referencePass->properties.value("accumulate", true));
+                const uint32_t primeFrames = prime ? 8u : 0u;
+                if (prime) { primeMaterialStreaming(preview, graph, *referencePass, kSize, kSize, primeFrames); }
+                constexpr uint32_t kFrames = 32;
+                for (uint32_t frame = 0; frame < kFrames; ++frame) {
+                    const bool last = frame + 1 == kFrames;
+                    preview.setRawReadbackEnabled(last);
+                    if (last && prime) { preview.setDebugObserver(&history); }
+                    const auto rendered = preview.render(graph, kSize, kSize, output, last);
+                    if (last && prime) { preview.setDebugObserver(nullptr); }
+                    if (!rendered) { return RHITestResult::fail(preview.lastLog()); }
                     const auto& stats = preview.executionStats();
+                    if (stats.executionId != primeFrames + frame) { return RHITestResult::fail("Unexpected frame ID"); }
                     bool sawPT = false, sawDeferred = false, sawVBuffer = false, sawCloudView = false, sawSlider = false;
                     for (const auto& node : stats.nodes) {
                         sawPT |= node.name == "Reference";
@@ -120,6 +221,12 @@ public:
                         sawVBuffer != (!isolated || !pt) || sawCloudView != (hasViewClouds && (!isolated || !pt)) ||
                         sawSlider != !isolated) {
                         return RHITestResult::fail("Unexpected executed passes in " + graph.name());
+                    }
+                }
+                if (prime) {
+                    const float count = history.read();
+                    if (count != float(kFrames)) {
+                        return RHITestResult::fail(graph.name() + ": incomplete LookDev PT history: " + std::to_string(count));
                     }
                 }
                 const auto& bytes = preview.readbackBytes();
@@ -135,13 +242,19 @@ public:
                         if ((value & 0x7c00u) == 0x7c00u) { return RHITestResult::fail("Nonfinite HDR"); }
                     }
                 } else { return RHITestResult::fail("Expected floating point HDR"); }
+                const std::string label = pt ? "PathTraceOnly" : "DeferredOnly";
+                {
+                    const auto filename = label + (isolated ? ".hdr.bin" : ".comparison.hdr.bin");
+                    std::ofstream hdr(context.outputDirectory / filename, std::ios::binary);
+                    hdr.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                    hdr.close();
+                    if (!hdr) { return RHITestResult::fail("HDR evidence write failed: " + filename); }
+                }
                 if (!isolated) { reference = bytes; }
                 else {
-                    if (reference != bytes) { return RHITestResult::fail("Isolated HDR differs from comparison branch"); }
-                    const std::string label = pt ? "PathTraceOnly" : "DeferredOnly";
-                    std::ofstream hdr(context.outputDirectory / (label + ".hdr.bin"), std::ios::binary);
-                    hdr.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-                    if (!hdr) { return RHITestResult::fail("HDR evidence write failed"); }
+                    if (reference != bytes) {
+                        return RHITestResult::fail(sample.desc.id + ": " + label + " HDR differs from comparison branch");
+                    }
                     if (!saveRenderGraphToFile(graph, context.outputDirectory / (label + ".metallic_graph.json"), log)) { return RHITestResult::fail(log); }
                     if (!preview.render(graph, kSize, kSize, "FinalBlit.color") ||
                         !saveRgba8Png(context.outputDirectory / (label + ".png"),

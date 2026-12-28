@@ -19,7 +19,8 @@ class VisibilityBufferMaterialPass final : public ComputePass {
 public:
     RenderGraphSceneDependency sceneDependency() const override
     {
-        return {RenderGraphSceneSource::Input, {"visibility", "rasterInfo"}};
+        return {.source = RenderGraphSceneSource::Input, .inputs = {"visibility", "rasterInfo"},
+            .materialParameters = MaterialParameterUpdate::Refresh};
     }
 
     std::span<const RenderSubsystemId> requiredSubsystems() const override
@@ -42,14 +43,9 @@ public:
     Result<> compile(const RenderGraphCompileContext& context, std::string& log) override
     {
         if (context.device == nullptr || context.runtimeScene == nullptr) { return makeError(Error::InvalidArgument); }
-        // Texture sampling/transmission belong to the full OpenPBR consumer.
-        // Reject these explicitly instead of silently displaying scalar substitutes.
-        for (const auto& material : context.runtimeScene->materials()) {
-            if (material.transmissionFactor > 0 || material.diffuseTransmissionFactor > 0 ||
-                (material.alphaMode == "BLEND" && material.baseColorFactor.w < 1)) {
-                log = "VisibilityBufferMaterialPass supports opaque scalar materials only";
-                return makeError(Error::Unsupported);
-            }
+        if (!validateParameters(*context.runtimeScene)) {
+            log = "VisibilityBufferMaterialPass supports opaque scalar materials only";
+            return makeError(Error::Unsupported);
         }
         if (!context.runtimeScene->textures().empty()) {
             log = "VisibilityBufferMaterialPass does not sample material textures";
@@ -82,6 +78,18 @@ public:
     }
 
 private:
+    // This visualization supports only opaque scalars. Check edits against
+    // that restriction without acquiring the shader again.
+    bool validateParameters(const scene::Scene& scene)
+    {
+        for (const auto& material : scene.materials()) {
+            if (material.transmissionFactor > 0 || material.diffuseTransmissionFactor > 0 ||
+                (material.alphaMode == "BLEND" && material.baseColorFactor.w < 1)) { return false; }
+        }
+        validatedMaterialRevision_ = scene.materialRevision();
+        return true;
+    }
+
     Result<> prepareMaterial(RenderGraphExecutionContext& context, bool prepare)
     {
         const auto visibility = context.inputTexture("visibility");
@@ -100,6 +108,8 @@ private:
             info.frameIndex != context.frameIndex() || info.width != context.width() || info.height != context.height()) {
             return makeError(Error::InvalidArgument);
         }
+        if (validatedMaterialRevision_ != context.runtimeScene()->materialRevision() &&
+            !validateParameters(*context.runtimeScene())) { return makeError(Error::Unsupported); }
         const auto& views = gpuScene->globalBufferViews();
         if (!views.validFor(gpuScene->drawSet().generation, gpuScene->drawSet().revision)) { return makeError(Error::InvalidArgument); }
         const auto* stream = gpuScene->visibilityStream({info.lightGridViewIndex, info.lightGridViewGeneration},
@@ -133,6 +143,7 @@ private:
     }
 
     PreparedComputeDispatch prepared_;
+    uint64_t validatedMaterialRevision_ = 0;
     ComputeKernel program_;
     Device* device_ = nullptr;
 };

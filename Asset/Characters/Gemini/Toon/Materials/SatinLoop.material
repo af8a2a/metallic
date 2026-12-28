@@ -1,0 +1,110 @@
+{
+  "type": "Metallic.MaterialInstance",
+  "version": 1,
+  "definitionVersion": 1,
+  "definition": "asset://Characters/Gemini/Toon/Materials/ToonFabric.materialdef",
+  "features": {
+    "doubleSided": true,
+    "alphaMode": "opaque"
+  },
+  "parameters": {
+    "normalScale": 0.0,
+    "occlusionStrength": 0.0,
+    "ior": 1.45
+  },
+  "valueParameters": {
+    "0": [
+      0.34,
+      0.3,
+      0.57,
+      1.0
+    ],
+    "1": [
+      0.58,
+      0.52,
+      0.88,
+      1.0
+    ],
+    "2": [
+      0.74,
+      0.74,
+      1.0,
+      1.0
+    ],
+    "3": [
+      0.71,
+      0.71,
+      0.71,
+      0.71
+    ],
+    "4": [
+      0.5,
+      0.5,
+      0.5,
+      0.5
+    ],
+    "5": [
+      0.06,
+      0.06,
+      0.06,
+      0.06
+    ],
+    "6": [
+      0.108,
+      0.108,
+      0.108,
+      0.108
+    ],
+    "7": [
+      0.06,
+      0.06,
+      0.06,
+      0.06
+    ],
+    "8": [
+      0.57,
+      0.57,
+      0.57,
+      0.57
+    ],
+    "9": [
+      0.53,
+      0.53,
+      0.53,
+      0.53
+    ],
+    "10": [
+      0.9,
+      0.9,
+      0.9,
+      0.9
+    ],
+    "11": [
+      0.094,
+      0.076,
+      0.242,
+      1.0
+    ],
+    "12": [
+      0.462,
+      0.355,
+      0.802,
+      1.0
+    ],
+    "13": [
+      0.94,
+      0.94,
+      0.94,
+      0.94
+    ],
+    "14": [
+      0.79,
+      0.79,
+      0.79,
+      0.79
+    ]
+  },
+  "resources": {
+    "customTexture0": "asset://Characters/Gemini/Toon/Textures/ShoeSatin_Folds.png"
+  }
+}

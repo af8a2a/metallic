@@ -1,4 +1,5 @@
-#include "Editor/EditorApplication.h"
+#include "Editor/EditorApplicationInternal.h"
+#include "Runtime/Render/Core/ShaderRegistry.h"
 
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -7,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 
 namespace metallic {
 
@@ -29,6 +31,37 @@ bool EditorApplication::runMaterialInspectorSmokeTest()
         return false;
     }
 
+    // The initial docking layout changes the viewport after the first frame.
+    // Let the normal resize debounce finish before measuring material edits.
+    for (uint32_t i = 0; i < editor_app_detail::kViewportResizeSettleFrames + 3; ++i) {
+        if (!renderFrame()) { return false; }
+    }
+    if (!expect(viewportTextureWidth_ == pendingViewportPreviewWidth_ &&
+            viewportTextureHeight_ == pendingViewportPreviewHeight_, "Viewport settled before editing")) { return false; }
+
+    // Count only warmed interactive frames. Even a shader-cache hit can hide
+    // an expensive repeat of pass compilation, so check both layers.
+    const auto pipelineStats = render::ShaderRegistry::instance().nativePipelineCacheStats(*device_);
+    if (!expect(bool(pipelineStats), "Read initial native pipeline statistics")) { return false; }
+    const auto renderEdit = [&]() {
+        const auto& stats = graphExecutor_->executionStats();
+        const auto graph = stats.graphGeneration;
+        const auto execution = stats.executionId;
+        if (!renderFrame()) { return false; }
+        const auto& next = graphExecutor_->executionStats();
+        if (!expect(next.graphGeneration == graph && next.executionId != execution,
+                "Parameter edit renders a new frame on the existing graph")) { return false; }
+        if (!expect(next.drainReasonMask == 0, "LookDev parameter edit must not drain prior GPU submissions")) { return false; }
+        for (const auto& phase : next.preparation) {
+            for (const auto& work : phase.cpuWork) {
+                if (work.name == "recompiledPasses") {
+                    return expect(work.value == 0, "Parameter edit recompiled a render pass");
+                }
+            }
+        }
+        return expect(false, "Parameter edit did not refresh scene bindings");
+    };
+    spdlog::info("[Smoke Material Inspector] Begin parameter edits");
     constexpr int32_t kMaterialIndex = 0;
     const auto resolvesMaterial = [&] {
         const auto indices = selectedMaterialIndices();
@@ -68,6 +101,8 @@ bool EditorApplication::runMaterialInspectorSmokeTest()
     const uint64_t sceneLifetime = scene_.sceneGraph().lifetimeRevision();
     ImRect roughnessRect;
     bool locatedRoughness = false;
+    bool locateColorButton = false;
+    ImRect colorButtonRect;
 
     // Use ImGui's existing navigation geometry to find the real control. This
     // avoids depending on font size, the user's saved docking layout, or a
@@ -96,7 +131,9 @@ bool EditorApplication::runMaterialInspectorSmokeTest()
         if (locateMaterial >= 0) {
             ImGui::PushID("MaterialInspector");
             ImGui::PushID(locateMaterial);
-            const ImGuiID id = ImGui::GetID("Roughness");
+            if (locateColorButton) { ImGui::PushID("Base color"); }
+            const ImGuiID id = ImGui::GetID(locateColorButton ? "##ColorButton" : "Roughness");
+            if (locateColorButton) { ImGui::PopID(); }
             ImGui::PopID();
             ImGui::PopID();
             ImGui::FocusWindow(window);
@@ -136,8 +173,13 @@ bool EditorApplication::runMaterialInspectorSmokeTest()
         }
         if (bothMaterials) { drawMaterialInspector(1); }
         if (locateMaterial >= 0 && GImGui->NavIdIsAlive) {
-            roughnessRect = ImGui::WindowRectRelToAbs(window, window->NavRectRel[ImGuiNavLayer_Main]);
-            locatedRoughness = roughnessRect.GetWidth() > 0.0f && roughnessRect.GetHeight() > 0.0f;
+            const auto rect = ImGui::WindowRectRelToAbs(window, window->NavRectRel[ImGuiNavLayer_Main]);
+            if (locateColorButton) {
+                colorButtonRect = rect;
+            } else {
+                roughnessRect = rect;
+                locatedRoughness = roughnessRect.GetWidth() > 0.0f && roughnessRect.GetHeight() > 0.0f;
+            }
         }
         ImGui::End();
         ImGui::Render();
@@ -170,7 +212,7 @@ bool EditorApplication::runMaterialInspectorSmokeTest()
             "A shading edit preserves scene and geometry identity")) {
         return false;
     }
-    if (!renderFrame() || !expect(viewportPreviewValid_, "Both comparison paths render after editing")) {
+    if (!renderEdit() || !expect(viewportPreviewValid_, "Both comparison paths render after editing")) {
         return false;
     }
 
@@ -183,16 +225,30 @@ bool EditorApplication::runMaterialInspectorSmokeTest()
     redoTransform();
     if (!expect(scene_.materials()[kMaterialIndex].roughnessFactor == edited.roughnessFactor &&
                 scene_.dirty() && transformCommandCursor_ == 1,
-            "Redo restores the edited material and dirty state") || !renderFrame()) {
+            "Redo restores the edited material and dirty state") || !renderEdit()) {
         return false;
     }
 
     // The CTest runner supplies a private copy of the scene. Never point this
     // smoke at a working asset when testing persistence.
-    saveScene();
-    if (!expect(!scene_.dirty() && savedTransformCommandCursor_ == 1 &&
+    auto& watch = characterWatch_.emplace();
+    watch.sceneFile = scene_.sourcePath();
+    watch.add(scene_.sourcePath());
+    watch.trackDocument(scene_.documentPath(), scene_.savedDocumentText());
+    auto time = editor::CharacterAssetWatch::Clock::now();
+    const auto poll = [&] {
+        time += std::chrono::milliseconds(251);
+        return watch.poll(false, time);
+    };
+    if (!expect(!poll() && saveScene(), "Save with character asset watch enabled") ||
+        !expect(!scene_.dirty() && savedTransformCommandCursor_ == 1 &&
                 std::filesystem::is_regular_file(scene_.documentPath()),
-            "Save writes the scene sidecar and establishes a clean history point")) {
+            "Save writes the scene sidecar and establishes a clean history point") ||
+        !expect(watch.sceneFile == scene_.documentPath() && !poll() && !poll(),
+            "Publishing the first sidecar must not schedule a reload") ||
+        !expect(saveScene() && !poll() && !poll() && resolvesMaterial() &&
+                scene_.resourceIdentity() == resourceIdentity && transformCommands_.size() == 1,
+            "Saving unchanged material preserves selection, identity and undo history")) {
         return false;
     }
     scene::SceneDocument reloaded;
@@ -271,6 +327,115 @@ bool EditorApplication::runMaterialInspectorSmokeTest()
         return false;
     }
 
+    // Open the real Base color popup and move inside the wheel's SV triangle.
+    // Use the popup's content origin and the swatch size so this scales with DPI.
+    locateColorButton = true;
+    inspectorFrame(ImVec2(-100.0f, -100.0f), false, kMaterialIndex);
+    locateColorButton = false;
+    const float unit = colorButtonRect.GetHeight();
+    if (!expect(unit > 0.0f, "Base color swatch is available")) { return false; }
+    const auto swatch = colorButtonRect.GetCenter();
+    inspectorFrame(swatch, false);
+    inspectorFrame(swatch, true);
+    inspectorFrame(swatch, false);
+    inspectorFrame(swatch, false);
+    if (!expect(!GImGui->OpenPopupStack.empty() && GImGui->OpenPopupStack.back().Window,
+            "Base color opens the picker")) { return false; }
+    const auto origin = GImGui->OpenPopupStack.back().Window->DC.CursorStartPos;
+    const ImVec2 center(origin.x + 6.0f * unit, origin.y + 6.5f * unit);
+    const ImVec2 end(center.x + unit, center.y);
+    const auto colorRevision = scene_.materialRevision();
+    const auto cursor = transformCommandCursor_;
+    inspectorFrame(center, false);
+    inspectorFrame(center, true);
+    const auto intermediate = scene_.materials()[kMaterialIndex];
+    inspectorFrame(end, true);
+    const auto recolored = scene_.materials()[kMaterialIndex];
+    if (!expect(!scene::materialPropertiesEqual(edited, intermediate) &&
+            !scene::materialPropertiesEqual(intermediate, recolored) &&
+            scene_.onlyMaterialParametersChangedSince(colorRevision) && transformCommandCursor_ == cursor,
+            "Dragging Base color previews consecutive RGB values before release")) { return false; }
+    inspectorFrame(end, false);
+    inspectorFrame(start, true);
+    inspectorFrame(start, false);
+    if (!expect(!inspectorPropertyEditing_ && transformCommandCursor_ == cursor + 1 &&
+            scene_.resourceIdentity() == resourceIdentity && scene_.geometryTransformRevision() == geometryRevision,
+            "Base color drag produces one command without replacing geometry") || !renderEdit()) { return false; }
+    undoTransform();
+    if (!expect(scene::materialPropertiesEqual(scene_.materials()[kMaterialIndex], edited) && !scene_.dirty(),
+            "Undo restores the saved color")) { return false; }
+    redoTransform();
+    if (!expect(scene::materialPropertiesEqual(scene_.materials()[kMaterialIndex], recolored) && scene_.dirty(),
+            "Redo restores the picked color")) { return false; }
+    const auto generation = sceneLoadGeneration_;
+    if (!expect(saveScene() && !poll() && !poll() && saveScene() && !poll() && !poll() &&
+                !scene_.dirty() && resolvesMaterial() && scene_.resourceIdentity() == resourceIdentity &&
+                transformCommandCursor_ == cursor + 1 && sceneLoadGeneration_ == generation,
+            "Color save and repeat save keep selection and history without a reload")) { return false; }
+    undoTransform();
+    if (!expect(scene_.dirty() && scene::materialPropertiesEqual(scene_.materials()[kMaterialIndex], edited),
+            "Undo after saving a color restores the previous color")) { return false; }
+    redoTransform();
+    if (!expect(!scene_.dirty() && scene::materialPropertiesEqual(scene_.materials()[kMaterialIndex], recolored),
+            "Redo after saving a color returns to the clean history point")) { return false; }
+    undoTransform();
+    // A pending export must survive acknowledgment of the editor's own write.
+    const auto dependency = scene_.documentPath().parent_path() / "watch-dependency.txt";
+    watch.add(dependency);
+    {
+        std::ofstream stream(dependency, std::ios::app);
+        stream << "external edit\n";
+        stream.close();
+        if (!expect(bool(stream), "Write isolated watch dependency")) { return false; }
+    }
+    if (!expect(!poll() && saveScene() && poll().assets && !poll(),
+            "Coalesced dependency change reported once across a color save")) { return false; }
+
+    // Cross opaque/transmitting and dielectric/conductor boundaries on the
+    // comparison graph, including the path tracer, then restore the saved state.
+    beginInspectorPropertyEdit(scene::kNullSceneEntity, sceneLifetime, MaterialEditValue{kMaterialIndex, edited});
+    for (float t : {0.5f, 1.0f, 0.0f}) {
+        auto properties = edited;
+        properties.baseColorFactor.w = 0.4f + 0.5f * t;
+        properties.metallicFactor = t;
+        properties.transmissionFactor = t == 0.5f ? t : 0.0f;
+        properties.diffuseTransmissionFactor = t == 0.0f ? 0.4f : 0.0f;
+        properties.ior = 1.0f + t;
+        properties.doubleSided = t == 1.0f ? !edited.doubleSided : edited.doubleSided;
+        properties.valueParameters[0] = t;
+        if (!applySceneEditValue(scene::kNullSceneEntity, MaterialEditValue{kMaterialIndex, properties}) ||
+            !renderEdit()) { return false; }
+    }
+    finishActiveInspectorPropertyTransaction();
+    undoTransform();
+    if (!expect(scene::materialPropertiesEqual(scene_.materials()[kMaterialIndex], edited) && !scene_.dirty(),
+            "Mixed factor undo restores the saved material") || !renderEdit()) { return false; }
+    // Reject unsupported edits before publishing a new scene revision. Use
+    // different programs on the same slot to exercise inspector cache updates.
+    const auto priorRevision = scene_.materialRevision();
+    auto custom = edited;
+    custom.valueProgram = R"({"version":1,"roughness":{"op":"parameter","index":1}})";
+    custom.transmissionFactor = 0.5f;
+    if (!expect(!applySceneEditValue(scene::kNullSceneEntity, MaterialEditValue{kMaterialIndex, custom}),
+            "Surface edits require an attenuationColor output for transmission")) { return false; }
+    custom.valueProgram = R"({"version":1,"attenuationColor":{"op":"parameter","index":2}})";
+    const auto& volume = materialProgramControls(kMaterialIndex, custom.valueProgram);
+    if (!expect(volume.parameterMask == 4u && volume.accepts(custom),
+            "OpenPBR transmission remains editable after replacing a program")) { return false; }
+    custom.diffuseTransmissionFactor = 0.5f;
+    if (!expect(!applySceneEditValue(scene::kNullSceneEntity, MaterialBatchEditValue{{{1, recolored}, {kMaterialIndex, custom}}}) &&
+            scene_.materialRevision() == priorRevision && !scene_.dirty(),
+            "An unsupported diffuse transmission edit cancels the entire batch before publication")) { return false; }
+    custom.valueProgram = R"({"version":1,"coverage":{"op":"parameter","index":3}})";
+    custom.alphaMode = "MASK";
+    const auto& coverage = materialProgramControls(kMaterialIndex, custom.valueProgram);
+    if (!expect(coverage.parameterMask == 8u && coverage.accepts(custom),
+            "Coverage-only programs retain both surface transmission controls")) { return false; }
+    const auto afterEdits = render::ShaderRegistry::instance().nativePipelineCacheStats(*device_);
+    if (!expect(afterEdits && afterEdits->nativeCreateCount == pipelineStats->nativeCreateCount,
+            "Parameter edits created a new native pipeline")) { return false; }
+    spdlog::info("[Smoke Material Inspector] End parameter edits");
+
     inspectFeatures = true;
     inspectorFrame(ImVec2(-100.0f, -100.0f), false);
     for (const auto* label : {"ProgramSignature:", "VisibilitySignature:", "PipelineSignature:", "Deferred compiler", "Ray-hit compiler"}) {
@@ -297,7 +462,110 @@ bool EditorApplication::runMaterialInspectorSmokeTest()
             "Adding a projector through the scene browser updates the authored scene") ||
         !expect(clickDecalButton("Remove decal") && scene_.decals().empty(),
             "Removing the projector through its inspector updates the authored scene")) { return false; }
-    spdlog::info("[Smoke Material Inspector] Passed decal projector add/remove, real Roughness drag, grouped undo/redo, material handoff, dirty state, save/reload and comparison rendering ({} -> {})",
+
+    // Exercise the actual conflict dialogs against a second writer. The first
+    // prompt is reached via a pending switch, so Cancel must also abort it.
+    auto external = reloaded.materials()[kMaterialIndex];
+    external.roughnessFactor = 0.12345f;
+    std::string saveMessage;
+    if (!expect(reloaded.setMaterialProperties(kMaterialIndex, external) && reloaded.save(saveMessage) &&
+                !poll() && poll().assets && !poll(),
+            "An external material change still requests exactly one reload")) { return false; }
+    const auto activate = [&](const char* title, const char* action) {
+        if (!renderFrame()) { return false; }
+        auto* modal = ImGui::FindWindowByName(title);
+        if (!expect(modal && modal->Active, title)) { return false; }
+        ImGui::ActivateItemByID(modal->GetID(action));
+        return renderFrame();
+    };
+    const auto commands = transformCommands_.size();
+    requestPendingSceneAction(PendingSceneAction::Clear);
+    if (!activate("Unsaved Scene Changes", "Save") || !activate("Scene Changed on Disk", "Cancel") ||
+        !expect(scene_.dirty() && !documentPromptOpen() && scene_.resourceIdentity() == resourceIdentity &&
+                transformCommands_.size() == commands, "Cancel keeps the current document and its undo stack")) { return false; }
+    if (!expect(!saveScene() && scene_.hasSaveConflict(), "Retry detects the same external edit")) { return false; }
+    const auto copyPath = editor_app_detail::resolveSceneAssetPath(sceneCopyPath_.c_str());
+    scene::SceneDocument copy;
+    if (!activate("Scene Changed on Disk", "Save Copy") ||
+        !expect(!documentPromptOpen() && scene_.dirty() && copy.load(copyPath) &&
+                copy.materials()[kMaterialIndex].roughnessFactor == edited.roughnessFactor &&
+                reloaded.load(scene_.documentPath()) && reloaded.materials()[kMaterialIndex].roughnessFactor == 0.12345f,
+            "Save Copy keeps both revisions and the dirty editor document")) { return false; }
+    if (!expect(!saveScene(), "The original still conflicts") ||
+        !activate("Scene Changed on Disk", "Replace Disk Version") ||
+        !expect(!documentPromptOpen() && !scene_.dirty() && !poll() && !poll() &&
+                transformCommands_.size() == commands && reloaded.load(scene_.documentPath()) &&
+                reloaded.materials()[kMaterialIndex].roughnessFactor == edited.roughnessFactor,
+            "Confirmed replacement keeps history and does not trigger the watcher")) { return false; }
+    external.roughnessFactor = 0.4321f;
+    if (!expect(reloaded.setMaterialProperties(kMaterialIndex, external) && reloaded.save(saveMessage) && !poll(),
+            "Publish a new external revision after the conflict is resolved")) { return false; }
+    const auto changes = poll();
+    std::string error;
+    if (!expect(changes.assets && refreshCharacterAssets(watch.preset(), changes, error) &&
+                waitForPendingSceneLoad(30000) && sceneLoadGeneration_ == generation + 1 &&
+                scene_.resourceIdentity() != resourceIdentity &&
+                scene_.materials()[kMaterialIndex].roughnessFactor == external.roughnessFactor &&
+                !characterWatch_->poll(true) && !characterWatch_->poll(true),
+            "One external save reloads once and publishes the external parameter")) { return false; }
+    external.roughnessFactor = 0.2468f;
+    if (!expect(reloaded.setMaterialProperties(kMaterialIndex, external) && reloaded.save(saveMessage) &&
+                scene_.setMaterialProperties(kMaterialIndex, edited) && !saveScene() &&
+                scene_.hasSaveConflict(), "Conflict before reloading the disk revision") ||
+        !activate("Scene Changed on Disk", "Discard Local and Reload") ||
+        !expect(!documentPromptOpen() && !scene_.dirty() && !characterWatch_->poll(true) &&
+                scene_.materials()[kMaterialIndex].roughnessFactor == external.roughnessFactor,
+            "Explicit reload publishes the disk copy without scheduling a second refresh")) { return false; }
+    // The same document can finish loading while a new edit is in progress.
+    // Saving at the switch prompt must not then install the pre-save snapshot.
+    const auto live = scene_.resourceIdentity();
+    beginSceneLoad(scene_.documentPath(), true);
+    beginInspectorPropertyEdit(scene::kNullSceneEntity, scene_.sceneGraph().lifetimeRevision(),
+        MaterialEditValue{kMaterialIndex, scene_.materials()[kMaterialIndex]});
+    if (!applySceneEditValue(scene::kNullSceneEntity, MaterialEditValue{kMaterialIndex, edited})) { return false; }
+    finishActiveInspectorPropertyTransaction();
+    if (!expect(scene_.dirty() && waitForPendingSceneLoad(30000) &&
+                pendingSceneAction_ == PendingSceneAction::CommitLoadedScene && readySceneLoad_ &&
+                readySceneLoad_->materials()[kMaterialIndex].roughnessFactor == external.roughnessFactor,
+            "A pre-save revision is staged behind the unsaved changes dialog") ||
+        !activate("Unsaved Scene Changes", "Save") ||
+        !expect(!documentPromptOpen() && !scene_.dirty() && !readySceneLoad_ &&
+                scene_.resourceIdentity() == live && scene_.materials()[kMaterialIndex].roughnessFactor == edited.roughnessFactor &&
+                reloaded.load(scene_.documentPath()) && reloaded.materials()[kMaterialIndex].roughnessFactor == edited.roughnessFactor,
+            "A staged reload cannot replace the just-saved material")) { return false; }
+    undoTransform();
+    if (!expect(scene_.dirty() && scene_.materials()[kMaterialIndex].roughnessFactor == external.roughnessFactor,
+            "The just-saved edit remains undoable after cancelling the stale reload")) { return false; }
+    redoTransform();
+    if (!expect(!scene_.dirty() && !characterWatch_->poll(true) && !characterWatch_->poll(true) &&
+                scene_.materials()[kMaterialIndex].roughnessFactor == edited.roughnessFactor,
+            "Redo returns to the saved point without pending self-reloads")) { return false; }
+    spdlog::info("[Smoke Material Inspector] Save superseded a staged reload and retained undo/redo");
+    // Also save during the CPU phase, when the watcher has already consumed
+    // a real dependency change. The new document supersedes the old request,
+    // but the dependency must still be delivered exactly once.
+    characterWatch_->add(dependency);
+    {
+        std::ofstream stream(dependency, std::ios::app);
+        stream << "another external edit\n";
+        stream.close();
+        if (!expect(bool(stream), "Write second dependency change")) { return false; }
+    }
+    const auto inFlight = characterWatch_->poll(true);
+    if (!expect(inFlight.assets && refreshCharacterAssets(characterWatch_->preset(), inFlight, error) &&
+                pendingSceneLoad_.valid(), "Stage an independent dependency reload")) { return false; }
+    undoTransform();
+    if (!expect(scene_.dirty() && saveScene() && !pendingSceneLoad_.valid() && !readySceneLoad_ &&
+                scene_.resourceIdentity() == live && characterWatch_->poll(true).assets && !characterWatch_->poll(true),
+            "Saving during CPU load preserves the independent dependency change exactly once")) { return false; }
+    redoTransform();
+    if (!expect(scene_.dirty() && saveScene() && !characterWatch_->poll(true) &&
+                scene_.materials()[kMaterialIndex].roughnessFactor == edited.roughnessFactor,
+            "The original redo chain remains valid after superseding a CPU load")) { return false; }
+    spdlog::info("[Smoke Material Inspector] Save during CPU load retained the external dependency change");
+    characterWatch_.reset();
+    spdlog::info("[Smoke Material Inspector] Local saves kept selection and undo, one external refresh, cancel/copy/replace/reload passed");
+    spdlog::info("[Smoke Material Inspector] Passed decal projector add/remove, Base color wheel and Roughness drags, grouped undo/redo, material handoff, dirty state, save/reload and comparison rendering ({} -> {})",
         before.roughnessFactor, edited.roughnessFactor);
     return true;
 }

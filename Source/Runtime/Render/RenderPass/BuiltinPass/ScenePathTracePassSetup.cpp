@@ -558,7 +558,7 @@ Result<> ScenePathTracePass::prepare(const RenderGraphCompileContext& context, s
     if (currentGroomRT != compiledGroomRayTracing_) { return compile(context, log); }
     if (const auto binding = sceneResources_.materialBinding()) {
         if ((binding->hasFiberMaterials() || currentGroomRT) != compiledSceneHasFiber_ ||
-            (binding->strictlyOpaqueSurface() && !currentGroomRT) != compiledSceneStrictlyOpaque_ ||
+            (!context.dynamicMaterialParameters && binding->strictlyOpaqueSurface() && !currentGroomRT) != compiledSceneStrictlyOpaque_ ||
             binding->hasAlphaCoverage() != compiledSceneHasAlphaCoverage_) {
             return compile(context, log);
         }
@@ -1066,7 +1066,7 @@ std::string ScenePathTracePass::stringProperty(
 void ScenePathTracePass::updateMaterialProgramBins()
 {
     const auto generation = sceneResources_.materialGeneration();
-    if (materialProgramBinGeneration_ == generation->serial()) { return; }
+    if (materialProgramBinGeneration_ == generation->classificationSerial()) { return; }
     // The current built-in compiler selects conservative OpenPBR variants.
     // Binning/dispatch use their complete compiled ProgramKey and handle,
     // not a BSDF class or a source instance number.
@@ -1104,8 +1104,8 @@ void ScenePathTracePass::updateMaterialProgramBins()
     for (const auto& bin : materialProgramBins_) { families.push_back(bin.family); }
     materialClosureClassification_ = MaterialClosureClassification::create(families);
     spdlog::info("[MaterialClosureClassification] generation={} programs={} families={} backgroundPrograms=1 mode=fused",
-        generation->serial(), materialClosureClassification_.programCount, materialClosureClassification_.closureFamilyCount);
-    materialProgramBinGeneration_ = generation->serial();
+        generation->classificationSerial(), materialClosureClassification_.programCount, materialClosureClassification_.closureFamilyCount);
+    materialProgramBinGeneration_ = generation->classificationSerial();
 }
 
 bool ScenePathTracePass::validateMaterialTarget(std::string& log) const

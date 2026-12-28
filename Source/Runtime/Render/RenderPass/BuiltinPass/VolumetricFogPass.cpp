@@ -103,7 +103,7 @@ public:
     RenderGraphSceneDependency sceneDependency() const override
     {
         return {.source = RenderGraphSceneSource::Input, .inputs = {"depth", "rasterInfo", "accelerationStructure"},
-            .recompileOnTransform = false};
+            .recompileOnTransform = false, .materialParameters = MaterialParameterUpdate::Refresh};
     }
     std::span<const RenderSubsystemId> requiredSubsystems() const override
     {
@@ -583,7 +583,7 @@ public:
     RenderGraphSceneDependency sceneDependency() const override
     {
         return {.source = RenderGraphSceneSource::Input, .inputs = {"integrated", "view"},
-            .recompileOnTransform = false};
+            .recompileOnTransform = false, .materialParameters = MaterialParameterUpdate::Refresh};
     }
     RenderPassReflection reflect(const RenderGraphCompileContext&) const override
     {

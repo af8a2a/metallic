@@ -25,7 +25,7 @@ struct MaterialBinning::Allocation {
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t tileCount = 0;
-    uint32_t binCount = 0;
+    uint32_t binCapacity = 0;
     bool sparse = false;
     bool twoPass = false;
     bool pixelMode = false;
@@ -91,8 +91,9 @@ Result<MaterialBinningResult> MaterialBinning::record(
     const uint64_t tileCount = columns * rows;
     const bool sparse = desc.programBinCount != 0;
     const uint32_t binCount = sparse ? desc.programBinCount : kMaterialClassCount;
+    const uint32_t binCapacity = sparse && desc.programBinCapacity != 0 ? desc.programBinCapacity : binCount;
     const uint64_t shadingMaterialBytes = uint64_t(desc.shadingMaterialCount) * sizeof(SceneMaterialData);
-    if (sparse && (binCount > kMaxMaterialProgramBins || desc.materialProgramBins.empty() ||
+    if (sparse && (binCount > binCapacity || binCapacity > kMaxMaterialProgramBins || desc.materialProgramBins.empty() ||
         desc.materialProgramBins.size() != desc.shadingMaterialCount ||
         std::any_of(desc.materialProgramBins.begin(), desc.materialProgramBins.end(),
             [binCount](uint32_t bin) { return bin == 0 || bin >= binCount; }))) {
@@ -110,17 +111,17 @@ Result<MaterialBinningResult> MaterialBinning::record(
         return makeError(Error::InvalidArgument);
     }
     if (desc.splitVoxelBins && (!sparse || binCount < 3u || (binCount & 1u) == 0u ||
-        binCount > kMaterialBinSinglePassMaxBins || desc.mode == MaterialBinningMode::ScalarizedPixel)) {
+        binCapacity > kMaterialBinSinglePassMaxBins || desc.mode == MaterialBinningMode::ScalarizedPixel)) {
         log = "Voxel-split material binning requires an odd sparse program bin count in [3, 8] in tile mode";
         return makeError(Error::InvalidArgument);
     }
-    const bool needProgramBins = sparse && binCount > 2u;
-    const bool singlePassSparse = needProgramBins && binCount <= kMaterialBinSinglePassMaxBins &&
+    const bool needProgramBins = sparse && binCapacity > 2u;
+    const bool singlePassSparse = needProgramBins && binCapacity <= kMaterialBinSinglePassMaxBins &&
         desc.mode != MaterialBinningMode::ScalarizedPixel;
     const bool twoPass = needProgramBins && !singlePassSparse;
     const bool pixelMode = twoPass && desc.width <= 65535u && desc.height <= 65535u &&
         (desc.mode == MaterialBinningMode::ScalarizedPixel ||
-            (desc.mode == MaterialBinningMode::Auto && binCount > kMaterialBinPixelModeAutoThreshold));
+            (desc.mode == MaterialBinningMode::Auto && binCapacity > kMaterialBinPixelModeAutoThreshold));
     const size_t classifyMode = !sparse ? 0u
         : (pixelMode ? 4u
             : (singlePassSparse ? (desc.splitVoxelBins ? 6u : 5u)
@@ -219,7 +220,7 @@ Result<MaterialBinningResult> MaterialBinning::record(
         allocation = std::make_shared<Allocation>();
         allocations_.push_back(allocation);
     }
-    if (allocation->tileCount != tileCount || allocation->binCount != binCount ||
+    if (allocation->tileCount != tileCount || allocation->binCapacity != binCapacity ||
         allocation->sparse != sparse || allocation->twoPass != twoPass ||
         allocation->pixelMode != pixelMode ||
         (pixelMode && (allocation->width != desc.width || allocation->height != desc.height))) {
@@ -227,14 +228,14 @@ Result<MaterialBinningResult> MaterialBinning::record(
         allocation->initialized = false;
         // Tile mode: each nonempty tile task owns at least one pixel (8B/task).
         // Pixel mode: tightly compacted packed (x | (y << 16)) list (4B/pixel, rounded to 8B for DataBuffer stride alignment).
-        const uint64_t taskCapacity = sparse ? tileCount * std::min(binCount, 32u)
+        const uint64_t taskCapacity = sparse ? tileCount * std::min(binCapacity, 32u)
             : tileCount * kMaterialClassCount;
         const uint64_t pixelListBytes = ((uint64_t(desc.width) * desc.height + 1ull) / 2ull) * 8ull;
-        const uint64_t pixelBinStrideBytes = binCount <= 16u ? 16ull : (binCount <= 256u ? 32ull : 64ull);
+        const uint64_t pixelBinStrideBytes = binCapacity <= 16u ? 16ull : (binCapacity <= 256u ? 32ull : 64ull);
         const uint64_t sizes[] = {
-            uint64_t(binCount) * 8,
+            uint64_t(binCapacity) * 8,
             pixelMode ? pixelListBytes : taskCapacity * 8,
-            uint64_t(binCount) * 12,
+            uint64_t(binCapacity) * 12,
             twoPass ? uint64_t(tileCount) * 4 : 0,
             twoPass ? uint64_t(tileCount) * pixelBinStrideBytes : 0,
         };
@@ -253,7 +254,7 @@ Result<MaterialBinningResult> MaterialBinning::record(
         allocation->width = desc.width;
         allocation->height = desc.height;
         allocation->tileCount = static_cast<uint32_t>(tileCount);
-        allocation->binCount = binCount;
+        allocation->binCapacity = binCapacity;
         allocation->sparse = sparse;
         allocation->twoPass = twoPass;
         allocation->pixelMode = pixelMode;
@@ -334,8 +335,9 @@ Result<MaterialBinningResult> MaterialBinning::record(
         .instances = writer.bufferSpan(desc.instances, 160, 16),
         .materials = writer.bufferSpan(desc.materials, sizeof(GPUSceneGPUMaterialRecord), 16),
         .shadingMaterials = writer.bufferSpan(desc.shadingMaterials, {0, shadingMaterialBytes}, sizeof(SceneMaterialData), 16),
-        .bins = writer.bufferSpan(buffers[0].get(), 8, 8), .tiles = writer.bufferSpan(buffers[1].get(), 8, 8),
-        .arguments = writer.bufferSpan(buffers[2].get(), 4, 4),
+        .bins = writer.bufferSpan(buffers[0].get(), {0, uint64_t(binCount) * 8}, 8, 8),
+        .tiles = writer.bufferSpan(buffers[1].get(), 8, 8),
+        .arguments = writer.bufferSpan(buffers[2].get(), {0, uint64_t(binCount) * 12}, 4, 4),
         .streamRecords = desc.streamRecords ? writer.bufferSpan(desc.streamRecords, 4, 4) : GPUBufferSpan{},
         .streamGroups = desc.streamGroups ? writer.bufferSpan(desc.streamGroups, 112, 16) : GPUBufferSpan{},
         .width = desc.width, .height = desc.height, .tileCount = static_cast<uint32_t>(tileCount),
@@ -370,7 +372,7 @@ Result<MaterialBinningResult> MaterialBinning::record(
     if (!result) { return makeError(result.error()); }
     allocation->initialized = true;
     output = {.bins = buffers[0].get(), .tiles = buffers[1].get(),
-        .arguments = buffers[2].get(), .binCount = binCount, .pixelMode = pixelMode};
+        .arguments = buffers[2].get(), .binCount = binCount, .binCapacity = binCapacity, .pixelMode = pixelMode};
     return output;
 }
 

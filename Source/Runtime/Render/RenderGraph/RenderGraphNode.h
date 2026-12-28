@@ -3,6 +3,7 @@
 #include "Runtime/Render/RenderGraph/RenderGraphTypes.h"
 
 #include <filesystem>
+#include <optional>
 
 namespace metallic::render {
 struct RenderGraphNode {
@@ -27,6 +28,10 @@ struct RenderGraphOutput {
     std::string passName;
     std::string fieldName;
 };
+
+// Drafts may be between wiring operations. Runtime loading and execution
+// always require the complete graph contract.
+enum class RenderGraphLoadMode { Executable, Draft };
 
 class RenderGraph {
 public:
@@ -89,10 +94,12 @@ private:
     uint32_t nextEdgeId_ = 1;
     bool dirty_ = true;
 
+    bool validateForLoad(std::string& log, RenderGraphLoadMode mode) const;
     friend bool deserializeRenderGraphFromString(
         const std::string& text,
         RenderGraph& outGraph,
-        std::string& outMessage);
+        std::string& outMessage,
+        RenderGraphLoadMode mode);
 };
 
 bool splitRenderGraphFieldName(
@@ -105,14 +112,19 @@ std::string serializeRenderGraphToString(const RenderGraph& graph);
 bool deserializeRenderGraphFromString(
     const std::string& text,
     RenderGraph& outGraph,
-    std::string& outMessage);
+    std::string& outMessage,
+    RenderGraphLoadMode mode = RenderGraphLoadMode::Executable);
+// Editors pass the exact text returned by load. An empty version means
+// create-only. Exporters that own their destination may omit the version.
 bool saveRenderGraphToFile(
     const RenderGraph& graph,
     const std::filesystem::path& path,
-    std::string& outMessage);
+    std::string& outMessage,
+    std::optional<std::string>* version = nullptr);
 bool loadRenderGraphFromFile(
     const std::filesystem::path& path,
     RenderGraph& outGraph,
-    std::string& outMessage);
+    std::string& outMessage,
+    std::optional<std::string>* version = nullptr);
 
 } // namespace metallic::render

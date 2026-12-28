@@ -337,7 +337,7 @@ public:
 
     RenderGraphSceneDependency sceneDependency() const override
     {
-        return {.source = RenderGraphSceneSource::Input, .inputs = {"depth", "rasterInfo"}, .recompileOnTransform = false};
+        return {.source = RenderGraphSceneSource::Input, .inputs = {"depth", "rasterInfo"}, .recompileOnTransform = false, .materialParameters = MaterialParameterUpdate::Refresh};
     }
 
     std::span<const RenderSubsystemId> requiredSubsystems() const override
