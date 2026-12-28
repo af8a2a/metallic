@@ -74,7 +74,7 @@ internal float4 sampleMaterialValueTextureScalar(uint customTextureIndex, uint c
         sceneTextureSamplingMetadata(), info, uv, policy, dxLod, dy, context.normalizedRayLod, linearColor);
 }
 
-internal float4 sampleMaterialValueTexture(MaterialValueInstance instance, MaterialValueParameters material, uint slot, float2 uv,
+public float4 sampleMaterialValueTexture(MaterialValueInstance instance, MaterialValueParameters material, uint slot, float2 uv,
     uint policy, float4 dxLod, float4 dy, MaterialValueTextureContext context, bool linearColor)
 {
     uint customTextureIndex = 0xffffffffu;

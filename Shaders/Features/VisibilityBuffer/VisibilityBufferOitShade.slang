@@ -193,16 +193,19 @@ void visibilityBufferOitShadeMain(uint3 dispatchId : SV_DispatchThreadID)
         }
 
         uint seed = hash(pixel.x + pixel.y * push.width + i * 747796405u);
-        DeferredLumenReceiver dummyReceiver = {};
+        DeferredLumenReceiver layerReceiver = {};
         Metallic.TerrainVT::TerrainVTProjection dummyTerrain = {};
         float3 layerRadiance = shadeVisibilitySurface(
-            ray, hit, pixel, rayPixel, layerPush, seed, dummyReceiver, dummyTerrain, -1, false);
+            ray, hit, pixel, rayPixel, layerPush, seed, layerReceiver, dummyTerrain, -1, false);
         if (any(isnan(layerRadiance)) || any(isinf(layerRadiance))) {
             layerRadiance = float3(0.0);
         }
         layerRadiance = max(layerRadiance, float3(0.0));
 
-        float alpha = layerOpacity[i];
+        // The list stores texture coverage. A thin fabric can also transmit
+        // light through its covered area, depending on the viewing angle.
+        float alpha = layerOpacity[i] * (1.0 - layerReceiver.layerTransmittance);
+        if (alpha <= 0.004) { continue; }
         accumRgb += transmittance * (alpha * layerRadiance);
         transmittance *= (1.0 - alpha);
         if (frontDepth <= 0.0) {

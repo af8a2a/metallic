@@ -16,10 +16,12 @@ enum class MaterialClosureFamily : uint32_t { SingleSlabClosure, DualSlabClosure
 // 0 = standard Slab (Lambert + anisotropic GGX + Charlie fuzz);
 // 1 = Fujii Oren-Nayar rough diffuse;
 // 2 = StylizedToon (2/3-band cel ramp + warm terminator + view-driven hair angel-ring + rim).
+// 3 = GF2Toon (VividRP ramp atlas, face and hair maps, wrapped diffuse and stylized GGX).
 inline constexpr uint32_t kSlabCustomKernelNone = 0u;
 inline constexpr uint32_t kSlabCustomKernelOrenNayar = 1u;
 inline constexpr uint32_t kSlabCustomKernelStylizedToon = 2u;
-inline constexpr uint32_t kSlabCustomKernelMax = kSlabCustomKernelStylizedToon;
+inline constexpr uint32_t kSlabCustomKernelGF2Toon = 3u;
+inline constexpr uint32_t kSlabCustomKernelMax = kSlabCustomKernelGF2Toon;
 
 // Physical Substrate-like Slab record (80 bytes, 5 x float4, std430-aligned).
 // Default values form a pure Lambertian diffuse slab (f0 = f90 = 0, fuzzWeight = 0)

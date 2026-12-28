@@ -98,6 +98,7 @@ public static const bool kExportSubsurfaceBuffers = METALLIC_DEFERRED_SUBSURFACE
 
 public struct DeferredLumenReceiver
 {
+    public float layerTransmittance;
     public float4 positionAndDepth;
     public float3 normal;
     public float3 diffuse;
@@ -506,6 +507,7 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
     program.program.applyEvaluatedFrame(hit);
     seed = program.program.evaluatedSeed();
     SceneSurfaceSummary summary = program.program.surfaceSummary();
+    receiver.layerTransmittance = summary.layerTransmittance;
     if (summary.unlit) { return summary.baseColor; }
     float3 viewDirection = -ray.direction;
     RasterLightVisibility visibility;

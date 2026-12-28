@@ -1132,6 +1132,10 @@ if(Python3_Interpreter_FOUND)
                 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" LABELS "editor;lookdev;gpu" RESOURCE_LOCK MetallicEditor TIMEOUT 1500)
         endif()
     endif()
+    add_test(NAME MetallicProjectAssetTests
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/TestInitializeProject.py")
+    set_tests_properties(MetallicProjectAssetTests PROPERTIES
+        LABELS "scene;character;cpu" TIMEOUT 30)
     add_test(NAME MetallicGeminiCharacterTests
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/TestGeminiCharacter.py")
     set_tests_properties(MetallicGeminiCharacterTests PROPERTIES

@@ -30,6 +30,9 @@ const char* closureOpName(const MaterialClosureNode& node)
         if (customKernel == kSlabCustomKernelStylizedToon) {
             return "CustomClosure:StylizedToon";
         }
+        if (customKernel == kSlabCustomKernelGF2Toon) {
+            return "CustomClosure:GF2Toon";
+        }
         return "Slab";
     }
     return node.op == MaterialClosureOp::Mix ? "Mix" : "Layer";
@@ -329,6 +332,12 @@ LoweredMaterialClosure lowerMaterialClosure(const MaterialClosureIR& ir, const R
     const auto nodes = ir.nodes();
     const uint32_t rootIndex = ir.root();
     const auto& root = nodes[rootIndex];
+    // GF2's ramp controls occupy the auxiliary record of a single closure.
+    if (root.op != MaterialClosureOp::Slab && std::any_of(nodes.begin(), nodes.end(), [](const auto& n) {
+            return n.op == MaterialClosureOp::Slab && n.slab.fuzzColor[3] == kSlabCustomKernelGF2Toon;
+        })) {
+        throw std::invalid_argument("GF2Toon must be the root closure and cannot be mixed or layered");
+    }
     if (metric.closureRecordCount > profile.maxClosures) {
         uint32_t seenClosures = 0;
         uint32_t offendingIndex = rootIndex;

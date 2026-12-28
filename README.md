@@ -58,6 +58,8 @@
 HighQualityCharacter.exe --lumen-dlss --lookdev-preset Asset/Characters/Gemini/GeminiWalk.lookdev_preset.json
 ```
 
+**[Lisbeth GF2 卡通渲染](Tools/ToonCharacter/README.md)** 可在 Codex 选择 `HighQualityCharacter - Lisbeth GF2 Toon` 启动。构建 `Metallic`、`LookDev` 或 `HighQualityCharacter` 时会用 Python 3 检查 93 项资产的 SHA-256。缺失或损坏时优先使用缓存，否则从 [GitHub Release](https://github.com/af8a2a/metallic/releases/tag/lisbeth-gf2-v1) 下载约 105.5 MiB。也可运行 `python -B scripts/InitializeProject.py` 提前安装，追加 `--check` 只做离线检查。自行修改资产时，可将 CMake 选项 `METALLIC_INITIALIZE_ASSETS_ON_BUILD` 设为 `OFF`，避免构建时恢复发行版。
+
 > [!NOTE]
 > 仓库内置 `CharacterRigSubsystem` 运行时、GPU DQS + 单 Pass 稀疏形变内核、编辑器 **`Character Rig`** 控制面板以及 `Tools/` 下的角色/服装/毛发转换工具链。下列对比图使用本地外部角色与服装资产，在 RTX 5070 Ti 旗舰管线（Lumen GI + SkinSSS + 3D Groom 发丝/眉睫 + DLSS-DLAA）上实时渲染。**这些对比图中的角色与服装保留在本地，CI 自动跳过依赖它们的测试。**
 

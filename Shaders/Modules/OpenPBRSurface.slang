@@ -30,6 +30,7 @@ import CharacterDynamicWrinkles;
 #endif
 #if METALLIC_CUSTOM_MATERIALS
 import SlabClosure;
+__include "GF2ToonSurface.slang";
 #endif
 
 #ifndef METALLIC_DEFERRED_FAST_PATH
@@ -1192,6 +1193,8 @@ public struct SceneSingleSlabModel : ISceneSlabModel
             closure.tangent = packStylizedHeadBasis(headFwdWS, headRightWS);
         } else if (isToon) {
             closure.normal.w = packStylizedAuxParam(inputs.second.diffuseRoughness.w, 0.0);
+        } else if (inputs.first.fuzzColor.w == float(kSlabCustomKernelGF2Toon)) {
+            closure.normal.w = inputs.second.diffuseRoughness.w;
         }
         return closure;
     }
@@ -1221,6 +1224,8 @@ public struct SceneDualSlabModel : ISceneSlabModel
             closure.tangent = packStylizedHeadBasis(headFwdWS, headRightWS);
         } else if (isToon) {
             closure.firstNormal.w = packStylizedAuxParam(inputs.second.diffuseRoughness.w, 0.0);
+        } else if (inputs.first.fuzzColor.w == float(kSlabCustomKernelGF2Toon)) {
+            closure.firstNormal.w = inputs.second.diffuseRoughness.w;
         }
         return closure;
     }
@@ -1285,9 +1290,17 @@ public struct SceneSlabMaterialProgram<TModel : ISceneSlabModel> : ISceneSurface
                 float3(dot(viewWS, orthoT), dot(viewWS, orthoB), dot(viewWS, smoothN)),
                 float3(0.0, 0.0, 1.0));
         }
-        let values = evaluateMaterialSlab(materialIndex, context.positionWS, context.geometryNormalWS, context.texCoord0,
+        var values = evaluateMaterialSlab(materialIndex, context.positionWS, context.geometryNormalWS, context.texCoord0,
             sceneMaterialValueParameters(transport), valueContext, specializedProgramId);
         SurfaceMaterialResult<Closure> result = (SurfaceMaterialResult<Closure>)0;
+        summary = summarizeSlabSurface(values.inputs);
+        if (values.inputs.first.fuzzColor.w == float(kSlabCustomKernelGF2Toon)) {
+            float3 forward, right;
+            loadSceneCharacterHeadBasisWS(forward, right);
+            resolveGF2Toon(values.inputs, summary, values.emission, frame, sceneMaterialValueParameters(transport),
+                materialIndex, transport.terrainLayerBinding.z & 7u, context.texCoord0, valueContext,
+                -rayDirection, forward, right, context.shadingNormalWS);
+        }
         result.closure = model.resolve(values.inputs, frame);
         if (values.inputs.firstNormalTS.w > 0.5) {
             frame.normal = resolveSceneSlabNormal(values.inputs.firstNormalTS, frame);
@@ -1309,7 +1322,6 @@ public struct SceneSlabMaterialProgram<TModel : ISceneSlabModel> : ISceneSurface
             frame.normal = Metallic::safeNormalize(lerp(frame.normal, animeFaceNormal, smoothWeight), animeFaceNormal);
         }
         result.emission = values.emission;
-        summary = summarizeSlabSurface(values.inputs);
         return result;
     }
 };

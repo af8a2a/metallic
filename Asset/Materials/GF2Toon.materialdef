@@ -1,0 +1,80 @@
+{
+  "type": "Metallic.MaterialDefinition",
+  "version": 1,
+  "definitionVersion": 1,
+  "implementation": "Slab.Surface",
+  "defaults": {
+    "valueParameterMetadata": [
+      { "slot": 0, "name": "Base tint", "type": "color", "max": 5 },
+      { "slot": 1, "name": "Shadow tint", "type": "color" },
+      { "slot": 2, "name": "Rim color", "type": "color" },
+      { "slot": 3, "name": "Sheen color", "type": "color" },
+      { "slot": 4, "name": "Cel blend / wrap / offset + 0.5 / row", "type": "vector" },
+      { "slot": 5, "name": "Specular / sheen / rim / stylize", "type": "vector", "max": 4 },
+      { "slot": 6, "name": "Roughness / metalness / AO / anisotropy", "type": "vector", "min": -1, "max": 1 },
+      { "slot": 7, "name": "Rim, spec shadow, MatCap gain & tint or eye floor & overlay", "type": "vector", "min": -1, "max": 2 },
+      { "slot": 8, "name": "Cast shadow / IBL specular / ambient / ramp softness", "type": "vector", "max": 2 },
+      { "slot": 9, "name": "Face SDF / iris shape / silk or fiber tint", "type": "vector", "max": 2 },
+      { "slot": 10, "name": "Face specular / pupil optics / skin tint", "type": "vector", "max": 2 },
+      { "slot": 11, "name": "Primary hair lobe / pupil tint / fabric sheen", "type": "vector", "min": -1, "max": 128 },
+      { "slot": 12, "name": "Secondary hair lobe / caustics / stocking density", "type": "vector", "min": -1, "max": 128 },
+      { "slot": 13, "name": "Hair UV slide / primary catchlight / knit", "type": "vector", "min": -1, "max": 4 },
+      { "slot": 14, "name": "Hair fiber shaping or secondary catchlight", "type": "vector", "max": 128 },
+      { "slot": 15, "name": "Eye UV transform or lit type, backlight, Fresnel", "type": "vector", "min": -1, "max": 4 }
+    ],
+    "valueParameters": {
+      "0": [1, 1, 1, 1],
+      "1": [0.45, 0.36, 0.48, 1],
+      "2": [1, 0.92, 0.88, 1],
+      "3": [0.86, 0.9, 0.98, 1],
+      "4": [0.7, 0.34, 0.5, 0],
+      "5": [1, 0.15, 0.12, 0.2],
+      "6": [0.5, 0, 0.6, 0],
+      "7": [0.5, 0, 1, 0.2],
+      "8": [0.7, 0.55, 1, 0.08],
+      "9": [0.1, 0.3, 0.24, 0.11],
+      "10": [0.1, 0.24, 0.04, 0.72],
+      "11": [-0.15, 48, 0.08, 0.45],
+      "12": [0.2, 20, 0.05, 0.25],
+      "13": [0.03, 0.14, 0, 1.55],
+      "14": [36, 0.45, 0.17, 0.35],
+      "15": [0, 0, 0, 0]
+    }
+  },
+  "surfaceProgram": {
+    "version": 3,
+    "nodes": {
+      "uv": { "op": "uv" },
+      "base": { "op": "textureSampleLinear", "texture": "baseColor", "footprint": "RayCone", "args": [{ "ref": "uv" }, 0] },
+      "orm": { "op": "textureSampleLinear", "texture": "metallicRoughness", "footprint": "RayCone", "args": [{ "ref": "uv" }, 0] },
+      "tint": { "op": "parameter", "index": 0 },
+      "lighting": { "op": "parameter", "index": 5 },
+      "surface": { "op": "parameter", "index": 6 },
+      "ao": { "op": "swizzle", "components": "xxxx", "args": [{ "ref": "orm" }] },
+      "aoWeight": { "op": "swizzle", "components": "zzzz", "args": [{ "ref": "surface" }] },
+      "occlusion": { "op": "mix", "args": [1, { "ref": "ao" }, { "ref": "aoWeight" }] },
+      "tinted": { "op": "mul", "args": [{ "ref": "base" }, { "ref": "tint" }] },
+      "rm": { "op": "swizzle", "components": "yzzz", "args": [{ "ref": "orm" }] },
+      "scaledRM": { "op": "mul", "args": [{ "ref": "rm" }, { "ref": "surface" }] }
+    },
+    "outputs": { "emissive": 0 },
+    "closure": {
+      "op": "customClosure",
+      "name": "GF2Toon",
+      "inputs": {
+        "baseColor": { "op": "mul", "args": [{ "ref": "tinted" }, { "ref": "occlusion" }] },
+        "roughness": { "ref": "scaledRM" },
+        "metalness": { "op": "swizzle", "components": "yyyy", "args": [{ "ref": "scaledRM" }] },
+        "shadowTint": { "op": "parameter", "index": 1 },
+        "rimColor": { "op": "parameter", "index": 2 },
+        "sheenColor": { "op": "parameter", "index": 3 },
+        "ramp": { "op": "parameter", "index": 4 },
+        "specularIntensity": { "ref": "lighting" },
+        "sheenWeight": { "op": "swizzle", "components": "yyyy", "args": [{ "ref": "lighting" }] },
+        "rimIntensity": { "op": "swizzle", "components": "zzzz", "args": [{ "ref": "lighting" }] },
+        "specularStylize": { "op": "swizzle", "components": "wwww", "args": [{ "ref": "lighting" }] },
+        "anisotropy": { "op": "swizzle", "components": "wwww", "args": [{ "ref": "surface" }] }
+      }
+    }
+  }
+}

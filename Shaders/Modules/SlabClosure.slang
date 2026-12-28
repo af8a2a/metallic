@@ -3,6 +3,7 @@ module SlabClosure;
 
 import MaterialProgram;
 import WorkingColor;
+import GF2Toon;
 
 namespace Metallic.Material
 {
@@ -11,6 +12,7 @@ internal static const float kSlabMinAlpha = 0.002;
 public static const uint kSlabCustomKernelNone = 0u;
 public static const uint kSlabCustomKernelOrenNayar = 1u;
 public static const uint kSlabCustomKernelStylizedToon = 2u;
+public static const uint kSlabCustomKernelGF2Toon = 3u;
 
 // 9x9 GGX height-correlated split-sum (A, B), indexed by (sqrt(roughness), sqrt(sqrt(mu))).
 internal static const float2 kSlabGgxAb[81] = {
@@ -711,6 +713,27 @@ public struct PreparedSingleSlab
         return max(outRadiance, float3(0));
     }
 
+    public float3 evalGF2Projected(float3 wiWS, bool keyLight, out float3 inShadow)
+    {
+        // The scene material source has already sampled the directional
+        // maps. Secondary lights use Vivid's wrapped local-light response.
+        float3 L = toLocal(wiWS);
+        float metalness = fuzzWeight;
+        float3 reflectance = lerp(float3(0.04), diffuse, metalness);
+        float3 specular = Metallic.GF2::specular(woLocal, L, reflectance, roughness, stylizedMode,
+            fuzzRoughness, toonParams.x, fuzzColor * (toonParams.y * (1.0 - metalness)));
+        if (keyLight) {
+            inShadow = f90 + specular * auxParam0;
+            return f0 + specular;
+        }
+        inShadow = float3(0);
+        float3 kD = Metallic.GF2::diffuseEnergy(reflectance, roughness, saturate(woLocal.z), metalness);
+        float wrap = toonParams.z;
+        float wrapped = saturate((L.z + wrap) / (1.0 + wrap));
+        float3 local = diffuse * kD * ((1.0 - metalness) * wrapped / kSlabPi);
+        return local + specular;
+    }
+
     public float3 evalBrdf(float3 wiWS, out float pdf, out uint flags, float coatIOR = 0.0)
     {
         pdf = 0.0;
@@ -720,6 +743,12 @@ public struct PreparedSingleSlab
         float muI = wiLocal.z;
         float muO = woLocal.z;
         if (muI <= 0.0 || muO <= 0.0) { return float3(0); }
+        if (customKernel == kSlabCustomKernelGF2Toon) {
+            flags = kBSDFReflection | kBSDFDiffuse | kBSDFGlossy;
+            pdf = muI / kSlabPi;
+            float3 unused;
+            return evalGF2Projected(wiWS, false, unused) / max(muI, 0.08);
+        }
         if (customKernel == kSlabCustomKernelStylizedToon) {
             flags = kBSDFReflection | kBSDFDiffuse | (toonParams.z > 1e-4 ? kBSDFGlossy : 0u);
             pdf = muI / kSlabPi;
@@ -942,7 +971,13 @@ internal PreparedSingleSlab prepareSingleSlab(SlabRecord slab, float4 normalAndA
         p.headRightWS = float3(1.0, 0.0, 0.0);
     }
 
-    if (p.customKernel == kSlabCustomKernelStylizedToon) {
+    if (customKernel == kSlabCustomKernelGF2Toon) {
+        // Lit and shaded responses are linear HDR quantities.
+        p.f0 = slab.f0Anisotropy.rgb;
+        p.f90 = slab.f90FuzzWeight.rgb;
+        p.auxParam0 = normalAndAux.w;
+    }
+    if (customKernel == kSlabCustomKernelStylizedToon || customKernel == kSlabCustomKernelGF2Toon) {
         p.hasDiff = true;
         p.hasSpec = false;
         p.hasFuzz = false;
@@ -1036,8 +1071,18 @@ public struct SlabPreparedClosure : IPreparedSurfaceClosure
 
     public override float3 evalProjected(float3 wiWS)
     {
+        float3 unused;
+        return evalDirectProjected(wiWS, false, unused);
+    }
+
+    public override float3 evalDirectProjected(float3 wiWS, bool keyLight, out float3 inShadow)
+    {
+        inShadow = float3(0);
         if (operation == 0u) {
             if (!top.valid) { return float3(0); }
+            if (top.customKernel == kSlabCustomKernelGF2Toon) {
+                return top.evalGF2Projected(wiWS, keyLight, inShadow);
+            }
             if (top.customKernel == kSlabCustomKernelStylizedToon) {
                 return top.evalStylizedToonProjected(wiWS);
             }
