@@ -2188,6 +2188,9 @@ bool EditorApplication::runMultiViewportSmokeTest()
             if (!expect(graph != nullptr, "Graph window exists before closing")) {
                 return false;
             }
+            // The synthetic FinalBlit edits are the fixture for the native close/reopen
+            // check. A dirty graph would open the unsaved documents prompt here.
+            if (testFinalBlit) { renderHistory_.reset(renderGraph_); }
             closedWindowId = SDL_GetWindowID(graph);
             SDL_Event closeEvent{};
             closeEvent.type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;

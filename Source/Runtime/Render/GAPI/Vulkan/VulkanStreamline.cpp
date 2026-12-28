@@ -1248,6 +1248,9 @@ Result<> initializeStreamlinePreDevice(std::string& log)
         sl::PreferenceFlags::eDisableCLStateTracking |
         sl::PreferenceFlags::eDisableDebugText |
         sl::PreferenceFlags::eUseManualHooking |
+        // The editor's DXGI monitor query goes through the interposer. A per-factory
+        // proxy leaves the shared vtable and ImGui viewport presents untouched.
+        sl::PreferenceFlags::eUseDXGIFactoryProxy |
         sl::PreferenceFlags::eUseFrameBasedResourceTagging;
 
     Result<> result = resultFromSl(slInit(preferences, sl::kSDKVersion), "slInit", log);

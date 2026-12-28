@@ -1509,6 +1509,9 @@ bool EditorApplication::initialize()
     const SDL_WindowFlags windowFlags =
         SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
 
+    // SDL_WINDOW_VULKAN enumerates instance extensions during window creation.
+    // Finish Streamline's Vulkan device probes before SDL enters the driver.
+    if (streamlinePreInit.valid()) { streamlinePreInit.wait(); }
     window_ = SDL_CreateWindow(
         "Metallic Engine Editor",
         static_cast<int>(kBaseWindowWidth * mainScale_),
@@ -1562,10 +1565,6 @@ bool EditorApplication::initialize()
 
     if (!initializeRhi(startSamplePsoWarmup)) {
         return false;
-    }
-
-    if (streamlinePreInit.valid()) {
-        try { streamlinePreInit.get(); } catch (...) {}
     }
 
     {
