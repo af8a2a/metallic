@@ -411,7 +411,7 @@ Result<> VolumetricFogPass::execute(RenderGraphExecutionContext& context)
         p.currentDepth = writer.sampledImageHandle(currentDepth.view());
         p.currentDepthOut = writer.storageImageHandle(currentDepth.view());
     }
-    std::vector<StageUse> shadowUses{{"shadow", Access::TextureStorageWrite}};
+    std::vector<StageUse> shadowUses{{"depth", Access::TextureSampleRead}, {"shadow", Access::TextureStorageWrite}};
     if (conservative) { shadowUses.push_back({"conservativeDepth", Access::TextureSampleRead}); }
     if (rayTraced) {
         auto shadow = context.outputTexture("shadow");

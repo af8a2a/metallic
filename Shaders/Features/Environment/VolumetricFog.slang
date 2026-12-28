@@ -172,6 +172,49 @@ void materialSetup(uint3 id : SV_DispatchThreadID)
     }
 }
 
+float applyShadowDepthConstraint(uint3 id, float3 offset, VolumetricFogParams p, FogCameraBasis basis,
+    Texture2D<float> depthTex, uint2 depthSize)
+{
+    int2 pixel = clamp(int2((float2(id.xy) + offset.xy) * float(p.grid.w)), int2(0), int2(depthSize) - 1);
+    float deviceZ = depthTex.Load(int3(pixel, 0));
+    if (deviceZ <= 0.0f) { return offset.z; }
+    float nearZ = p.current.clipOrtho.x;
+    float farZ = p.current.clipOrtho.y;
+    float sceneDepthCm = 100.0f * (basis.ortho ? lerp(farZ, nearZ, deviceZ) :
+        nearZ * farZ / (nearZ + deviceZ * (farZ - nearZ)));
+    float depthSlice = log2(max(sceneDepthCm * p.gridZ.x + p.gridZ.y, 1.0f)) * p.gridZ.z;
+    // Match UE ApplyFroxelGridDepthConstraintsToOffset: pull samples inside the
+    // surface-intersecting froxel layer slightly in front of raster depth so shadow
+    // rays never start underground behind terrain/walls, while keeping froxels
+    // strictly behind foreground silhouettes at their true depth.
+    const float kDepthBiasSlices = 0.35f;
+    const float kDepthThresholdSlices = 1.35f;
+    float targetSlice = depthSlice - kDepthBiasSlices;
+    float sampleSlice = float(id.z) + offset.z;
+    float delta = targetSlice - sampleSlice;
+    if (delta < 0.0f && -delta < kDepthThresholdSlices) {
+        return max(offset.z + delta, -0.5f);
+    }
+    return offset.z;
+}
+
+float traceDirectionalShadowRay(uint3 id, float3 offset, VolumetricFogParams p, FogCameraBasis basis)
+{
+    float3 translatedCm = computeCellTranslatedWorldPositionFast(id, offset, p, basis);
+    RayDesc ray;
+    ray.Origin = p.current.eye.xyz + translatedCm * 0.01f;
+    ray.Direction = p.lightDirectionPhase.xyz;
+    ray.TMin = 0.0f;
+    ray.TMax = 1.0e25f; // UE's 1e27 cm in the Metallic TLAS.
+    // This permutation is specifically for opaque casters. The stream TLAS
+    // tags opaque instances; alpha-tested geometry needs a material any-hit path.
+    const uint flags = RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH;
+    RayQuery<flags> query;
+    query.TraceRayInline(resolveAccelerationStructure(p.scene), flags, 0xffu, ray);
+    while (query.Proceed()) {}
+    return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0f : 1.0f;
+}
+
 [shader("compute")]
 [numthreads(4, 4, 4)]
 void directionalShadow(uint3 id : SV_DispatchThreadID)
@@ -189,19 +232,48 @@ void directionalShadow(uint3 id : SV_DispatchThreadID)
             return;
         }
     }
-    float3 translatedCm = computeCellTranslatedWorldPosition(id, frameJitterOffset(0u, p), p);
-    RayDesc ray;
-    ray.Origin = p.current.eye.xyz + translatedCm * 0.01f;
-    ray.Direction = p.lightDirectionPhase.xyz;
-    ray.TMin = 0.0f;
-    ray.TMax = 1.0e25f; // UE's 1e27 cm in the Metallic TLAS.
-    // This permutation is specifically for opaque casters. The stream TLAS
-    // tags opaque instances; alpha-tested geometry needs a material any-hit path.
-    const uint flags = RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH;
-    RayQuery<flags> query;
-    query.TraceRayInline(resolveAccelerationStructure(p.scene), flags, 0xffu, ray);
-    while (query.Proceed()) {}
-    resolveUniform(p.shadowOut)[id] = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0f : 1.0f;
+    FogCameraBasis basis = makeFogCameraBasis(p.current);
+    bool hasDepth = p.depth.index != 0xffffffffu;
+    uint2 depthSize = uint2(1u, 1u);
+    if (hasDepth) {
+        resolveUniform(p.depth).GetDimensions(depthSize.x, depthSize.y);
+    }
+
+    // Preserve deterministic single-center evaluation when sub-voxel jitter is disabled.
+    if (p.temporal.y == 0u || p.distances.w == 0.0f) {
+        float3 offset = 0.5f;
+        if (hasDepth) {
+            offset.z = applyShadowDepthConstraint(id, offset, p, basis, resolveUniform(p.depth), depthSize);
+        }
+        resolveUniform(p.shadowOut)[id] = traceDirectionalShadowRay(id, offset, p, basis);
+        return;
+    }
+
+    // Temporally-static 4-tap 3D Latin-hypercube stratification with a small
+    // spatially-ordered 2x2x2 Bayer sub-stratum shift (zero frame-index dependence).
+    // Eliminates static-camera 1-spp Halton boiling and moving-camera disocclusion
+    // binary popping while trilinear composite dissolves 4-level strata smoothly.
+    static const float3 kShadowStrata[4] = {
+        float3(0.125f, 0.375f, 0.125f),
+        float3(0.625f, 0.125f, 0.375f),
+        float3(0.375f, 0.875f, 0.625f),
+        float3(0.875f, 0.625f, 0.875f),
+    };
+    float3 subStratumShift = (float3(
+        float((id.y & 1u) ^ (id.z & 1u)),
+        float((id.x & 1u) ^ (id.z & 1u)),
+        float((id.x & 1u) ^ (id.y & 1u))) - 0.5f) * 0.125f;
+
+    float visibility = 0.0f;
+    [unroll]
+    for (uint tap = 0u; tap < 4u; ++tap) {
+        float3 offset = kShadowStrata[tap] + subStratumShift;
+        if (hasDepth) {
+            offset.z = applyShadowDepthConstraint(id, offset, p, basis, resolveUniform(p.depth), depthSize);
+        }
+        visibility += traceDirectionalShadowRay(id, offset, p, basis) * 0.25f;
+    }
+    resolveUniform(p.shadowOut)[id] = visibility;
 }
 
 groupshared float sConservativeDepthBlockMin[18][18];
@@ -428,13 +500,17 @@ void scatterFogLight(uint3 id, bool physicalSun, bool fastPath)
         }
     }
     if (any(historyUV < 0.0f) || any(historyUV >= 1.0f)) { historyAlpha = 0.0f; }
-    uint numSamples = p.temporal.y != 0u && historyAlpha < 0.001f ? p.temporal.w : 1u;
+    bool needsSubVoxelJitter = p.lightGrid.index != 0xffffffffu ||
+        (!fastPath && (p.cloudShadow.index != 0xffffffffu ||
+            p.indirectLight.ambient.index != 0xffffffffu ||
+            p.skyLight.clipmapCount > 0u));
+    uint numSamples = (needsSubVoxelJitter && p.temporal.y != 0u && historyAlpha < 0.001f) ? p.temporal.w : 1u;
     float shadowFactor = p.shadow.index == 0xffffffffu ? 1.0f : resolveUniform(p.shadow).Load(int4(id, 0));
     float directScale = p.lightColorIntensity.w * shadowFactor;
     let linearClamp = resolveUniform(p.sampler);
     float3 light = 0.0f;
     for (uint sampleIndex = 0u; sampleIndex < numSamples; ++sampleIndex) {
-        float3 offset = frameJitterOffset(sampleIndex, p);
+        float3 offset = needsSubVoxelJitter ? frameJitterOffset(sampleIndex, p) : float3(0.5f, 0.5f, 0.5f);
         float3 cell = computeCellTranslatedWorldPositionFast(id, offset, p, curBasis);
         float3 cameraVector = curBasis.ortho ? curBasis.forward : normalize(cell);
         if (directScale > 0.0f) {
