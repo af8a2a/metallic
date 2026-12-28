@@ -489,6 +489,91 @@ public:
             if (resources.materialGeneration()->parameters()[0].baseColor[0] != originalWorking.baseColorFactor.x) {
                 return RHITestResult::fail("Undo did not restore material parameters");
             }
+            // Compare dynamic classification against a full resolution at the
+            // dielectric, mixed, conductor and transmission boundaries.
+            auto factors = original;
+            const auto textures = resources.materialTextureSnapshot();
+            for (const auto [metallic, transmission] : std::array<std::array<float, 2>, 5>{{
+                    {0.0f, 0.0f}, {0.4f, 0.0f}, {1.0f, 0.0f}, {1.0f, 0.5f}, {0.0f, 0.0f}}}) {
+                const auto before = resources.materialGeneration();
+                factors.metallicFactor = metallic;
+                factors.transmissionFactor = transmission;
+                factors.roughnessFactor = factors.roughnessFactor == 0.2f ? 0.8f : 0.2f;
+                if (!document.setMaterialProperties(0, factors) || !resources.syncRuntimeScene(&document, log)) {
+                    return RHITestResult::fail("Dynamic material edit failed: " + log);
+                }
+                const auto after = resources.materialGeneration();
+                const auto expected = material::resolveMaterialFeatures(factors);
+                const auto& gpu = after->parameters()[0];
+                if (before->serial() == after->serial() || after->instances()[0].program != program ||
+                    (before->classificationSerial() == after->classificationSerial()) !=
+                        (before->features()[0].surfaceProgram == expected.surfaceProgram) ||
+                    after->features()[0].programSignature != expected.programSignature ||
+                    gpu.params[0] != metallic || gpu.params[1] != factors.roughnessFactor ||
+                    gpu.glassParams[0] != transmission || resources.materialTextureSnapshot() != textures ||
+                    resources.materialBinding()->strictlyOpaqueSurface() != (transmission == 0.0f)) {
+                    return RHITestResult::fail("Parameter upload disagrees with full material classification");
+                }
+            }
+            auto color = original;
+            color.alphaMode = "MASK";
+            color.valueProgram = R"({"version":1,"roughness":{"op":"parameter","index":0},"coverage":{"op":"parameter","index":15}})";
+            if (!document.setMaterialProperties(0, color) || !resources.syncRuntimeScene(&document, log)) {
+                return RHITestResult::fail("Value program setup failed: " + log);
+            }
+            const auto previous = resources.materialBinding();
+            color.baseColorFactor.x = edited.baseColorFactor.x;
+            color.baseColorFactor.w = 0.6f;
+            color.alphaCutoff = 0.3f;
+            color.emissiveFactor = float3(0.2f, 0.4f, 0.1f);
+            color.attenuationColor = float3(0.1f, 0.5f, 0.3f);
+            color.diffuseTransmissionColor = float3(0.2f, 0.1f, 0.6f);
+            if (!document.setMaterialProperties(0, color) || resources.syncRuntimeScene(&document, log, refuseAllocation) ||
+                resources.materialBinding() != previous || !resources.syncRuntimeScene(&document, log)) {
+                return RHITestResult::fail("Color edit did not publish atomically after an allocation failure");
+            }
+            const auto updated = resources.materialBinding();
+            const auto working = resolveWorkingMaterial(color);
+            const auto& payload = updated->generation()->parameters()[0];
+            if (!previous->valueBuffer() || previous->values() != updated->values() ||
+                previous->valueBuffer() != updated->valueBuffer() || previous->buffer() == updated->buffer() ||
+                previous->generation()->classificationSerial() != updated->generation()->classificationSerial() ||
+                payload.baseColor[3] != 0.6f || payload.params[2] != 0.3f ||
+                previous->generation()->parameters()[0].baseColor[0] != originalWorking.baseColorFactor.x ||
+                updated->generation()->sourceRevision() != document.materialRevision() ||
+                payload.baseColor[0] != working.baseColorFactor.x || payload.emissive[1] != working.emissiveFactor.y ||
+                payload.attenuationColor[2] != working.attenuationColor.z ||
+                payload.diffuseTransmission[0] != working.diffuseTransmissionColor.x) {
+                return RHITestResult::fail("RGB edit must reuse immutable Value inputs and publish fresh working colors");
+            }
+            color.valueParameters[0] = 0.37f;
+            color.valueParameters[60] = 0.8f;
+            const auto maskedTextures = resources.materialTextureSnapshot();
+            if (!document.setMaterialProperties(0, color) || resources.syncRuntimeScene(&document, log, refuseMapping) ||
+                resources.materialBinding() != updated || !resources.syncRuntimeScene(&document, log)) {
+                return RHITestResult::fail("Failed slot update replaced the prior material generation");
+            }
+            const auto slots = resources.materialBinding();
+            if (slots->valueBuffer() == updated->valueBuffer() ||
+                &slots->values()->source() != &updated->values()->source() ||
+                &slots->values()->coverageSource() != &updated->values()->coverageSource() ||
+                slots->values()->instances()[0].parameters != color.valueParameters ||
+                updated->values()->instances()[0].parameters == color.valueParameters ||
+                slots->generation()->classificationSerial() != updated->generation()->classificationSerial() ||
+                resources.materialTextureSnapshot() != maskedTextures) {
+                return RHITestResult::fail("Slot update rebuilt Surface/Coverage code or retained stale parameters");
+            }
+            const auto bytes = slots->values()->inputBytes();
+            const auto* uploaded = slots->valueBuffer()->map();
+            if (!uploaded) { return RHITestResult::fail("Slot buffer is not readable"); }
+            const bool slotsMatch = std::memcmp(uploaded, bytes.data(), bytes.size()) == 0;
+            slots->valueBuffer()->unmap();
+            if (!slotsMatch) { return RHITestResult::fail("GPU slot values differ from the CPU publication"); }
+            color.transmissionFactor = 0.5f;
+            if (!document.setMaterialProperties(0, color) || resources.syncRuntimeScene(&document, log) ||
+                log.find("attenuationColor") == std::string::npos || resources.materialBinding() != slots) {
+                return RHITestResult::fail("Parameter update bypassed the Surface transmission contract");
+            }
             resources.clear();
             if (resources.materialGeneration() || resources.materialBuffer() ||
                 first->parameters()[0].baseColor[0] != originalWorking.baseColorFactor.x) {

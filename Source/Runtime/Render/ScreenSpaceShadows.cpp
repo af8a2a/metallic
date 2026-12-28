@@ -187,7 +187,8 @@ Result<ScreenSpaceShadowResult> ScreenSpaceShadows::record(
     const auto materialBinding = geometry->materialBinding();
     const bool noCustomCoverage = binaryVisibility &&
         (!materialBinding || !materialBinding->values() || materialBinding->values()->coverageProgramCount() == 0u);
-    const bool strictOpaque = binaryVisibility && materialBinding && materialBinding->strictlyOpaqueShadows();
+    const bool strictOpaque = binaryVisibility && !settings.dynamicMaterialParameters &&
+        materialBinding && materialBinding->strictlyOpaqueShadows();
     const uint32_t variantFlags = (binaryVisibility ? 1u : 0u) | (celestialOnly ? 2u : 0u) |
         (noCustomCoverage ? 4u : 0u) | (strictOpaque ? 8u : 0u);
     const bool useDirectOutput = binaryVisibility && directOutputTexture != nullptr && directOutputView != nullptr;

@@ -230,6 +230,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
         recompileContext.graphicsQueue = graphicsQueue_;
         recompileContext.runtimeScene = lightScene;
         recompileContext.preparedScene = preparedScene_;
+        recompileContext.dynamicMaterialParameters = dynamicMaterialParameters_;
         recompileContext.renderWorld = context.world();
         recompileContext.subsystemHost = context.subsystems();
         recompileContext.width = context.width();
@@ -1086,6 +1087,13 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
             const uint32_t requestedBinCount = sparsePrograms
                 ? uint32_t(materialProgramBins_.size())
                 : 0u;
+            // An instance can change its built-in class as a factor crosses 0
+            // or 1. Reserve at most one slot per instance plus the background,
+            // bounded by the built-in classes and standalone Value programs.
+            const uint32_t programBinCapacity = sparsePrograms && dynamicMaterialParameters_
+                ? static_cast<uint32_t>(std::min<size_t>(materialInstanceProgramBins_.size() + 1,
+                    kMaterialClassCount + sceneResources_.materialBinding()->values()->programCount()))
+                : 0u;
             // The frame/view/scene checks above bind the matching VBuffer and
             // GPUScene publication, whose producer guarantees valid hit records.
             result = materialBinning_.record(*device_, context.commandBuffer(), {
@@ -1099,6 +1107,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
                 .width = push.width, .height = push.height,
                 .materialProgramBins = sparsePrograms ? std::span<const uint32_t>(materialInstanceProgramBins_) : std::span<const uint32_t>{},
                 .programBinCount = requestedBinCount,
+                .programBinCapacity = programBinCapacity,
                 .trustVisibilityHits = true,
                 .splitVoxelBins = splitVoxelMaterialBins,
                 .mode = binningMode},
@@ -1285,7 +1294,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
         }
         const bool useDeferredDgc = materialBins.arguments != nullptr &&
             shouldUseMaterialBinningDGC(
-                materialBins.binCount,
+                materialBins.binCapacity,
                 dgcMode,
                 MaterialBinning::supportsDeviceGeneratedCommands(*device_));
         if (materialBins.arguments != nullptr) {

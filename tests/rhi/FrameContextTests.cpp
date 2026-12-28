@@ -24,6 +24,8 @@
 #include "Runtime/Render/Subsystem/RenderSubsystem.h"
 #include "Runtime/Render/Subsystem/EnvironmentLightingSubsystem.h"
 #include "Runtime/Render/Streamer/StreamerSubsystem.h"
+#include "Runtime/Render/Streamer/ScenePathTraceResources.h"
+#include "Runtime/Render/Material/MaterialRuntime.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/TerrainVirtualTextureCache.h"
@@ -6412,6 +6414,358 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(FrameMigratedLumenVsmStreamerDomainsTest);
+
+class FrameGraphSceneOverlapPass final : public render::UnsafePass {
+public:
+    static inline std::weak_ptr<render::MaterialBindingGeneration> lastBinding;
+    bool supportsFrameOverlap() const override { return true; }
+    render::SceneStreamingRequirements sceneResourcesRequired(const render::RenderGraphCompileContext&) const override
+    {
+        if (!properties().value("perFrameMaterials", false)) { return {}; }
+        return {.features = render::SceneResourceFeatureBits::Materials | render::SceneResourceFeatureBits::MaterialTextures};
+    }
+    render::RenderGraphSceneDependency sceneDependency() const override
+    {
+        return {
+            .source = render::RenderGraphSceneSource::World,
+            .recompileOnTransform = properties().value("recompileOnTransform", false),
+            .materialParameters = properties().value("perFrameMaterials", false)
+                ? render::MaterialParameterUpdate::PerFrame : render::MaterialParameterUpdate::Recompile,
+        };
+    }
+    render::RenderPassReflection reflect(const render::RenderGraphCompileContext&) const override
+    {
+        render::RenderPassReflection reflection;
+        reflection.addBufferOutput("data").buffer(16).transferWrite();
+        return reflection;
+    }
+    render::Result<> execute(render::RenderGraphExecutionContext& context) override
+    {
+        if (properties().value("perFrameMaterials", false)) {
+            const auto* prepared = context.preparedScene();
+            if (!prepared || !prepared->snapshot || !prepared->snapshot->pathTraceResources) {
+                return render::makeError(render::Error::Failure);
+            }
+            lastBinding = prepared->snapshot->pathTraceResources->materialBinding();
+        }
+        auto* output = context.outputBuffer("data").buffer();
+        const uint32_t value = 200 + static_cast<uint32_t>(context.frameIndex());
+        const std::array<uint32_t, 4> words{value, value + 1, value + 2, value + 3};
+        const render::StreamDataChunk chunk{.data = words.data(), .size = sizeof(words)};
+        return context.streamer()->streamBufferData({
+            .dataChunks = {&chunk, 1},
+            .dstBuffer = output,
+        }).valid() ? render::Result<>{} : render::makeError(render::Error::Failure);
+    }
+};
+
+void registerFrameGraphSceneOverlapPass()
+{
+    static const bool registered = [] {
+        render::registerRenderGraphPassType("FrameGraphSceneOverlapPass", "Dynamic scene stamp overlap test pass",
+            [] { return std::make_unique<FrameGraphSceneOverlapPass>(); });
+        return true;
+    }();
+    (void)registered;
+}
+
+class FrameDynamicSceneStampNoDrainTest final : public RHITest {
+public:
+    FrameDynamicSceneStampNoDrainTest()
+    {
+        type = RHITestType::Rendering;
+        name = "frame_dynamic_scene_stamp_no_drain";
+    }
+    RHITestResult run(RHITestContext& context) override
+    {
+        bench::TestDevice device;
+        FRAME_REQUIRE(bench::createTestDevice(context, {
+            .applicationName = "Dynamic scene stamp overlap",
+            .enableValidation = context.enableValidation,
+        }).transform([&](auto rhiValue) { device = std::move(rhiValue); }));
+        auto* graphics = device->getQueue(render::QueueType::Graphics);
+        if (graphics == nullptr) { return RHITestResult::skip("graphics queue unavailable"); }
+
+        registerFrameGraphSceneOverlapPass();
+
+        struct TestDocument final : scene::SceneDocument {
+            using scene::Scene::instantiateMesh;
+        };
+        TestDocument document;
+        const auto scenePath = std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/ABeautifulGame/glTF/ABeautifulGame.gltf";
+        if (!document.load(scenePath)) {
+            return RHITestResult::fail("Failed to load ABeautifulGame.gltf: " + document.lastLoadResult().error);
+        }
+        if (document.renderNodes().empty() || document.materials().empty()) {
+            return RHITestResult::fail("Loaded test scene has no mesh instances or materials");
+        }
+        const scene::SceneEntity target = document.renderNodes().front().object;
+
+        render::RenderWorld world;
+        world.setScene(&document);
+
+        render::HistoryResourceManager history;
+        FRAME_REQUIRE(history.initialize(*device, 2));
+
+        render::RenderGraph graph;
+        graph.setName("DynamicSceneStampNoDrain");
+        graph.addNode("FrameGraphSceneOverlapPass", "ScenePass", {{"recompileOnTransform", false}});
+        graph.markOutput("ScenePass.data");
+
+        render::RenderGraphExecutor executor;
+        executor.bindRenderWorld(&world);
+        std::string log;
+        FRAME_REQUIRE(executor.compile(*device, graph, 1, 1, log));
+
+        render::QueueSubmissionTracker readerTracker;
+        Commands reader;
+        std::unique_ptr<render::Buffer> readback;
+        FRAME_REQUIRE(readerTracker.initialize(*device, *graphics));
+        FRAME_REQUIRE(reader.initialize(*device, *graphics));
+        FRAME_REQUIRE(device->createBuffer({
+            .size = 16,
+            .usage = render::BufferUsageBits::TransferDestination,
+            .memoryLocation = render::MemoryLocation::HostReadback,
+            .queueAccess = render::QueueAccessBits::Graphics,
+        }).transform([&](auto rhiValue) { readback = std::move(rhiValue); }));
+
+        const render::RenderGraphSubmitDesc submitWait{
+            .graphicsQueue = graphics,
+            .historyResources = &history,
+            .slotWaitTimeoutNanoseconds = kWaitTimeout,
+        };
+        const render::RenderGraphSubmitDesc submitNoWait{
+            .graphicsQueue = graphics,
+            .historyResources = &history,
+            .slotWaitTimeoutNanoseconds = 0,
+        };
+
+        // Frame 0: establish initial recorded structural/dynamic scene stamps.
+        FRAME_REQUIRE(executor.execute(submitWait));
+        FRAME_REQUIRE(executor.lastSubmittedCompletion().wait(kWaitTimeout));
+
+        // Hold an in-flight consumer on the graph output while mutating transform and visibility.
+        for (uint32_t step = 0; step < 2; ++step) {
+            std::unique_ptr<render::Semaphore> gate;
+            FRAME_REQUIRE(device->createSemaphore().transform([&](auto rhiValue) { gate = std::move(rhiValue); }));
+            DeviceDrain drain{*device, gate.get()};
+            GateWatchdog watchdog(*gate);
+
+            FRAME_REQUIRE(reader.begin(step));
+            FRAME_REQUIRE(executor.transitionOutput(*reader.buffer, "ScenePass.data", render::ResourceState::TransferSource));
+            {
+                auto sourceSlice = executor.outputResource("ScenePass.data")->buffer->slice({0, 16});
+                if (!sourceSlice) { return RHITestResult::fail("source slice failed"); }
+                auto destinationSlice = readback->slice({0, 16});
+                if (!destinationSlice) { return RHITestResult::fail("destination slice failed"); }
+                FRAME_REQUIRE(reader.buffer->copyBuffer(*sourceSlice, *destinationSlice));
+            }
+            FRAME_REQUIRE(reader.submit(readerTracker, gate.get()));
+
+            const uint64_t historyRevBefore = history.invalidationRevision();
+            if (step == 0) {
+                float4x4 moved = float4x4::Identity();
+                moved.a03 = 0.25f;
+                if (!document.setObjectLocalMatrix(target, moved)) {
+                    return RHITestResult::fail("SceneGraph::setLocalMatrix did not mutate transformRevision");
+                }
+            } else {
+                if (!document.setObjectVisible(target, false)) {
+                    return RHITestResult::fail("SceneGraph::setVisible did not mutate visibilityRevision");
+                }
+            }
+
+            FRAME_REQUIRE(executor.execute(submitNoWait));
+            if (executor.executionStats().drainReasonMask != 0) {
+                return RHITestResult::fail(step == 0
+                    ? "Transform edit triggered a CPU drain (drainReasonMask != 0)"
+                    : "Visibility edit triggered a CPU drain (drainReasonMask != 0)");
+            }
+            if (gate->currentValue() != 0 || reader.frame.completion().isComplete()) {
+                return RHITestResult::fail("Dynamic scene edit stalled on in-flight GPU work");
+            }
+            if (history.invalidationRevision() == historyRevBefore) {
+                return RHITestResult::fail("Dynamic scene edit did not invalidate geometry-motion history");
+            }
+
+            FRAME_REQUIRE(gate->signal(1));
+            watchdog.worker.request_stop();
+            FRAME_REQUIRE(executor.lastSubmittedCompletion().wait(kWaitTimeout));
+            FRAME_REQUIRE(reader.frame.wait(kWaitTimeout));
+        }
+
+        // Structural revision change must still trigger drain bit 2u.
+        const auto structureBefore = document.sceneGraph().structuralRevision();
+        if (document.instantiateMesh(target, "DynamicStampStructuralNode", float4x4::Identity()) == scene::kNullSceneEntity ||
+            document.sceneGraph().structuralRevision() == structureBefore) {
+            return RHITestResult::fail("Mesh instantiation did not advance structuralRevision");
+        }
+        FRAME_REQUIRE(executor.execute(submitWait));
+        if ((executor.executionStats().drainReasonMask & 2u) == 0u) {
+            return RHITestResult::fail("structuralRevision change failed to set drainReasonMask bit 2u");
+        }
+        FRAME_REQUIRE(executor.lastSubmittedCompletion().wait(kWaitTimeout));
+
+        // Content revision change must still trigger drain bit 2u.
+        auto editedMaterial = document.materials()[0];
+        editedMaterial.roughnessFactor = (editedMaterial.roughnessFactor > 0.5f) ? 0.25f : 0.75f;
+        if (!document.setMaterialProperties(0, editedMaterial)) {
+            return RHITestResult::fail("setMaterialProperties did not advance contentRevision");
+        }
+        FRAME_REQUIRE(executor.execute(submitWait));
+        if ((executor.executionStats().drainReasonMask & 2u) == 0u) {
+            return RHITestResult::fail("contentRevision change failed to set drainReasonMask bit 2u");
+        }
+        FRAME_REQUIRE(executor.lastSubmittedCompletion().wait(kWaitTimeout));
+
+        // Resource identity change must still trigger drain bit 2u.
+        scene::SceneDocument secondDocument;
+        if (!secondDocument.load(scenePath)) {
+            return RHITestResult::fail("Failed to load second ABeautifulGame.gltf: " + secondDocument.lastLoadResult().error);
+        }
+        executor.bindRuntimeScene(&secondDocument);
+        FRAME_REQUIRE(executor.execute(submitWait));
+        if ((executor.executionStats().drainReasonMask & 2u) == 0u) {
+            return RHITestResult::fail("resourceIdentity change failed to set drainReasonMask bit 2u");
+        }
+        FRAME_REQUIRE(executor.lastSubmittedCompletion().wait(kWaitTimeout));
+
+        // A pass with recompileOnTransform=true must still drain on transform/visibility edits.
+        render::RenderGraph recompileGraph;
+        recompileGraph.setName("DynamicSceneStampRecompileDrain");
+        recompileGraph.addNode("FrameGraphSceneOverlapPass", "ScenePass", {{"recompileOnTransform", true}});
+        recompileGraph.markOutput("ScenePass.data");
+        render::RenderGraphExecutor recompileExecutor;
+        recompileExecutor.bindRenderWorld(&world);
+        FRAME_REQUIRE(recompileExecutor.compile(*device, recompileGraph, 1, 1, log));
+        FRAME_REQUIRE(recompileExecutor.execute(submitWait));
+        FRAME_REQUIRE(recompileExecutor.lastSubmittedCompletion().wait(kWaitTimeout));
+        const scene::SceneEntity secondTarget = secondDocument.renderNodes().front().object;
+        float4x4 movedSecond = float4x4::Identity();
+        movedSecond.a03 = 0.5f;
+        if (!secondDocument.setObjectLocalMatrix(secondTarget, movedSecond)) {
+            return RHITestResult::fail("Second document setLocalMatrix failed");
+        }
+        FRAME_REQUIRE(recompileExecutor.execute(submitWait));
+        if ((recompileExecutor.executionStats().drainReasonMask & 2u) == 0u) {
+            return RHITestResult::fail("recompileOnTransform=true pass failed to drain on transform edit");
+        }
+        FRAME_REQUIRE(recompileExecutor.lastSubmittedCompletion().wait(kWaitTimeout));
+
+        return RHITestResult::pass("Dynamic transform/visibility edits overlap without draining; structural/content/identity edits and recompileOnTransform passes still drain");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(FrameDynamicSceneStampNoDrainTest);
+
+class FrameMaterialParameterOverlapTest final : public RHITest {
+public:
+    FrameMaterialParameterOverlapTest()
+    {
+        type = RHITestType::Rendering;
+        name = "frame_material_parameter_overlap";
+    }
+    RHITestResult run(RHITestContext& context) override
+    {
+        bench::TestDevice device;
+        FRAME_REQUIRE(bench::createTestDevice(context, {
+            .applicationName = "Per-frame material bindings",
+            .enableValidation = context.enableValidation,
+            .enableSynchronizationValidation = context.enableValidation,
+            .enableBindlessDescriptorHeap = true,
+        }).transform([&](auto value) { device = std::move(value); }));
+        auto* graphics = device->getQueue(render::QueueType::Graphics);
+        if (graphics == nullptr) { return RHITestResult::skip("graphics queue unavailable"); }
+
+        registerFrameGraphSceneOverlapPass();
+        scene::SceneDocument document;
+        if (!document.load(std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/LookDev/OpenPBRDefault/OpenPbrDefault.gltf") ||
+            document.materials().empty()) {
+            return RHITestResult::fail("Missing LookDev material fixture: " + document.lastLoadResult().error);
+        }
+        render::RenderWorld world;
+        world.setScene(&document);
+        render::HistoryResourceManager history;
+        FRAME_REQUIRE(history.initialize(*device, 3));
+        render::RenderGraph graph;
+        graph.setName("MaterialParameterOverlap");
+        graph.addNode("FrameGraphSceneOverlapPass", "ScenePass", {{"perFrameMaterials", true}});
+        graph.markOutput("ScenePass.data");
+        render::RenderGraphExecutor executor;
+        executor.bindRenderWorld(&world);
+        render::RenderGraphCompileOptions options;
+        options.maxFramesInFlight = 3;
+        std::string log;
+        FRAME_REQUIRE(executor.compile(*device, graph, 1, 1, options, log));
+        render::RenderGraphSubmitDesc submit{
+            .graphicsQueue = graphics, .historyResources = &history, .slotWaitTimeoutNanoseconds = kWaitTimeout,
+        };
+        FRAME_REQUIRE(executor.execute(submit));
+        FRAME_REQUIRE(executor.lastSubmittedCompletion().wait(kWaitTimeout));
+
+        // A viewport reader holds the graphics queue. Submit all three edits
+        // before letting any complete, including reuse of the initial slot.
+        render::QueueSubmissionTracker readerTracker;
+        Commands reader;
+        FRAME_REQUIRE(readerTracker.initialize(*device, *graphics));
+        FRAME_REQUIRE(reader.initialize(*device, *graphics));
+        std::unique_ptr<render::Semaphore> gate;
+        FRAME_REQUIRE(device->createSemaphore().transform([&](auto value) { gate = std::move(value); }));
+        DeviceDrain drain{*device, gate.get()};
+        GateWatchdog watchdog(*gate);
+        FRAME_REQUIRE(reader.begin(0));
+        FRAME_REQUIRE(executor.transitionOutput(*reader.buffer, "ScenePass.data", render::ResourceState::TransferSource));
+        FRAME_REQUIRE(reader.submit(readerTracker, gate.get()));
+
+        submit.slotWaitTimeoutNanoseconds = 0;
+        constexpr std::array roughness{0.125f, 0.625f, 0.375f};
+        std::array<std::weak_ptr<render::MaterialBindingGeneration>, roughness.size()> bindings;
+        for (size_t i = 0; i < roughness.size(); ++i) {
+            const auto historyRevision = history.invalidationRevision();
+            auto material = document.materials().front();
+            material.roughnessFactor = roughness[i];
+            if (!document.setMaterialProperties(0, material)) {
+                return RHITestResult::fail("LookDev roughness edit failed");
+            }
+            FRAME_REQUIRE(executor.execute(submit));
+            const auto& stats = executor.executionStats();
+            if (stats.drainReasonMask || !stats.externalCompletionCount ||
+                gate->currentValue() || reader.frame.completion().isComplete()) {
+                return RHITestResult::fail("Parameter edit waited for the pending viewport reader or dropped its GPU dependency");
+            }
+            if (history.invalidationRevision() == historyRevision) {
+                return RHITestResult::fail("Parameter edit reused stale temporal history");
+            }
+            bindings[i] = FrameGraphSceneOverlapPass::lastBinding;
+            for (size_t j = 0; j <= i; ++j) {
+                const auto binding = bindings[j].lock();
+                if (!binding || !binding->buffer() || binding->generation()->parameters().empty() ||
+                    binding->generation()->parameters().front().params[1] != roughness[j] ||
+                    (j == i && binding->generation()->sourceRevision() != document.materialRevision())) {
+                    return RHITestResult::fail("A pending material binding was lost, overwritten or stale");
+                }
+            }
+        }
+        FRAME_REQUIRE(gate->signal(1));
+        watchdog.worker.request_stop();
+        FRAME_REQUIRE(reader.frame.wait(kWaitTimeout));
+        FRAME_REQUIRE(executor.waitForSubmittedWork(kWaitTimeout));
+        if (!bindings[0].expired() || !bindings[1].expired()) {
+            return RHITestResult::fail("Completed submissions still own obsolete material bindings");
+        }
+
+        auto material = document.materials().front();
+        material.alphaMode = "MASK";
+        if (!document.setMaterialProperties(0, material)) { return RHITestResult::fail("Alpha mode edit failed"); }
+        submit.slotWaitTimeoutNanoseconds = kWaitTimeout;
+        FRAME_REQUIRE(executor.execute(submit));
+        if (!(executor.executionStats().drainReasonMask & 2u)) {
+            return RHITestResult::fail("A material topology change bypassed the scene drain");
+        }
+        FRAME_REQUIRE(executor.waitForSubmittedWork(kWaitTimeout));
+        return RHITestResult::pass("Three pending material generations survived a gated viewport reader and retired on completion");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(FrameMaterialParameterOverlapTest);
 
 #undef FRAME_REQUIRE
 } // namespace

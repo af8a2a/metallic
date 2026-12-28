@@ -9,7 +9,10 @@
 #include <cmath>
 #include <cstdio>
 #include <memory>
+#include <semaphore>
 #include <sstream>
+#include <system_error>
+#include <thread>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -64,12 +67,9 @@ Func loadNvmlFunction(SDL_SharedObject* library, const char* primaryName, const 
 
 std::string nvmlErrorString(NVMLReturn result, const NVMLMonitor::NVMLAPI* api);
 
-float cpuLoad()
+float cpuLoad(uint64_t& previousTotalTicks, uint64_t& previousIdleTicks)
 {
 #if defined(_WIN32)
-    static uint64_t previousTotalTicks = 0;
-    static uint64_t previousIdleTicks = 0;
-
     FILETIME idleTime{};
     FILETIME kernelTime{};
     FILETIME userTime{};
@@ -344,6 +344,16 @@ struct NVMLMonitor::NVMLAPI {
     DeviceGetClockInfo deviceGetClockInfo = nullptr;
     DeviceGetFanSpeed deviceGetFanSpeed = nullptr;
     DeviceGetCurrentClocksThrottleReasons deviceGetCurrentClocksThrottleReasons = nullptr;
+
+    // One request in flight. The second wake slot is reserved for shutdown.
+    std::counting_semaphore<2> wake{0};
+    std::binary_semaphore ready{0};
+    std::jthread sampler;
+    bool pending = false;
+    std::vector<Sample> samples;
+    std::chrono::steady_clock::time_point sampledAt{};
+    uint64_t previousTotalTicks = 0;
+    uint64_t previousIdleTicks = 0;
 };
 
 namespace {
@@ -359,6 +369,11 @@ std::string nvmlErrorString(NVMLReturn result, const NVMLMonitor::NVMLAPI* api)
 }
 
 } // namespace
+
+NVMLMonitor::~NVMLMonitor()
+{
+    shutdown();
+}
 
 bool NVMLMonitor::initialize(uint32_t sampleIntervalMilliseconds, size_t historySize)
 {
@@ -472,6 +487,22 @@ bool NVMLMonitor::initialize(uint32_t sampleIntervalMilliseconds, size_t history
     api_ = api.release();
     valid_ = !devices_.empty();
     status_ = valid_ ? "NVML monitor initialized." : "NVML did not expose any usable GPU handles.";
+    if (!valid_) { return false; }
+    api_->samples.resize(devices_.size());
+    try {
+        api_->sampler = std::jthread([this](std::stop_token stop) {
+            for (;;) {
+                api_->wake.acquire();
+                if (stop.stop_requested()) { return; }
+                readSamples();
+                api_->ready.release();
+            }
+        });
+    } catch (const std::system_error& error) {
+        shutdown();
+        status_ = std::string("Cannot start NVML sampler: ") + error.what();
+        return false;
+    }
     refresh();
     return valid_;
 }
@@ -479,6 +510,11 @@ bool NVMLMonitor::initialize(uint32_t sampleIntervalMilliseconds, size_t history
 void NVMLMonitor::shutdown()
 {
     if (api_ != nullptr) {
+        if (api_->sampler.joinable()) {
+            api_->sampler.request_stop();
+            api_->wake.release();
+            api_->sampler.join();
+        }
         if (api_->shutdown != nullptr) {
             api_->shutdown();
         }
@@ -499,25 +535,44 @@ void NVMLMonitor::shutdown()
 
 void NVMLMonitor::refresh()
 {
-    if (!valid_ || api_ == nullptr) {
+    // Startup and explicit benchmark snapshots need a completed sample.
+    refreshSamples(true);
+}
+
+void NVMLMonitor::refreshSamples(bool wait)
+{
+    if (!valid_) { return; }
+    if (!api_->pending) {
+        if (lastSampleTime_ != std::chrono::steady_clock::time_point{} &&
+            std::chrono::steady_clock::now() - lastSampleTime_ < std::chrono::milliseconds(sampleIntervalMilliseconds_)) {
+            return;
+        }
+        api_->pending = true;
+        api_->wake.release();
+    }
+    if (wait) {
+        api_->ready.acquire();
+    } else if (!api_->ready.try_acquire()) {
         return;
     }
 
-    const auto now = std::chrono::steady_clock::now();
-    if (lastSampleTime_.time_since_epoch().count() != 0) {
-        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastSampleTime_);
-        if (elapsed.count() < sampleIntervalMilliseconds_) {
-            return;
-        }
-    }
-    lastSampleTime_ = now;
-
+    // Only the caller publishes the completed batch into the UI history.
+    api_->pending = false;
+    lastSampleTime_ = api_->sampledAt;
     offset_ = (offset_ + 1) % historySize_;
     sampleCount_ = std::min(sampleCount_ + 1, historySize_);
-    const float cpu = cpuLoad();
+    for (size_t i = 0; i < devices_.size(); ++i) {
+        devices_[i].samples[offset_] = api_->samples[i];
+    }
+}
 
-    for (Device& device : devices_) {
-        Sample& sample = device.samples[offset_];
+void NVMLMonitor::readSamples()
+{
+    api_->sampledAt = std::chrono::steady_clock::now();
+    const float cpu = cpuLoad(api_->previousTotalTicks, api_->previousIdleTicks);
+    for (size_t i = 0; i < devices_.size(); ++i) {
+        const auto& device = devices_[i];
+        Sample& sample = api_->samples[i];
         sample = {};
         sample.cpuLoad = cpu;
         sample.valid = true;
@@ -570,7 +625,7 @@ void NVMLMonitor::refresh()
 
 void NVMLMonitor::drawWindow(bool* open)
 {
-    refresh();
+    refreshSamples(false);
     if (open != nullptr && !*open) {
         return;
     }

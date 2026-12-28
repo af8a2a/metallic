@@ -150,6 +150,47 @@ bool HDRIFieldsValid(const render::EnvironmentLightingSnapshot& value)
         !value.skyView && !value.aerialPerspectiveBuffer;
 }
 
+class EnvironmentUploadRecoveryTest final : public RHITest {
+public:
+    EnvironmentUploadRecoveryTest() { name = "environment_staged_radiance_recovery"; type = RHITestType::Command; }
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        auto device = bench::createTestDevice(context, {.applicationName = "Environment upload recovery",
+            .enableValidation = context.enableValidation, .enableSynchronizationValidation = context.enableValidation,
+            .enableBindlessDescriptorHeap = true});
+        if (!device) { return RHITestResult::fail("Environment upload device setup failed"); }
+        std::unique_ptr<Buffer> readback;
+        if (!createSHReadback(**device, readback)) { return RHITestResult::fail("SH readback allocation failed"); }
+        ProviderRecording recording(**device);
+        std::string log;
+        if (!recording.host.configure<EnvironmentLightingSubsystem>({.initialDecodeTimeoutMilliseconds = 15000}, log) ||
+            !recording.initialize(log)) { return RHITestResult::fail(log); }
+        auto& subsystem = *recording.host.get<EnvironmentLightingSubsystem>();
+        recording.world.setEnvironment({.path = std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/ABeautifulGame/environment.hdr"});
+        // Supersede an outstanding decode, then cancel the selected upload after
+        // recording. The retry must use the same pixels without another decode.
+        subsystem.reloadEnvironment();
+        subsystem.reloadEnvironment();
+        const auto previous = subsystem.snapshot().resourceRevision;
+        for (bool resetPoolFirst : {false, true}) {
+            if (!recording.begin(log) || !subsystem.snapshot().mapAvailable ||
+                subsystem.snapshot().resourceRevision <= previous || subsystem.decodeCount() != 2 ||
+                !recording.cancel(resetPoolFirst) || subsystem.snapshot().resourceRevision != previous) {
+                return RHITestResult::fail("HDR upload cancellation lost its generation or published stale data: " + log);
+            }
+        }
+        SHReadback coefficients{};
+        if (!recording.begin(log) || !recordSHReadback(recording, subsystem.snapshot(), *readback) ||
+            !recording.submit() || !readSH(*readback, coefficients) || subsystem.decodeCount() != 2 ||
+            subsystem.snapshot().status != EnvironmentLightingStatus::Ready) {
+            return RHITestResult::fail("Re-recorded HDR radiance failed GPU irradiance readback: " + log);
+        }
+        return RHITestResult::pass("Superseded HDR decode and cancelled staging recovered with valid GPU irradiance");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(EnvironmentUploadRecoveryTest);
+
 class PhysicalEnvironmentPublicationTest final : public RHITest {
 public:
     PhysicalEnvironmentPublicationTest() { name = "physical_environment_provider_content_eviction"; type = RHITestType::Resource; }

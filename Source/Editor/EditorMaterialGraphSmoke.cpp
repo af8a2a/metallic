@@ -1,11 +1,425 @@
 #include "Editor/EditorApplication.h"
+#include "Runtime/IO/DocumentFile.h"
 #include "Runtime/Render/Material/MaterialValueProgram.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include <fstream>
+#include <thread>
 #include <spdlog/spdlog.h>
 
 namespace metallic {
+bool EditorApplication::runDocumentSmokeTest()
+{
+    namespace fs = std::filesystem;
+    auto& mat = materialGraphEditor_;
+    const auto root = fs::current_path();
+    const auto graphPath = root / u8"材质.materialgraph";
+    const auto sourcePath = root / u8"表达式.material.slang";
+    const auto renderPath = root / u8"管线.metallic_graph.json";
+    const auto originalScene = scene_.documentPath();
+    const auto expect = [&](bool condition, const char* message) {
+        if (!condition) {
+            spdlog::error("[Smoke Documents] {} (focus={} dirty={} pending={} scene={} material={} graph={} draft={})",
+                message, editor::documentName(focusedDocument_), dirtyDocuments(), static_cast<int>(pendingSceneAction_),
+                sceneStatus_, mat.status(), renderGraphStatus_, draftError_);
+        }
+        return condition;
+    };
+    std::error_code ec;
+    if (!expect(scene_.valid() && !scene_.materials().empty() &&
+            fs::equivalent(scene_.sourcePath().parent_path(), root / "scene", ec) && !ec,
+            "Use the isolated document fixture")) { return false; }
+    const auto frame = [&] {
+        auto profileFrame = profiler_.beginFrame();
+        return renderFrame();
+    };
+    const auto focus = [&](const char* name, const char* child = nullptr) {
+        auto* window = ImGui::FindWindowByName(name);
+        if (!expect(window && window->Active, name)) { return false; }
+        if (child) {
+            for (auto* w : ImGui::GetCurrentContext()->Windows) {
+                if (w->Active && ImGui::IsWindowChildOf(w, window, false, false) &&
+                    std::string_view(w->Name).contains(child)) {
+                    ImGui::FocusWindow(w);
+                    return true;
+                }
+            }
+            return expect(false, child);
+        }
+        ImGui::FocusWindow(window);
+        return true;
+    };
+    const auto chord = [&](ImGuiKey key, bool shift = false) {
+        auto& io = ImGui::GetIO();
+        for (bool down : {true, false}) {
+            io.AddKeyEvent(ImGuiMod_Ctrl, down);
+            if (shift) { io.AddKeyEvent(ImGuiMod_Shift, down); }
+            io.AddKeyEvent(key, down);
+            if (!frame()) { return false; }
+        }
+        return true;
+    };
+    const auto button = [&](const char* name, const char* label) {
+        if (!frame()) { return false; }
+        auto* modal = ImGui::FindWindowByName(name);
+        if (!expect(modal && modal->Active, name)) { return false; }
+        ImGui::ActivateItemByID(modal->GetID(label));
+        return frame();
+    };
+    const auto sceneEdit = [&](float roughness) {
+        const auto before = scene_.materials().front();
+        auto after = before;
+        after.roughnessFactor = roughness;
+        if (!applySceneEditValue(scene::kNullSceneEntity, MaterialEditValue{0, after})) { return false; }
+        pushSceneEditCommand(scene::kNullSceneEntity, scene_.sceneGraph().lifetimeRevision(),
+            MaterialEditValue{0, before}, MaterialEditValue{0, after});
+        return true;
+    };
+    const auto moveNode = [&](float x) {
+        const auto& node = renderGraph_.nodes().front();
+        renderGraph_.setNodePosition(node.id, x, node.uiY);
+        graphEditorPositionsInitialized_ = false;
+        recordRenderGraphEdit();
+    };
+    const auto editAll = [&](float roughness, float x, double color, const char* text) {
+        auto graph = mat.graph();
+        graph["nodes"][0]["default"] = {color, .2, .3, 1.0};
+        mat.replaceGraph(std::move(graph));
+        mat.sourceHistory_.record(text);
+        mat.restore(true);
+        moveNode(x);
+        return sceneEdit(roughness) && expect(dirtyDocuments() == editor::kAllDocuments, "Four independent edits");
+    };
+
+    const auto publishIdleDrafts = [&] {
+        const auto start = std::chrono::steady_clock::now();
+        updateDrafts();
+        for (const auto& slot : drafts_) {
+            if (!expect(slot.path.empty() && slot.due >= start + std::chrono::seconds(2),
+                    "Autosave is debounced")) { return false; }
+        }
+        std::this_thread::sleep_until(drafts_.front().due);
+        updateDrafts();
+        for (auto& slot : drafts_) {
+            if (!expect(slot.pending.valid(), "Queued a draft write")) { return false; }
+            slot.pending.wait();
+        }
+        updateDrafts();
+        for (const auto& slot : drafts_) {
+            if (!expect(slot.file.version && fs::exists(slot.path), "Auto draft exists")) { return false; }
+        }
+        return true;
+    };
+
+    if (!frame()) { return false; }
+    updateDrafts();
+    if (const auto* phase = std::getenv("METALLIC_SMOKE_TEST_RECOVER_DOCUMENTS")) {
+        const bool automatic = std::string_view(phase) == "automatic";
+        if (!expect(recoveries_.size() == (automatic ? 8 : 4) && !dirtyDocuments(),
+                "Discover previous drafts without auto-loading")) {
+            return false;
+        }
+        for (auto doc : editor::kDocuments) {
+            const auto it = std::ranges::find(recoveries_, doc, &editor::RecoveryEntry::document);
+            if (!expect(it != recoveries_.end(), "Each document has its own recovery file")) { return false; }
+            recoveryDialog_ = true;
+            if (!frame()) { return false; }
+            auto* modal = ImGui::FindWindowByName("Recover Drafts");
+            auto* list = modal && modal->Active && !modal->DC.ChildWindows.empty()
+                ? modal->DC.ChildWindows.front() : nullptr;
+            if (!expect(list != nullptr, "Recovery dialog list")) { return false; }
+            const auto id = list->GetID(io::pathUtf8(it->path).c_str());
+            ImGui::ActivateItemByID(ImHashStr("Restore", 0, id));
+            if (!frame() || !expect(!recoveryDialog_, "Restore button routed to requested document")) { return false; }
+            if (doc == Document::Scene && !waitForPendingSceneLoad(30000)) { return false; }
+            if (!frame() || !expect((dirtyDocuments() & editor::bit(doc)) != 0 &&
+                    documentPath(doc).parent_path() == localDocumentDirectory() / "recovered" &&
+                    !io::pathUtf8(documentPath(doc).filename()).contains(".autosave-") && !fs::exists(documentPath(doc)),
+                    "Open recovery at a detached, unsaved destination")) { return false; }
+        }
+        if (automatic) {
+            if (!expect(dirtyDocuments() == editor::kAllDocuments &&
+                    scene_.materials()[0].roughnessFactor == .812f &&
+                    mat.graph()["nodes"][0]["default"][0] == .812 &&
+                    mat.sourceHistory_.current() == "idle SDK text" && renderGraph_.nodes().front().uiX == 812.0f,
+                    "The latest idle drafts precede the older kept drafts and retain all edits")) { return false; }
+            spdlog::info("[Smoke Documents] Recovered four automatic drafts without an exit save");
+            return true;
+        }
+        // Restoring a second time may replace just one unsaved document.
+        // Neither cancelling that operation nor a bad input may change it.
+        const auto draftPath = [&](Document doc) {
+            return std::ranges::find(recoveries_, doc, &editor::RecoveryEntry::document)->path;
+        };
+        mat.sourceHistory_.record("new local text");
+        mat.restore(true);
+        recoveryDocument_ = Document::MaterialSource;
+        requestPendingSceneAction(PendingSceneAction::RecoverDraft, draftPath(recoveryDocument_));
+        if (!expect(promptedDocuments() == editor::bit(Document::MaterialSource), "Only SDK text will be replaced") ||
+            !button("Unsaved Documents", "Cancel") || !expect(mat.sourceHistory_.current() == "new local text" &&
+                dirtyDocuments() == editor::kAllDocuments, "Cancel recovery preserves local text")) { return false; }
+        mat.step(true, false);
+        const auto bad = root / "malformed.draft.materialgraph";
+        { std::ofstream file(bad); file << "{invalid"; }
+        recoveryDocument_ = Document::MaterialGraph;
+        requestPendingSceneAction(PendingSceneAction::RecoverDraft, bad);
+        if (!button("Unsaved Documents", "Discard") ||
+            !expect(!draftError_.empty() && mat.graphHistory_.dirty() && mat.graph()["nodes"][0]["default"][0] == .731,
+                "Malformed recovery keeps the previous graph and dirty state")) { return false; }
+        auto invalidNode = mat.graph();
+        invalidNode["nodes"][0]["position"] = {{"x", 1}, {"y", 2}};
+        { std::ofstream file(bad); file << invalidNode.dump(); }
+        recoverDraft(bad);
+        if (!expect(draftError_ == "Invalid node properties" && mat.graph()["nodes"][0]["position"].is_array(),
+                "Reject an object in place of the coordinate pair before drawing the material graph")) { return false; }
+        invalidNode = mat.graph();
+        invalidNode["nodes"][0]["id"] = 0x100000001ULL;
+        { std::ofstream file(bad); file << invalidNode.dump(); }
+        recoverDraft(bad);
+        if (!expect(draftError_ == "Invalid node ID" && mat.graphHistory_.dirty(),
+                "Reject a material node ID that would wrap during recovery")) { return false; }
+        const auto badView = root / "malformed.draft.metallic_graph.json";
+        auto graph = nlohmann::json::parse(render::serializeRenderGraphToString(renderGraph_));
+        graph["view"]["temporalJitter"] = "invalid";
+        { std::ofstream file(badView); file << graph.dump(); }
+        recoveryDocument_ = Document::RenderGraph;
+        recoverDraft(badView);
+        if (!expect(draftError_ == "Invalid render graph draft view." && renderHistory_.dirty() &&
+                renderGraph_.nodes().front().uiX == 731.0f, "Reject invalid view before replacing the render graph")) {
+            return false;
+        }
+        draftError_.clear();
+        const auto previousIdentity = scene_.resourceIdentity();
+        recoveryDocument_ = Document::Scene;
+        recoverDraft(draftPath(recoveryDocument_));
+        if (!waitForPendingSceneLoad(30000) ||
+            !expect(pendingSceneAction_ == PendingSceneAction::CommitLoadedScene, "Scene recovery waits for confirmation") ||
+            !button("Unsaved Scene Changes", "Cancel") ||
+            !expect(!readySceneLoad_ && !recoveringScene_ && scene_.resourceIdentity() == previousIdentity,
+                "Cancelled scene recovery never installs the staged scene")) { return false; }
+        spdlog::info("[Smoke Documents] Cancelled text and staged scene restores, malformed graph protected");
+        if (!expect(dirtyDocuments() == editor::kAllDocuments &&
+                scene_.materials()[0].roughnessFactor == .731f &&
+                mat.graph()["nodes"][0]["default"][0] == .731 &&
+                mat.sourceHistory_.current() == "draft SDK text" && renderGraph_.nodes().front().uiX == 731.0f,
+                "All recovered content matches the last edits") ||
+            !focus("Viewport") || !chord(ImGuiKey_S, true) ||
+            !expect(!dirtyDocuments() && !documentPromptOpen(), "Save All after recovery")) { return false; }
+        for (auto doc : editor::kDocuments) {
+            if (!expect(fs::is_regular_file(documentPath(doc)), "Published local recovery copy")) { return false; }
+        }
+        spdlog::info("[Smoke Documents] Restored four drafts after restart and saved detached copies");
+        // End this process without an Exit/Keep action. The next launch must
+        // find these autosaves alongside the four explicitly retained drafts.
+        return editAll(.812f, 812, .812, "idle SDK text") && publishIdleDrafts();
+    }
+
+    if (!expect(!dirtyDocuments() && recoveries_.empty(), "Clean isolated startup")) { return false; }
+    mat.open = renderGraphEditorOpen_ = true;
+    mat.path_ = io::pathUtf8(graphPath);
+    mat.sourcePath_ = io::pathUtf8(sourcePath);
+    if (!frame() || !frame() || !expect(!dirtyDocuments(), "Opening and drawing both graph panels is not an edit") ||
+        !expect(writeRenderGraph(renderPath, true), "Create local render graph")) { return false; }
+    const auto id = renderGraph_.nodes().front().id;
+    const auto startX = renderGraph_.nodes().front().uiX;
+    const auto startText = mat.sourceHistory_.current();
+    auto materialGraph = mat.graph();
+    materialGraph["nodes"][0]["default"] = {.125, .25, .75, 1.0};
+    mat.replaceGraph(materialGraph);
+    moveNode(412);
+    if (!sceneEdit(.431f)) { return false; }
+    mat.textMode_ = true;
+    if (!frame() || !focus("Material Graph")) { return false; }
+    ImGui::ActivateItemByID(mat.sourceInputId_);
+    if (!frame() || !expect(ImGui::GetCurrentContext()->ActiveId == mat.sourceInputId_, "SDK text has keyboard focus")) {
+        return false;
+    }
+    ImGui::GetIO().AddInputCharactersUTF8("x");
+    if (!frame() || !expect(dirtyDocuments() == editor::kAllDocuments && viewportPreviewValid_ &&
+            !renderGraph_.dirty(), "Preview clears compilation only")) { return false; }
+    const auto editedText = mat.sourceHistory_.current();
+    if (!chord(ImGuiKey_Z) || !expect(mat.source_.data() == startText && !mat.sourceHistory_.dirty() &&
+            scene_.dirty() && mat.graphHistory_.dirty() && renderHistory_.dirty(), "Ctrl+Z in active SDK text") ||
+        !chord(ImGuiKey_Z, true) || !expect(mat.source_.data() == editedText, "Ctrl+Shift+Z in active SDK text") ||
+        !chord(ImGuiKey_S) || !expect(!mat.sourceHistory_.dirty() && fs::exists(sourcePath) &&
+            !fs::exists(originalScene) && !fs::exists(graphPath), "SDK-only Ctrl+S")) { return false; }
+    ImGui::ClearActiveID();
+    mat.textMode_ = false;
+    if (!frame() || !focus("Material Graph", "GraphCanvas") || !chord(ImGuiKey_Z) ||
+        !expect(!mat.graphHistory_.dirty() && scene_.dirty(), "Material canvas undo") ||
+        !chord(ImGuiKey_Z) || !expect(scene_.dirty() && transformCommandCursor_ == 1, "No fallthrough on empty graph history") ||
+        !chord(ImGuiKey_Y) || !chord(ImGuiKey_S) ||
+        !expect(mat.graph() == materialGraph && fs::exists(graphPath) && !mat.graphHistory_.dirty() &&
+            !fs::exists(originalScene), "Material-only redo and save") ||
+        !chord(ImGuiKey_Z) || !expect(mat.graphHistory_.dirty(), "Undo past material save") ||
+        !chord(ImGuiKey_Y) || !expect(!mat.graphHistory_.dirty(), "Redo to material save")) { return false; }
+    if (!focus("Render Graph Editor", "GraphCanvasPanel") || !chord(ImGuiKey_Z) ||
+        !expect(!renderHistory_.dirty() && renderGraph_.findNode(id)->uiX == startX && scene_.dirty(),
+            "Render canvas undo") ||
+        !chord(ImGuiKey_Y) || !chord(ImGuiKey_S) ||
+        !expect(!renderHistory_.dirty() && renderGraph_.findNode(id)->uiX == 412 && !fs::exists(originalScene),
+            "Render-only redo and save") ||
+        !focus("Viewport") || !chord(ImGuiKey_Z) || !expect(!scene_.dirty(), "Viewport undo") ||
+        !chord(ImGuiKey_Y) || !chord(ImGuiKey_S) ||
+        !expect(!dirtyDocuments() && fs::exists(originalScene), "Scene redo and save")) { return false; }
+    spdlog::info("[Smoke Documents] Ctrl+S/Z/Y routed by focus to four histories and saved baselines");
+
+    // The resolution control lives in the viewport, even when the graph
+    // window is closed. Camera movement should not enter graph history.
+    renderGraphEditorOpen_ = false;
+    if (!focus("Viewport") || !button("Viewport", "Render: 1920x1080") ||
+        !expect(!GImGui->OpenPopupStack.empty() && GImGui->OpenPopupStack.back().Window,
+            "Viewport resolution popup")) { return false; }
+    ImGui::ActivateItemByID(GImGui->OpenPopupStack.back().Window->GetID("Auto (Viewport size)"));
+    if (!frame() || !expect(viewportView_.adaptiveResolution() &&
+            dirtyDocuments() == editor::bit(Document::RenderGraph), "Record changes made outside the render graph window")) {
+        return false;
+    }
+    auto camera = viewportView_.cameraProperties();
+    camera["fovDegrees"] = 52.0f;
+    if (!viewportView_.setCameraProperties(camera)) { return false; }
+    renderGraphEditorOpen_ = true;
+    if (!frame() || !focus("Render Graph Editor") || !chord(ImGuiKey_Z) ||
+        !expect(!dirtyDocuments() && !viewportView_.adaptiveResolution() &&
+            viewportView_.cameraProperties() == camera, "Undo render resolution preserves camera navigation")) { return false; }
+    spdlog::info("[Smoke Documents] Viewport resolution tracked with graph closed and undone without rewinding camera");
+
+    // Ordinary property text owns local undo and Delete. A native close can
+    // arrive before ImGui signals deactivation, so the final edit must flush.
+    const auto startName = renderGraph_.findNode(id)->name;
+    selectedGraphNodeId_ = static_cast<int>(id);
+    if (!frame() || !focus("Render Graph Editor", "RenderUIPanel")) { return false; }
+    const auto nameField = ImGui::GetCurrentContext()->NavWindow->GetID("##NodeName");
+    ImGui::ActivateItemByID(nameField);
+    if (!frame() || !expect(ImGui::GetActiveID() == nameField, "Render graph name field is active") ||
+        !chord(ImGuiKey_A)) { return false; }
+    ImGui::GetIO().AddKeyEvent(ImGuiKey_Delete, true);
+    if (!frame()) { return false; }
+    ImGui::GetIO().AddKeyEvent(ImGuiKey_Delete, false);
+    if (!frame() || !expect(renderGraph_.findNode(id) && graphNodeNameBuffer_.empty(), "Delete edits text only") ||
+        !chord(ImGuiKey_Z) || !expect(graphNodeNameBuffer_ == startName && !dirtyDocuments(),
+            "Native text undo does not undo a graph edit") || !chord(ImGuiKey_A)) { return false; }
+    ImGui::GetIO().AddInputCharactersUTF8("RenamedForTest");
+    if (!frame() || !expect(renderGraphInput_.has_value(), "Pending node rename")) { return false; }
+    requestPendingSceneAction(PendingSceneAction::CloseRender);
+    if (!expect(renderHistory_.dirty() && renderGraph_.findNode(id)->name == "RenamedForTest",
+            "Close flushes a pending rename before deciding to prompt") ||
+        !button("Unsaved Documents", "Cancel") || !expect(renderGraphEditorOpen_, "Cancel keeps graph open") ||
+        !focus("Render Graph Editor", "GraphCanvasPanel") || !chord(ImGuiKey_Z) ||
+        !expect(!dirtyDocuments() && renderGraph_.findNode(id)->name == startName, "Undo the rename as one command")) {
+        return false;
+    }
+    spdlog::info("[Smoke Documents] Native text undo, Delete, close during rename and graph undo passed");
+
+    using render::LookDevRenderPath;
+    setLookDevRenderPath(LookDevRenderPath::DeferredOnly);
+    if (!expect(isSinglePathPreview(), "Enter deferred branch")) { return false; }
+    moveNode(522);
+    const auto branchId = renderGraph_.nodes().front().id;
+    setLookDevRenderPath(LookDevRenderPath::Comparison);
+    if (!expect(pendingSceneAction_ == PendingSceneAction::ChangeRenderPath && isSinglePathPreview(),
+            "Protect edits before dropping a branch") ||
+        !button("Unsaved Documents", "Cancel") ||
+        !expect(renderHistory_.dirty() && isSinglePathPreview(), "Cancelled path change keeps branch edits")) { return false; }
+    setLookDevRenderPath(LookDevRenderPath::Comparison);
+    if (!button("Unsaved Documents", "Save") || !expect(graphSaveDialog_, "Branch save requests an export")) {
+        return false;
+    }
+    graphCopyPath_ = io::pathUtf8(root / "branch.metallic_graph.json");
+    if (!button("Save Render Graph As", "Export") || !frame() ||
+        !expect(!documentPromptOpen() && !isSinglePathPreview() && renderHistory_.dirty() &&
+            renderGraph_.findNode(branchId)->uiX == 522 && graphDocumentPath_ == renderPath,
+            "Exported branch did not mark the modified full graph saved")) { return false; }
+    stepDocument(Document::RenderGraph, false);
+    if (!expect(!renderHistory_.dirty() && canStepDocument(Document::RenderGraph, false),
+            "Returning to comparison preserves earlier undo history and its save point")) { return false; }
+    spdlog::info("[Smoke Documents] Branch export retained full graph save point and undo history");
+
+    if (!editAll(.533f, 533, .533, "saved SDK text")) { return false; }
+    requestPendingSceneAction(PendingSceneAction::CloseMaterial);
+    if (!expect(promptedDocuments() == editor::kMaterialDocuments, "Only the two material buffers are closing") ||
+        !button("Unsaved Documents", "Cancel") ||
+        !expect(mat.open && dirtyDocuments() == editor::kAllDocuments, "Cancel preserves both material buffers")) { return false; }
+    loadDroppedScene(scene_.sourcePath());
+    if (!expect(promptedDocuments() == editor::kAllDocuments, "Source switch lists all dirty documents") ||
+        !button("Unsaved Documents", "Cancel") || !expect(!documentPromptOpen(), "Cancel source switch")) { return false; }
+
+    // Saving A when the input already names B must never target the pending load.
+    const auto other = root / "other.materialgraph";
+    mat.path_ = io::pathUtf8(other);
+    requestPendingSceneAction(PendingSceneAction::LoadMaterialGraph, other);
+    if (!button("Unsaved Documents", "Save") ||
+        !expect(!fs::exists(other) && mat.graphFile_.path == graphPath && !mat.graphHistory_.dirty() &&
+            mat.graph()["nodes"][0]["default"][0] == .533, "Save original before failed open preserves buffer")) { return false; }
+    auto changed = mat.graph();
+    changed["nodes"][0]["default"][0] = .551;
+    mat.replaceGraph(changed);
+    { std::ofstream external(graphPath, std::ios::binary); external << "external graph"; }
+    requestPendingSceneAction(PendingSceneAction::Exit);
+    if (!button("Unsaved Documents", "Save All") ||
+        !expect(materialSaveDialog_ && running_ && mat.graphHistory_.dirty(), "External edit blocks exit") ||
+        !button("Save Material Document As", "Cancel") ||
+        !expect(!documentPromptOpen() && running_ && !scene_.dirty() && mat.graphHistory_.dirty() &&
+            mat.sourceHistory_.dirty() && renderHistory_.dirty(), "Cancel after partial save retains remaining edits")) { return false; }
+    if (!focus("Viewport") || !chord(ImGuiKey_S, true) ||
+        !expect(materialSaveDialog_.has_value(), "Save All notices the conflict again")) { return false; }
+    const auto safe = root / "safe.materialgraph";
+    materialCopyPath_ = io::pathUtf8(safe);
+    io::DocumentText disk;
+    std::string error;
+    if (!button("Save Material Document As", "Save Copy") || !frame() ||
+        !expect(!documentPromptOpen() && !dirtyDocuments() && fs::exists(safe) &&
+            io::readDocument(graphPath, disk, error) && disk == "external graph",
+            "Save All resumes after Save As without overwriting external edits")) { return false; }
+    spdlog::info("[Smoke Documents] Protected switches, cancellation, partial save and resume passed");
+
+    // A staged reload asks only about the scene. If resolving a disk conflict
+    // cancels the reload, it must not resume as a workspace-wide Save All.
+    const auto live = scene_.resourceIdentity();
+    beginSceneLoad(originalScene, true);
+    if (!editAll(.589f, 589, .589, "unrelated local source") || !waitForPendingSceneLoad(30000) ||
+        !expect(pendingSceneAction_ == PendingSceneAction::CommitLoadedScene &&
+            promptedDocuments() == editor::bit(Document::Scene), "Staged reload covers only the scene")) { return false; }
+    { std::ofstream external(originalScene, std::ios::binary | std::ios::app); external << " "; }
+    if (!button("Unsaved Scene Changes", "Save") || !button("Scene Changed on Disk", "Replace Disk Version") ||
+        !frame() || !expect(!documentPromptOpen() && !readySceneLoad_ && scene_.resourceIdentity() == live &&
+            dirtyDocuments() == (editor::kAllDocuments & ~editor::bit(Document::Scene)) &&
+            io::readDocument(sourcePath, disk, error) && disk == "saved SDK text",
+            "Resolving a scene conflict must not save unrelated graph or text edits")) { return false; }
+    spdlog::info("[Smoke Documents] Replacing a conflicting scene cancelled the staged load without saving unrelated edits");
+
+    // Native document files and auto drafts share the same publication rules.
+    // A failed write must leave every buffer live, including already staged ones.
+    if (!editAll(.611f, 611, .611, "failed keep")) { return false; }
+    auto& blocked = drafts_[static_cast<size_t>(Document::MaterialGraph)];
+    blocked.path = safe / "not-a-directory.draft.materialgraph";
+    requestPendingSceneAction(PendingSceneAction::Exit);
+    if (!button("Unsaved Documents", "Keep Drafts") ||
+        !expect(running_ && documentPromptOpen() && dirtyDocuments() == editor::kAllDocuments &&
+            !documentError_.empty(), "A failed draft write prevents exit") ||
+        !button("Unsaved Documents", "Cancel")) { return false; }
+    const auto stale = drafts_[static_cast<size_t>(Document::Scene)].path;
+    if (!expect(fs::exists(stale), "First auto draft published before later failure") ||
+        !focus("Viewport") || !chord(ImGuiKey_S, true) ||
+        !expect(!dirtyDocuments() && !fs::exists(stale) && !documentPromptOpen(),
+            "Successful save retires only this session's stale drafts")) { return false; }
+    spdlog::info("[Smoke Documents] Failed draft publish blocked exit, successful save removed stale auto drafts");
+
+    if (!editAll(.644f, 644, .644, "closing only material buffers")) { return false; }
+    requestPendingSceneAction(PendingSceneAction::CloseMaterial);
+    if (!button("Unsaved Documents", "Save All") || !expect(!mat.open &&
+            dirtyDocuments() == (editor::bit(Document::Scene) | editor::bit(Document::RenderGraph)),
+            "Save on close is scoped to the two material buffers")) { return false; }
+    mat.open = true;
+    if (!editAll(.688f, 688, .688, "first autosave") || !publishIdleDrafts()) { return false; }
+    if (!editAll(.731f, 731, .731, "draft SDK text")) { return false; }
+    requestPendingSceneAction(PendingSceneAction::Exit);
+    if (!button("Unsaved Documents", "Keep Drafts") || !expect(!running_ && recoveries_.size() == 4,
+            "Keep Drafts flushes the most recent edits before exit")) { return false; }
+    spdlog::info("[Smoke Documents] Kept four updated drafts on exit");
+    return true;
+}
+
 bool EditorApplication::runMaterialGraphSmokeTest()
 {
     const auto expect = [](bool condition, const char* message) {

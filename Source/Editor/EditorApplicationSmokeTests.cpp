@@ -1,5 +1,8 @@
 #include "Runtime/Render/Core/ResourceState.h"
 #include "Runtime/Environment/WorldEnvironment.h"
+#include "Runtime/IO/DocumentFile.h"
+#include "Runtime/IO/Utf8Path.h"
+#include "Runtime/Scene/MeshletStreamAsset.h"
 #include "Runtime/Scene/SceneLighting.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "Editor/EditorApplication.h"
@@ -1043,13 +1046,64 @@ bool EditorApplication::runSceneSwitchSmokeTest()
     auto* deferred = renderGraph_.findNode("Deferred");
     if (!expect(deferred != nullptr, "Comparison has a Deferred pass")) { return false; }
     const uint32_t deferredId = deferred->id;
-    const std::filesystem::path meetMat = std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/meet_mat.glb";
+    const auto dropFile = [&](const std::filesystem::path& target) {
+        // Exercise the SDL3 event lifetime and the asynchronous file-open path.
+        const auto utf8 = io::pathUtf8(target);
+        SDL_Event drop{};
+        drop.type = SDL_EVENT_DROP_FILE;
+        drop.drop.windowID = SDL_GetWindowID(window_);
+        drop.drop.data = utf8.c_str();
+        if (!expect(SDL_PushEvent(&drop), "Queue file drop")) { return false; }
+        pollEvents();
+        return true;
+    };
+    const char* fixture = SDL_getenv("METALLIC_SMOKE_TEST_DROP_DIRECTORY");
+    const auto directory = fixture ? io::pathFromUtf8(fixture) : std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset";
+    const auto meetMat = fixture ? directory / u8"材质球_🌕.glb" : directory / "meet_mat.glb";
+    std::filesystem::path snapshot;
+    io::DocumentText firstCapture;
+    const auto exercisePresets = [&]() {
+        const auto folder = directory / u8"预设";
+        const auto soft = render::makeLookDevPresetFilePath(folder, "柔光");
+        const auto night = render::makeLookDevPresetFilePath(folder, "夜景🌕");
+        const auto longName = std::string(94, 'a') + "夜景";
+        if (!expect(soft != night && render::sanitizeLookDevPresetFilename(longName) == std::string(94, 'a'),
+                "Distinct preset names and a valid UTF-8 filename boundary")) { return false; }
+        std::string error;
+        auto preset = captureCurrentLookDevPreset("柔光", "第一版");
+        if (!expect(std::filesystem::equivalent(render::resolveLookDevPresetAssetPath(preset.outfitScenePath), meetMat),
+                "Preset references the dropped GLB before the first scene save")) { return false; }
+        render::LookDevPresetRevision local;
+        if (!render::saveCharacterLookDevPresetFile(soft, preset, error, &local)) { return expect(false, error); }
+        editor::CharacterAssetWatch watch;
+        watch.setPreset(soft);
+        render::LookDevPresetRevision other;
+        auto external = render::loadCharacterLookDevPresetFile(soft, error, &other);
+        if (!external) { return expect(false, error); }
+        preset.notes = "本地更新";
+        if (!render::saveCharacterLookDevPresetFile(soft, preset, error, &local)) { return expect(false, error); }
+        watch.acknowledgePreset(soft, *local.contents);
+        if (!expect(!watch.poll(true), "Saving the active preset does not reapply it") ||
+            !expect(!render::saveCharacterLookDevPresetFile(soft, *external, error, &other),
+                "Stale preset window must not overwrite local edits")) { return false; }
+        preset.name = "柔光?";
+        const auto collision = render::makeLookDevPresetFilePath(folder, preset.name);
+        if (!expect(collision == soft && !render::saveCharacterLookDevPresetFile(collision, preset, error, &local),
+                "Sanitized name collision must not overwrite another preset")) { return false; }
+        preset.name = "夜景🌕";
+        if (!render::saveCharacterLookDevPresetFile(night, preset, error, &local)) { return expect(false, error); }
+        auto saved = render::loadCharacterLookDevPresetFile(soft, error, &other);
+        if (!expect(saved && saved->name == "柔光" && saved->notes == "本地更新" &&
+                render::discoverCharacterLookDevPresets(folder).size() == 2, "Both local presets are intact")) { return false; }
+        saved->notes = "外部编辑完成";
+        if (!render::saveCharacterLookDevPresetFile(soft, *saved, error, &other)) { return expect(false, error); }
+        if (!expect(watch.poll(true).preset && !watch.poll(true), "External preset is still delivered once")) { return false; }
+        spdlog::info("[Smoke Scene Switch] UTF-8 preset names, concurrent edits and watch passed");
+        return true;
+    };
     for (const auto& target : {meetMat, meetMat, originalPath}) {
         const uint64_t previousIdentity = scene_.resourceIdentity();
-        // Use the same asynchronous request, resource preparation and commit path
-        // as the file picker. Never rewrite the graph directly in this test.
-        SDL_strlcpy(sceneFilePath_, target.string().c_str(), sizeof(sceneFilePath_));
-        loadScene();
+        if (!dropFile(target)) { return false; }
         if (!expect(waitForPendingSceneLoad(30000), "Scene load completes: " + sceneStatus_) ||
             !expect(scene_.resourceIdentity() != previousIdentity &&
                 std::filesystem::equivalent(scene_.sourcePath(), target), "New document becomes the runtime scene")) {
@@ -1060,18 +1114,128 @@ bool EditorApplication::runSceneSwitchSmokeTest()
             if (!expect(node != nullptr, std::string("Scene consumer exists: ") + name)) { return false; }
             auto properties = node->properties;
             properties.merge_patch(node->runtimeProperties);
-            std::filesystem::path actual = properties.value("path", "");
+            auto actual = io::pathFromUtf8(properties.value("path", ""));
             if (actual.is_relative()) { actual = std::filesystem::path(PROJECT_SOURCE_DIR) / actual; }
-            if (!expect(!actual.empty() && std::filesystem::equivalent(actual, target),
-                    std::string(name) + " retained scene path '" + actual.string() + "' instead of '" + target.string() + "'")) {
+            std::error_code error;
+            if (!expect(std::filesystem::equivalent(actual, target, error),
+                    std::string(name) + " retained scene path '" + io::pathUtf8(actual) + "' instead of '" + io::pathUtf8(target) + "'")) {
                 return false;
             }
         }
+        if (fixture && target == meetMat && snapshot.empty()) {
+            if (!exercisePresets()) { return false; }
+            snapshotDirectory_ = io::pathUtf8(directory);
+            snapshot = buildDefaultCleanSnapshotPath();
+            if (!expect(snapshot.parent_path() == directory &&
+                    io::pathUtf8(snapshot.filename()).starts_with("材质球_🌕_"), "Snapshot preserves the dropped scene name")) {
+                return false;
+            }
+        }
+        // Reuse the very same generated path to reproduce two clicks in one second.
+        if (fixture && target == meetMat) { pendingCleanSnapshotPath_ = snapshot; }
         if (!renderFrames()) { return false; }
+        if (fixture && target == meetMat) {
+            if (!expect(std::filesystem::is_regular_file(scene::meshletStreamAssetPathFor(meetMat)),
+                    "Stream cache must be written beside the UTF-8 scene") ||
+                !expect(std::filesystem::is_regular_file(lastCleanSnapshotPath_),
+                    "Snapshot saves under the dropped UTF-8 name: " + lastCleanSnapshotStatus_)) { return false; }
+            std::string error;
+            if (!firstCapture) {
+                snapshot = lastCleanSnapshotPath_;
+                if (!expect(io::readDocument(snapshot, firstCapture, error) && firstCapture && !firstCapture->empty(),
+                        "Read first snapshot")) { return false; }
+            } else {
+                io::DocumentText previous;
+                if (!expect(lastCleanSnapshotPath_ != snapshot && io::readDocument(snapshot, previous, error) &&
+                        previous == firstCapture, "Repeated snapshots preserve the first image")) { return false; }
+                spdlog::info("[Smoke Scene Switch] Repeated automatic snapshot kept both PNG files");
+            }
+        }
     }
     for (bool classified : {false, true}) {
         renderGraph_.setNodeRuntimeProperty(deferredId, "materialBinning", classified);
         if (!renderFrames()) { return false; }
+    }
+    if (fixture) {
+        const auto graph = directory / u8"对比.metallic_graph.json";
+        const auto confirmGraphDialog = [&](const char* action) {
+            if (!expect(graphSaveDialog_, "Save must prompt for a new graph path") || !renderFrames()) { return false; }
+            auto* modal = ImGui::FindWindowByName("Save Render Graph As");
+            if (!expect(modal && modal->Active, "Save graph dialog is visible")) { return false; }
+            ImGui::ActivateItemByID(modal->GetID(action));
+            return renderFrames() && expect(!graphSaveDialog_, "Finish graph dialog: " + renderGraphStatus_);
+        };
+        // Exercise the built-in policy against a disposable target, even if
+        // the guard regresses. No smoke test may save to Pipelines/Samples.
+        if (!expect(!graphDocumentText_, "Built-in graph is protected")) { return false; }
+        graphDocumentPath_ = graph;
+        graphFilePath_ = io::pathUtf8(graph);
+        saveRenderGraph();
+        if (!confirmGraphDialog("Cancel")) { return false; }
+        if (!dropFile(graph) || !expect(graphDocumentPath_ == graph && graphDocumentText_ && lookDevComparisonGraph_,
+                "Load dropped comparison graph: " + renderGraphStatus_) ||
+            !expect(waitForPendingSceneLoad(30000), "Load graph scene: " + sceneStatus_) || !renderFrames()) { return false; }
+        const auto original = graphDocumentText_;
+        using render::LookDevRenderPath;
+        for (auto path : {LookDevRenderPath::DeferredOnly, LookDevRenderPath::PathTraceOnly}) {
+            const bool deferredOnly = path == LookDevRenderPath::DeferredOnly;
+            setLookDevRenderPath(path);
+            saveRenderGraph();
+            const auto target = directory / (deferredOnly ? "deferred.metallic_graph.json" : "pathtrace.metallic_graph.json");
+            graphCopyPath_ = io::pathUtf8(target);
+            if (!confirmGraphDialog("Export")) { return false; }
+            render::RenderGraph exported, source;
+            std::string error;
+            std::optional<std::string> disk;
+            if (!expect(render::loadRenderGraphFromFile(target, exported, error) && exported.validate(error) &&
+                        bool(exported.findNode("Deferred")) == deferredOnly &&
+                        bool(exported.findNode("Reference")) != deferredOnly && !exported.findNode("Slider"),
+                    "Standalone branch reload") ||
+                !expect(graphDocumentPath_ == graph && graphDocumentText_ == original &&
+                        render::loadRenderGraphFromFile(graph, source, error, &disk) && disk == original &&
+                        render::supportsLookDevRenderPaths(source), "Export must preserve the comparison graph")) { return false; }
+        }
+        setLookDevRenderPath(LookDevRenderPath::Comparison);
+        saveRenderGraph();
+        if (!expect(!graphSaveDialog_ && graphDocumentText_ && graphDocumentPath_ == graph &&
+                render::supportsLookDevRenderPaths(renderGraph_), "Comparison saves to the open local graph")) { return false; }
+        spdlog::info("[Smoke Scene Switch] Protected template and standalone branch exports passed");
+        const auto hdr = directory / u8"照明.hdr";
+        if (!dropFile(hdr) || !expect(renderWorld_.environment().path == hdr && scene_.dirty(),
+                "Set dropped HDRI: " + renderGraphStatus_) || !renderFrames()) { return false; }
+        const auto* lighting = subsystemHost_.get<render::EnvironmentLightingSubsystem>();
+        if (!expect(lighting != nullptr, "Environment lighting provider is active")) { return false; }
+        const auto hdrReady = [&] {
+            const auto& snapshot = lighting->snapshot();
+            return snapshot.status == render::EnvironmentLightingStatus::Ready &&
+                snapshot.mapAvailable && snapshot.settings.path == hdr;
+        };
+        for (int i = 0; i < 100 && !hdrReady(); ++i) {
+            if (!renderFrames()) { return false; }
+        }
+        if (!expect(hdrReady(), "Publish dropped environment map: " + lighting->snapshot().error)) { return false; }
+        if (!dropFile(meetMat) || !expect(pendingSceneAction_ == PendingSceneAction::LoadScene &&
+                pendingScenePath_ == meetMat, "Unsaved scene blocks subsequent drop")) { return false; }
+        if (!dropFile(graph) || !expect(pendingSceneAction_ == PendingSceneAction::LoadScene &&
+                pendingScenePath_ == meetMat, "A second drop cannot change the pending choice")) { return false; }
+        cancelPendingSceneAction();
+        if (!expect(scene_.dirty() && renderWorld_.environment().path == hdr, "Cancel keeps local edits")) { return false; }
+        const auto preset = directory / u8"预设" / u8"柔光.lookdev_preset.json";
+        const auto previousName = lookDevPresetName_;
+        const auto previousPreset = lookDevFile_;
+        if (!expect(loadLookDevPresetFromFile(preset) && pendingSceneAction_ == PendingSceneAction::LoadScene,
+                "Preset switch asks about the dirty scene")) { return false; }
+        cancelPendingSceneAction();
+        if (!expect(scene_.dirty() && !pendingLookDevPreset_ && lookDevPresetName_ == previousName &&
+                lookDevFile_ == previousPreset && lookDevPresetRevision_.path.empty(),
+                "Cancelling a preset switch preserves the current save target")) { return false; }
+        if (!expect(discardSceneChanges() && loadLookDevPresetFromFile(preset) && waitForPendingSceneLoad(30000),
+                "Switch to the saved preset") ||
+            !expect(lookDevPresetRevision_.path == preset && lookDevFile_ == preset && lookDevPresetName_ == "柔光" &&
+                lookDevPresetNotes_ == "外部编辑完成" && std::filesystem::equivalent(scene_.sourcePath(), meetMat),
+                "Use the new preset only after committing its scene") || !renderFrames()) { return false; }
+        spdlog::info("[Smoke Scene Switch] Cancel retained preset target and reload restored the dropped GLB");
+        spdlog::info("[Smoke Scene Switch] UTF-8 scene, graph and HDRI drops and cancellation passed");
     }
     spdlog::info("[Smoke Scene Switch] Passed meet_mat switch, same-path reload, return to original scene and classification toggle");
     return true;

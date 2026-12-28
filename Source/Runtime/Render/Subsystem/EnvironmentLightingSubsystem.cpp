@@ -1,3 +1,4 @@
+#include "Runtime/IO/Utf8Path.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/GAPI/RHI.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
@@ -27,6 +28,7 @@
 #include <limits>
 #include <numbers>
 #include <span>
+#include <stop_token>
 #include <utility>
 
 #ifndef PROJECT_SOURCE_DIR
@@ -45,9 +47,38 @@ std::filesystem::path resolvedEnvironmentPath(const std::filesystem::path& path)
 }
 
 struct EnvironmentUploadResources {
-    std::unique_ptr<Buffer> radiance;
+    std::shared_ptr<Buffer> radiance;
     std::unique_ptr<Buffer> sphericalHarmonicsPartials;
 };
+
+template<class Fill>
+Result<std::shared_ptr<Buffer>> stageEnvironmentRadiance(Device& device, uint32_t width, uint32_t height, Fill fill)
+{
+    // Write every level directly into one upload. Each mip reads the previous
+    // level on the CPU, so this allocation needs cacheable host access.
+    size_t components = 0;
+    for (uint32_t mip = 0; mip < std::bit_width(std::max(width, height)); ++mip) {
+        const size_t texels = size_t(std::max(width >> mip, 1u)) * std::max(height >> mip, 1u);
+        if (texels > (std::numeric_limits<size_t>::max() / sizeof(float) - components) / 4) {
+            return makeError(Error::InvalidArgument);
+        }
+        components += texels * 4;
+    }
+    const size_t bytes = components * sizeof(float);
+    auto buffer = device.createBuffer(BufferDesc{
+        .size = bytes,
+        .usage = BufferUsageBits::TransferSource,
+        .memoryLocation = MemoryLocation::HostCached,
+        .queueAccess = QueueAccessBits::Graphics,
+    });
+    if (!buffer) { return makeError(buffer.error()); }
+    void* mapped = (*buffer)->map();
+    if (mapped == nullptr) { return makeError(Error::Failure); }
+    fill(std::span(static_cast<float*>(mapped), components));
+    (*buffer)->flush({0, bytes});
+    (*buffer)->unmap();
+    return std::shared_ptr<Buffer>(std::move(*buffer));
+}
 
 constexpr uint32_t kEnvironmentSHCoefficientCount = 9;
 constexpr uint32_t kEnvironmentSHThreadCount = 128;
@@ -139,8 +170,9 @@ struct FilteredEnvironmentSpecular {
 
 struct EnvironmentLightingSubsystem::DecodedEnvironment {
     uint64_t generation = 0;
-    std::vector<float> pixels;
-    // Component offsets into pixels, including the unchanged full-resolution base.
+    // Retain the immutable upload through cancellation/re-recording and GPU retirement.
+    Result<std::shared_ptr<Buffer>> stagedRadiance;
+    // Component offsets into the upload, including the unchanged full-resolution base.
     std::vector<size_t> mipOffsets{0};
     uint32_t width = 1;
     uint32_t height = 1;
@@ -148,14 +180,14 @@ struct EnvironmentLightingSubsystem::DecodedEnvironment {
     bool placeholder = false;
     std::string error;
 
-    void buildMipChain()
+    void buildMipChain(std::span<float> pixels)
     {
         uint32_t sourceWidth = width, sourceHeight = height;
         while (sourceWidth > 1 || sourceHeight > 1) {
             const uint32_t targetWidth = std::max(sourceWidth / 2, 1u);
             const uint32_t targetHeight = std::max(sourceHeight / 2, 1u);
-            const size_t sourceOffset = mipOffsets.back(), targetOffset = pixels.size();
-            pixels.resize(targetOffset + size_t(targetWidth) * targetHeight * 4);
+            const size_t sourceOffset = mipOffsets.back();
+            const size_t targetOffset = sourceOffset + size_t(sourceWidth) * sourceHeight * 4;
             // Integrate the covered spherical area, including fractional source
             // texels for NPOT images. An unweighted box overweights the poles.
             for (uint32_t y = 0; y < targetHeight; ++y) {
@@ -202,6 +234,7 @@ struct EnvironmentLightingSubsystem::DecodedEnvironment {
 };
 
 struct EnvironmentLightingSubsystem::DecodeJob {
+    std::stop_source stop;
     std::future<DecodedEnvironment> future;
 };
 
@@ -675,6 +708,7 @@ void EnvironmentLightingSubsystem::requestEnvironment(
     requestedSettings_ = settings;
     requestedSettingsRevision_ = settingsRevision;
     const uint64_t generation = ++requestedGeneration_;
+    for (auto& job : decodeJobs_) { job.stop.request_stop(); }
     snapshot_.settings = settings;
     snapshot_.settingsRevision = settingsRevision;
     snapshot_.status = EnvironmentLightingStatus::Loading;
@@ -686,7 +720,6 @@ void EnvironmentLightingSubsystem::requestEnvironment(
     if (path.empty()) {
         auto decoded = std::make_unique<DecodedEnvironment>();
         decoded->generation = generation;
-        decoded->pixels = {0.0f, 0.0f, 0.0f, 1.0f};
         readyDecode_ = std::move(decoded);
         return;
     }
@@ -694,7 +727,6 @@ void EnvironmentLightingSubsystem::requestEnvironment(
     if (resources_ == nullptr) {
         auto placeholder = std::make_unique<DecodedEnvironment>();
         placeholder->generation = generation;
-        placeholder->pixels = {0.0f, 0.0f, 0.0f, 1.0f};
         placeholder->placeholder = true;
         readyDecode_ = std::move(placeholder);
     }
@@ -719,14 +751,16 @@ void EnvironmentLightingSubsystem::startDecodeJob(
     DecodeJob job;
     const auto sourceColorSpace = requestedSettings_.sourceColorSpace;
     const bool explicitSourceColorSpace = requestedSettings_.hasExplicitSourceColorSpace();
-    job.future = std::async(std::launch::async, [pathToDecode, generation, sourceColorSpace, explicitSourceColorSpace]() {
+    // The host initializes the device before onWorldChanged and joins every job at shutdown.
+    job.future = std::async(std::launch::async,
+        [pathToDecode, generation, sourceColorSpace, explicitSourceColorSpace, device = device_, stop = job.stop.get_token()]() {
         DecodedEnvironment decoded;
         decoded.generation = generation;
         constexpr uint64_t kMaxEnvironmentFileBytes = 512ull * 1024ull * 1024ull;
         std::error_code sizeError;
         const uint64_t fileSize = std::filesystem::file_size(pathToDecode, sizeError);
         if (sizeError || fileSize == 0 || fileSize > kMaxEnvironmentFileBytes) {
-            decoded.error = "Failed to open environment map '" + pathToDecode.string() + "'";
+            decoded.error = "Failed to open environment map '" + io::pathUtf8(pathToDecode) + "'";
             if (sizeError) {
                 decoded.error += ": " + sizeError.message();
             } else if (fileSize == 0) {
@@ -738,19 +772,37 @@ void EnvironmentLightingSubsystem::startDecodeJob(
         }
         std::ifstream file(pathToDecode, std::ios::binary);
         if (!file) {
-            decoded.error = "Failed to open environment map '" + pathToDecode.string() + "'";
+            decoded.error = "Failed to open environment map '" + io::pathUtf8(pathToDecode) + "'";
             return decoded;
         }
         std::vector<uint8_t> encodedBytes(static_cast<size_t>(fileSize));
         file.read(reinterpret_cast<char*>(encodedBytes.data()), static_cast<std::streamsize>(fileSize));
         if (!file || static_cast<uint64_t>(file.gcount()) != fileSize) {
-            decoded.error = "Failed to read environment map '" + pathToDecode.string() + "'";
+            decoded.error = "Failed to read environment map '" + io::pathUtf8(pathToDecode) + "'";
             return decoded;
         }
 
+        if (stop.stop_requested()) { return decoded; }
         const bool isOpenEXR = metallicIsOpenEXRMagic(encodedBytes.data(), encodedBytes.size());
         bool useEXRMatrix = false;
         color::Matrix exrToWorking = color::kIdentityMatrix;
+        const auto stagePixels = [&](std::span<const float> radiancePixels) {
+            if (stop.stop_requested()) { return; }
+            decoded.stagedRadiance = stageEnvironmentRadiance(*device, decoded.width, decoded.height, [&](std::span<float> output) {
+                for (size_t index = 0; index < radiancePixels.size(); index += 4) {
+                    const float r = std::isfinite(radiancePixels[index]) ? std::max(radiancePixels[index], 0.0f) : 0.0f;
+                    const float g = std::isfinite(radiancePixels[index + 1]) ? std::max(radiancePixels[index + 1], 0.0f) : 0.0f;
+                    const float b = std::isfinite(radiancePixels[index + 2]) ? std::max(radiancePixels[index + 2], 0.0f) : 0.0f;
+                    const auto rgb = useEXRMatrix
+                        ? color::transform(exrToWorking, {r, g, b})
+                        : color::fromSource({r, g, b}, sourceColorSpace);
+                    std::copy(rgb.begin(), rgb.end(), output.begin() + index);
+                    output[index + 3] = 1.0f;
+                }
+                if (!stop.stop_requested()) { decoded.buildMipChain(output); }
+            });
+            decoded.mapAvailable = true;
+        };
         if (isOpenEXR) {
 #if defined(METALLIC_HAS_OPENEXR_CORE) && METALLIC_HAS_OPENEXR_CORE
             float* exrPixels = nullptr;
@@ -768,7 +820,7 @@ void EnvironmentLightingSubsystem::startDecodeJob(
                     exrError,
                     sizeof(exrError)) ||
                 exrPixels == nullptr || exrWidth == 0 || exrHeight == 0) {
-                decoded.error = "Failed to decode OpenEXR environment map '" + pathToDecode.string() + "'";
+                decoded.error = "Failed to decode OpenEXR environment map '" + io::pathUtf8(pathToDecode) + "'";
                 if (exrError[0] != '\0') {
                     decoded.error += ": ";
                     decoded.error += exrError;
@@ -776,6 +828,7 @@ void EnvironmentLightingSubsystem::startDecodeJob(
                 if (exrPixels != nullptr) { metallicFreeOpenEXRPixels(exrPixels); }
                 return decoded;
             }
+            std::unique_ptr<float, decltype(&metallicFreeOpenEXRPixels)> decodedEXR(exrPixels, metallicFreeOpenEXRPixels);
             std::string colorError;
             const std::optional<ColorSpaceDesc> explicitOverride =
                 explicitSourceColorSpace ? std::optional<ColorSpaceDesc>(sourceColorSpace) : std::nullopt;
@@ -785,28 +838,25 @@ void EnvironmentLightingSubsystem::startDecodeJob(
                     sceneWorkingColorSpace(),
                     exrToWorking,
                     &colorError)) {
-                metallicFreeOpenEXRPixels(exrPixels);
-                decoded.error = "Invalid OpenEXR color metadata for environment map '" + pathToDecode.string() + "': " + colorError;
+                decoded.error = "Invalid OpenEXR color metadata for environment map '" + io::pathUtf8(pathToDecode) + "': " + colorError;
                 return decoded;
             }
             useEXRMatrix = true;
             const uint64_t componentCount = static_cast<uint64_t>(exrWidth) * exrHeight * 4ull;
             if (componentCount > std::numeric_limits<size_t>::max()) {
-                metallicFreeOpenEXRPixels(exrPixels);
-                decoded.error = "Decoded environment map is too large: " + pathToDecode.string();
+                decoded.error = "Decoded environment map is too large: " + io::pathUtf8(pathToDecode);
                 return decoded;
             }
             decoded.width = exrWidth;
             decoded.height = exrHeight;
-            decoded.pixels.assign(exrPixels, exrPixels + static_cast<size_t>(componentCount));
-            metallicFreeOpenEXRPixels(exrPixels);
+            stagePixels({decodedEXR.get(), static_cast<size_t>(componentCount)});
 #else
-            decoded.error = "OpenEXR environment decoding is unavailable in this build: " + pathToDecode.string();
+            decoded.error = "OpenEXR environment decoding is unavailable in this build: " + io::pathUtf8(pathToDecode);
             return decoded;
 #endif
         } else {
             if (encodedBytes.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
-                decoded.error = "Environment map exceeds decoder size limit: " + pathToDecode.string();
+                decoded.error = "Environment map exceeds decoder size limit: " + io::pathUtf8(pathToDecode);
                 return decoded;
             }
             const int byteCount = static_cast<int>(encodedBytes.size());
@@ -824,50 +874,34 @@ void EnvironmentLightingSubsystem::startDecodeJob(
                 : highBitDepth
                     ? static_cast<void*>(stbi_load_16_from_memory(encodedBytes.data(), byteCount, &width, &height, &channels, 4))
                     : static_cast<void*>(stbi_load_from_memory(encodedBytes.data(), byteCount, &width, &height, &channels, 4));
+            std::unique_ptr<void, decltype(&stbi_image_free)> decodedImage(pixels, stbi_image_free);
             if (pixels == nullptr || width <= 0 || height <= 0) {
-                decoded.error = "Failed to decode environment map '" + pathToDecode.string() + "'";
+                decoded.error = "Failed to decode environment map '" + io::pathUtf8(pathToDecode) + "'";
                 if (const char* reason = stbi_failure_reason()) {
                     decoded.error += ": ";
                     decoded.error += reason;
-                }
-                if (pixels != nullptr) {
-                    stbi_image_free(pixels);
                 }
                 return decoded;
             }
             const uint64_t componentCount = static_cast<uint64_t>(width) * height * 4ull;
             if (componentCount > std::numeric_limits<size_t>::max()) {
-                stbi_image_free(pixels);
-                decoded.error = "Decoded environment map is too large: " + pathToDecode.string();
+                decoded.error = "Decoded environment map is too large: " + io::pathUtf8(pathToDecode);
                 return decoded;
             }
             decoded.width = static_cast<uint32_t>(width);
             decoded.height = static_cast<uint32_t>(height);
             if (encodedLDR) {
-                decoded.pixels.resize(static_cast<size_t>(componentCount));
-                for (size_t index = 0; index < decoded.pixels.size(); ++index) {
-                    decoded.pixels[index] = highBitDepth
+                std::vector<float> radiancePixels(static_cast<size_t>(componentCount));
+                for (size_t index = 0; index < radiancePixels.size(); ++index) {
+                    radiancePixels[index] = highBitDepth
                         ? static_cast<const stbi_us*>(pixels)[index] / 65535.0f
                         : static_cast<const stbi_uc*>(pixels)[index] / 255.0f;
                 }
+                stagePixels(radiancePixels);
             } else {
-                const auto* floatPixels = static_cast<const float*>(pixels);
-                decoded.pixels.assign(floatPixels, floatPixels + static_cast<size_t>(componentCount));
+                stagePixels({static_cast<const float*>(decodedImage.get()), static_cast<size_t>(componentCount)});
             }
-            stbi_image_free(pixels);
         }
-        for (size_t index = 0; index < decoded.pixels.size(); index += 4) {
-            const float r = std::isfinite(decoded.pixels[index]) ? std::max(decoded.pixels[index], 0.0f) : 0.0f;
-            const float g = std::isfinite(decoded.pixels[index + 1]) ? std::max(decoded.pixels[index + 1], 0.0f) : 0.0f;
-            const float b = std::isfinite(decoded.pixels[index + 2]) ? std::max(decoded.pixels[index + 2], 0.0f) : 0.0f;
-            const auto rgb = useEXRMatrix
-                ? color::transform(exrToWorking, {r, g, b})
-                : color::fromSource({r, g, b}, sourceColorSpace);
-            std::copy(rgb.begin(), rgb.end(), decoded.pixels.begin() + index);
-            decoded.pixels[index + 3] = 1.0f;
-        }
-        decoded.buildMipChain();
-        decoded.mapAvailable = true;
         return decoded;
     });
     decodeJobs_.push_back(std::move(job));
@@ -915,7 +949,6 @@ void EnvironmentLightingSubsystem::pollDecodeJobs(RenderChangeBits& changes)
             snapshot_.status = EnvironmentLightingStatus::Degraded;
             snapshot_.error = decoded.error;
             if (resources_ == nullptr) {
-                decoded.pixels = {0.0f, 0.0f, 0.0f, 1.0f};
                 decoded.width = 1;
                 decoded.height = 1;
                 decoded.mapAvailable = false;
@@ -1026,8 +1059,14 @@ Result<> EnvironmentLightingSubsystem::publishDecoded(
         !pdfCompute_.valid()) {
         return {};
     }
-    if (decoded.pixels.empty()) {
-        return makeError(Error::InvalidArgument);
+    auto radiance = decoded.mapAvailable ? decoded.stagedRadiance :
+        stageEnvironmentRadiance(*device_, 1, 1, [](std::span<float> output) {
+            constexpr std::array black{0.0f, 0.0f, 0.0f, 1.0f};
+            std::copy(black.begin(), black.end(), output.begin());
+        });
+    if (!radiance) {
+        log = "EnvironmentLightingSubsystem failed to stage the radiance upload";
+        return makeError(radiance.error());
     }
 
     auto next = std::make_shared<Resources>();
@@ -1091,18 +1130,8 @@ Result<> EnvironmentLightingSubsystem::publishDecoded(
         return result;
     }
 
-    const uint64_t radianceBytes = decoded.pixels.size() * sizeof(float);
     auto staging = std::make_shared<EnvironmentUploadResources>();
-    result = device_->createBuffer(BufferDesc{
-            .size = radianceBytes,
-            .usage = BufferUsageBits::TransferSource,
-            .memoryLocation = MemoryLocation::HostUpload,
-            .queueAccess = QueueAccessBits::Graphics,
-        }).transform([&](auto rhiValue) { staging->radiance = std::move(rhiValue); });
-    if (!result || staging->radiance == nullptr) {
-        log = "EnvironmentLightingSubsystem failed to create the radiance staging buffer";
-        return result ? makeError(Error::Failure) : result;
-    }
+    staging->radiance = std::move(*radiance);
     const uint32_t shWidth = decoded.mapAvailable ? next->width : 256u;
     const uint32_t shHeight = decoded.mapAvailable ? next->height : 128u;
     const uint64_t texelCount = static_cast<uint64_t>(shWidth) * shHeight;
@@ -1120,15 +1149,6 @@ Result<> EnvironmentLightingSubsystem::publishDecoded(
         log = "EnvironmentLightingSubsystem failed to create the GPU SH partial buffer";
         return result ? makeError(Error::Failure) : result;
     }
-    void* mappedRadiance = staging->radiance->map();
-    if (mappedRadiance == nullptr) {
-        log = "EnvironmentLightingSubsystem failed to map its radiance staging buffer";
-        return makeError(Error::Failure);
-    }
-    std::memcpy(mappedRadiance, decoded.pixels.data(), static_cast<size_t>(radianceBytes));
-    staging->radiance->flush({0, radianceBytes});
-    staging->radiance->unmap();
-
     // Keep every referenced allocation alive even if a later recording step fails.
     context.host.retire(std::static_pointer_cast<void>(staging));
     context.host.retire(std::static_pointer_cast<void>(next));
@@ -3229,6 +3249,7 @@ void EnvironmentLightingSubsystem::shutdown()
 {
     if (pendingPublication_ != nullptr) { pendingPublication_->cancel(); }
     pendingPublication_.reset();
+    for (auto& job : decodeJobs_) { job.stop.request_stop(); }
     for (DecodeJob& job : decodeJobs_) {
         if (job.future.valid()) {
             job.future.wait();

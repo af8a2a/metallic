@@ -246,7 +246,7 @@ def lace(g, old):
 
 
 def heel_lift(z):
-    return 19.*(1.-ramp(-9., 95., z))
+    return 19.*(1.-ramp(-18., 72., z))
 
 
 def fitted_boot(old):
@@ -256,8 +256,10 @@ def fitted_boot(old):
     rings = boot[:, 1:9]
     step = np.arange(8)[:, None]
     pitch = rings[0, 1, 0, 1]-rings[0, 0, 0, 1]
-    rise = heel_lift(rings[:, :1, :, 2])/pitch
-    t = 1.+step+(1.-ramp(0., 7., step))*rise
+    z = rings[:, :1, :, 2]
+    rise = heel_lift(z)/pitch
+    # Compress the first few rings below the bow and leave its sockets in place.
+    t = 1.+step+np.maximum(0., rise-.68*step)
     lo = t.astype(int)
     points = np.take_along_axis(boot, lo[..., None], axis=1)
     following = np.take_along_axis(boot, (lo+1)[..., None], axis=1)
@@ -265,7 +267,38 @@ def fitted_boot(old):
     return boot.reshape(-1, 3), f, j, w, n
 
 
-def platform(g, old, foot):
+def midsole(g, rows, foot):
+    """Split the pearl platform at the arch along a slanted, recessed insert."""
+    # Two mirrored half rings. Take one interval off the opening at
+    # each step toward the welt to give the platform a sloped back.
+    half = np.arange(33)
+    grid = np.arange(4)[:, None]*64
+    patch = np.stack((grid+half, grid+(-half)%64))
+    a, b = patch[:, :-1, :-1], patch[:, :-1, 1:]
+    c, d = patch[:, 1:, :-1], patch[:, 1:, 1:]
+    faces = np.stack((a, b, c, b, d, c), axis=-1).reshape(2, -1, 3)
+    faces[1] = faces[1, :, ::-1]
+    col = np.minimum(faces%64, 64-faces%64)
+    edge = np.array([17, 17, 16, 15])[faces//64]
+    inside = ((col >= 11) & (col <= edge)).all(axis=2)
+    points = np.vstack(rows)
+    for color, take in (("Iris", ~inside), ("Violet", inside)):
+        ids, f = np.unique(faces[take], return_inverse=True)
+        p = points[ids]
+        if color == "Iris":
+            # Separate glints on the toe and the heel, following their curves.
+            x, y, z = p.T
+            toe = np.exp(-((abs(x)-172+.12*(y-20))/26)**2)
+            flank = np.exp(-((z+13)/24)**2) + .90*np.exp(-((z-130)/34)**2)
+            tint = .29+.59*toe+.58*flank*(1.-toe)-.05*np.cos(.107*y)
+            tint += .052*np.exp(-((abs(x)-176.)/7.)**2)
+            uv = np.column_stack((tint, np.full(len(x), .5)))
+        else:
+            uv = fabric.chart("collar", p[:, 2]/95., np.full(len(p), .92))
+        g.add(color, p, f.reshape(-1, 3), foot, uv=uv)
+
+
+def platform(g, old, boot, foot):
     """Loft one shoe from the original contact ring up to the existing upper."""
     def rings(color, i):
         p, _, j, _, _ = old[color][i]
@@ -294,18 +327,10 @@ def platform(g, old, foot):
     tread = bevel+rise
     seat = tread+xyz(0, 1.7, 0)+1.2*outward
     lower = seat+xyz(0, 1.65, 0)+1.3*outward
-    waist = mid+.68*rise+.41*lift+(2.1-2.9*arch)[:, None]*outward
+    waist = mid+.68*rise+.41*lift+(2.1-5.3*arch)[:, None]*outward
     top = rim+outward*1.6
     g.cloth("Ink", [floor, tread, seat], foot, reverse=True)
-    g.cloth("Iris", [seat, lower, waist, top], foot, reverse=True)
-    # Follow the curved toe and the narrower cut under the instep with
-    # the same pearlescent ramp as the fitted ankle ornaments.
-    x, y, z = g.groups["Iris"][-1][0].T
-    toe = np.exp(-((abs(x)-172+.12*(y-20))/26)**2)
-    flank = np.exp(-((z+13)/24)**2) + .90*np.exp(-((z-130)/34)**2)
-    tint = .29+.59*toe+.58*flank*(1.-toe)-.05*np.cos(.107*y)
-    tint += .052*np.exp(-((abs(x)-176.)/7.)**2)
-    g.uvs["Iris"][-1] = np.column_stack((tint, np.full(len(x), .5)))
+    midsole(g, [seat, lower, waist, top], foot)
     crease = blend(rim, welt, .34) + .25*outward
     piping = blend(rim, welt, .62) + 2.45*outward
     g.cloth("Ink", [top, crease], foot, reverse=True)
@@ -316,7 +341,7 @@ def platform(g, old, foot):
 
     # Sew two intervals of the welt to three of the upper. The first
     # exposed boot ring becomes the shared top edge of the bevel.
-    p, _, j, _, _ = fitted_boot(old)
+    p, _, j, _, _ = boot
     upper_edge = p[j[:, 0] == foot][:194].reshape(2, 97, 3)[1, :-1]
     k = np.arange(32)
     a, b, c = 2*k, 2*k+1, (2*k+2)%64
@@ -326,9 +351,9 @@ def platform(g, old, foot):
     g.add("Ink", np.vstack((lip, upper_edge)), bridge.reshape(-1, 3), foot)
 
 
-def upper(g, old):
+def upper(g, boot):
     """Cut curved toe caps out of the fitted boots, preserving the strap seats."""
-    p, f, j, w, normal = fitted_boot(old)
+    p, f, j, w, normal = boot
     # The two shoes use identical 97-column rings. Split the shell along
     # existing edges so that no second surface lies on top of the leather.
     row, col = np.divmod(f % (26*97), 97)
@@ -352,9 +377,10 @@ def pattern(old):
     g.label = COUTURE
     halter(g, old)
     lace(g, old)
+    boot = fitted_boot(old)
     for foot in (18, 22):
-        platform(g, old, foot)
-    upper(g, old)
+        platform(g, old, boot, foot)
+    upper(g, boot)
     return g
 
 

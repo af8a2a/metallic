@@ -9,6 +9,7 @@
 #include "Editor/EditorResourceInspector.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanImGuiBackend.h"
 #include "Editor/EditorMaterialGraph.h"
+#include "Editor/EditorDocuments.h"
 #include "Editor/WorldItemGizmoTransform.h"
 #include "Runtime/Render/Debug/RenderDebug.h"
 #include "Runtime/Render/Debug/WorkControlShaderTrace.h"
@@ -110,6 +111,8 @@ public:
 
 private:
     enum class PendingSceneAction : int32_t;
+    using Document = editor::Document;
+    using DocumentMask = editor::DocumentMask;
     using GizmoOperation = editor::WorldItemGizmoOperation;
 
     bool initialize();
@@ -143,6 +146,7 @@ private:
     bool runVisibilityPreviewSmokeTest();
     bool runMaterialInspectorSmokeTest();
     bool runMaterialGraphSmokeTest();
+    bool runDocumentSmokeTest();
     bool runShellFurInspectorSmokeTest();
     bool runResourceInspectorSmokeTest(const char* outputDirectory = nullptr);
     bool runDebugControlPanelSmokeTest(bool expectEnabled);
@@ -252,6 +256,20 @@ private:
     bool setDecalWorldMatrix(const scene::RenderDecal& decal, const float4x4& worldMatrix);
     void notifyDecalsChanged();
     void notifySceneMaterialsChanged(bool invalidateAccelerationStructure = false);
+    struct MaterialProgramControls {
+        std::string source;
+        std::string error;
+        uint32_t parameterMask = 0;
+        bool supportsTransmission = true;
+        bool supportsDiffuseTransmission = true;
+
+        bool accepts(const scene::RenderMaterial& material) const
+        {
+            return error.empty() && (supportsTransmission || material.transmissionFactor == 0.0f) &&
+                (supportsDiffuseTransmission || material.diffuseTransmissionFactor == 0.0f);
+        }
+    };
+    const MaterialProgramControls& materialProgramControls(int32_t materialIndex, const std::string& source);
     struct MaterialEditValue {
         int32_t materialIndex = scene::kInvalidSceneIndex;
         scene::RenderMaterial properties;
@@ -308,7 +326,34 @@ private:
     void undoTransform();
     void redoTransform();
     void resetTransformHistory();
-    void saveScene();
+    bool saveScene(scene::SceneDocument::SaveMode mode = scene::SceneDocument::SaveMode::CheckDisk);
+    void syncSavedSceneWatch();
+    void routeDocumentShortcuts();
+    bool canStepDocument(Document document, bool redo) const;
+    void stepDocument(Document document, bool redo);
+    bool saveDocument(Document document, bool useInput = false);
+    void savePendingDocuments();
+    void drawMaterialSaveModal();
+    void drawDocumentModal();
+    bool resolveUnsavedDocuments(bool keepDrafts);
+    DocumentMask dirtyDocuments() const;
+    DocumentMask affectedDocuments(PendingSceneAction action) const;
+    DocumentMask promptedDocuments() const;
+    std::filesystem::path documentPath(Document document) const;
+    bool documentPromptOpen() const;
+    void finishRenderGraphInput();
+    void recordRenderGraphEdit(bool editing = false);
+    void restoreRenderGraph();
+    void resetGraphSelection();
+    void updateDrafts();
+    void refreshRecoveryList();
+    void drawRecoveryModal();
+    bool writeDraft(Document document, bool immediate);
+    void retireDraft(Document document, bool keep = false);
+    void recoverDraft(const std::filesystem::path& path);
+    std::filesystem::path localDocumentDirectory() const;
+    bool discardSceneChanges();
+    void cancelPendingSceneAction();
     void requestPendingSceneAction(
         PendingSceneAction action,
         std::filesystem::path path = {},
@@ -324,14 +369,17 @@ private:
     void drawRenderGraphRenderUiPanel();
     void drawRenderGraphNode(const render::RenderGraphNode& node);
     void setupDefaultDockLayout();
-    void loadBuiltInSample(const char* sampleId);
+    void loadBuiltInSample(const char* sampleId, bool confirmed = false);
     bool prepareBuiltInSample(const char* sampleId, render::RenderSampleLoadResult& outSample);
     void applyBuiltInSample(render::RenderSampleLoadResult&& sample, bool sceneAlreadyScheduled, bool sampleCacheAlreadyOpened);
     void initializeLookDevRenderPath();
     void setLookDevRenderPath(render::LookDevRenderPath path);
     void resetDefaultRenderGraph();
-    void saveRenderGraph();
-    void loadRenderGraph();
+    void saveRenderGraph(bool saveAs = false, bool useInput = true);
+    bool writeRenderGraph(const std::filesystem::path& path, bool saveAs);
+    void drawSaveRenderGraphModal();
+    bool isSinglePathPreview() const;
+    void loadRenderGraph(bool confirmed = false);
     void chooseSceneFile();
     void chooseEnvironmentFile();
     void loadScene(bool fromSample = false);
@@ -370,10 +418,11 @@ private:
         std::string_view notes) const;
     bool saveCurrentLookDevPreset(std::string_view presetName, std::string_view notes);
     bool loadLookDevPresetFromFile(const std::filesystem::path& filePath);
-    void applyLookDevPreset(const render::CharacterLookDevPreset& preset, bool allowSceneSwitch);
+    void selectLookDevPreset(const render::CharacterLookDevPreset& preset, render::LookDevPresetRevision revision);
     void applyLookDevPresetToCurrentScene(const render::CharacterLookDevPreset& preset);
     bool deleteLookDevPresetFile(const std::filesystem::path& filePath);
-    bool captureCleanViewportSnapshot(const std::filesystem::path& path, std::string& outError);
+    enum class SnapshotTarget { Explicit, Automatic };
+    bool captureCleanViewportSnapshot(std::filesystem::path& path, SnapshotTarget target, std::string& outError);
     std::filesystem::path buildDefaultCleanSnapshotPath() const;
     void addRenderGraphNode(std::string type, ImVec2 screenPosition);
     void markRenderGraphOutput(std::string outputName);
@@ -433,6 +482,14 @@ private:
         LoadRenderGraph,
         LoadSample,
         CommitLoadedScene,
+        SaveAll,
+        CloseMaterial,
+        CloseRender,
+        LoadMaterialGraph,
+        LoadMaterialSource,
+        LoadFromMaterial,
+        ChangeRenderPath,
+        RecoverDraft,
     };
 
     enum class NsightGraphicsCaptureFramePhase : uint8_t {
@@ -504,6 +561,9 @@ private:
     NVMLMonitor nvmlMonitor_;
     render::profiling::NsightGraphicsCapture nsightGraphicsCapture_;
     render::RenderGraph renderGraph_;
+    using RenderGraphHistory = editor::DocumentHistory<render::RenderGraph, editor::AuthoredGraphEqual>;
+    RenderGraphHistory renderHistory_{renderGraph_};
+    std::optional<RenderGraphHistory> comparisonHistory_;
     std::optional<render::RenderGraph> lookDevComparisonGraph_;
     render::LookDevRenderPath lookDevRenderPath_ = render::LookDevRenderPath::Comparison;
     scene::SceneDocument scene_;
@@ -622,6 +682,7 @@ private:
     bool sceneNonTransformDirty_ = false;
     bool inspectorTransformEditing_ = false;
     bool inspectorPropertyEditing_ = false;
+    std::unordered_map<int32_t, MaterialProgramControls> inspectorPrograms_;
     NsightGraphicsCaptureFramePhase nsightGraphicsCaptureFramePhase_ =
         NsightGraphicsCaptureFramePhase::Idle;
     int viewportCameraDragButton_ = -1;
@@ -646,16 +707,46 @@ private:
     std::vector<SceneEditCommand> transformCommands_;
     size_t transformCommandCursor_ = 0;
     int64_t savedTransformCommandCursor_ = 0;
+    Document focusedDocument_ = Document::Scene;
+    bool resumePendingSave_ = false;
+    std::optional<Document> materialSaveDialog_;
+    std::string materialCopyPath_;
+    std::string documentError_;
+    bool recoveryDialog_ = false;
+    bool recoveryListInitialized_ = false;
+    Document recoveryDocument_ = Document::Scene;
+    bool recoveringScene_ = false;
+    std::array<editor::DraftSlot, editor::kDocuments.size()> drafts_;
+    std::vector<editor::RecoveryEntry> recoveries_;
+    std::string draftError_;
+    std::filesystem::path deleteDraftPath_;
+    render::LookDevRenderPath pendingRenderPath_ = render::LookDevRenderPath::Comparison;
     PendingSceneAction pendingSceneAction_ = PendingSceneAction::None;
     std::filesystem::path pendingScenePath_;
     std::string pendingSceneValue_;
     float mainScale_ = 1.0f;
     float clearColor_[4] = {0.07f, 0.08f, 0.10f, 1.0f};
+    struct RenderGraphInput {
+        uint32_t item;
+        uint32_t node;
+        bool scenePath;
+    };
+    std::optional<RenderGraphInput> renderGraphInput_;
+    int editingGraphNodeId_ = -1;
+    int editingGraphScenePathNodeId_ = -1;
+    std::string graphScenePathBuffer_;
+    std::string graphNodeNameBuffer_;
     int selectedGraphNodeId_ = -1;
     int selectedGraphLinkId_ = -1;
-    char graphFilePath_[260] = "Pipelines/Samples/pathtracing_abeautiful_game_openpbr_dlss_rr.metallic_graph.json";
-    char sceneFilePath_[260] = "Asset/ABeautifulGame/glTF/ABeautifulGame.gltf";
-    char graphNodeNameBuffer_[128] = {};
+    std::filesystem::path graphDocumentPath_;
+    std::optional<std::string> graphDocumentText_;
+    std::string graphCopyPath_;
+    std::string sceneCopyPath_;
+    std::string sceneSaveError_;
+    bool graphSaveDialog_ = false;
+    bool graphNewDocument_ = false;
+    std::string graphFilePath_ = "Pipelines/Samples/pathtracing_abeautiful_game_openpbr_dlss_rr.metallic_graph.json";
+    std::string sceneFilePath_ = "Asset/ABeautifulGame/glTF/ABeautifulGame.gltf";
     char renderPassSearch_[128] = {};
     char characterMorphFilter_[128] = {};
     char graphOutputBuffer_[128] = "Bunny.color";
@@ -678,7 +769,7 @@ private:
     std::string startupScenePath_;
     std::string startupEnvironmentPath_;
     std::string startupStreamAssetPath_;
-    char environmentPathBuffer_[1024]{};
+    std::string environmentPathBuffer_;
     std::filesystem::path environmentPathBufferSynced_;
     std::vector<std::filesystem::path> discoveredEnvironmentPaths_;
     bool environmentPathsDiscovered_ = false;
@@ -713,7 +804,7 @@ private:
     float smoothedFollowHeadingDeg_ = 0.0f;
     bool followCamInitialized_ = false;
     double followCamLastTickSeconds_ = 0.0;
-    char snapshotDirectoryBuffer_[260] = "Captures";
+    std::string snapshotDirectory_ = "Captures";
     std::filesystem::path pendingCleanSnapshotPath_;
     std::filesystem::path smokeCleanSnapshotPath_;
     std::optional<editor::CharacterAssetWatch> characterWatch_;
@@ -734,12 +825,17 @@ private:
     float lastAppliedDoFFocusDistanceM_ = -1.0f;
     float lastAppliedDoFFocalLengthMm_ = -1.0f;
     bool lastAppliedDoFEnabled_ = false;
-    char lookDevPresetNameBuffer_[128] = "MyLookDevPreset";
-    char lookDevPresetNotesBuffer_[256] = {};
+    std::string lookDevPresetName_ = "MyLookDevPreset";
+    std::string lookDevPresetNotes_;
+    render::LookDevPresetRevision lookDevPresetRevision_;
     std::vector<render::DiscoveredLookDevPreset> discoveredLookDevPresets_;
     bool lookDevPresetsDiscovered_ = false;
     std::string lookDevPresetStatus_;
-    std::optional<render::CharacterLookDevPreset> pendingLookDevPreset_;
+    struct PendingLookDevPreset {
+        render::CharacterLookDevPreset settings;
+        render::LookDevPresetRevision revision;
+    };
+    std::optional<PendingLookDevPreset> pendingLookDevPreset_;
     std::optional<render::CharacterLookDevPreset> initialLookDevPreset_;
     // M4.1 Skyrim SE .hkx (.mcanim.bin) Animation Clip Library & Initial Controls
     std::vector<render::DiscoveredCharacterAnimationClip> discoveredAnimationClips_;

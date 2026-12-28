@@ -227,14 +227,14 @@ bool sameGeometryPayload(
         sameVectorBytes(lhs.meshletLodTriangles, rhs.meshletLodTriangles);
 }
 
-uint64_t materialFingerprint(const scene::RenderMaterial& material, const float4& baseColor)
+uint64_t materialFingerprint(const scene::RenderMaterial& material, const scene::RenderMaterial& colors)
 {
     uint64_t hash = kFnvOffsetBasis;
     hashString(hash, material.name);
-    hashValue(hash, baseColor);
+    hashValue(hash, colors.baseColorFactor);
     hashValue(hash, material.metallicFactor);
     hashValue(hash, material.roughnessFactor);
-    hashValue(hash, material.emissiveFactor);
+    hashValue(hash, colors.emissiveFactor);
     hashValue(hash, material.alphaCutoff);
     hashString(hash, material.alphaMode);
     hashValue(hash, material.thinFabricGrazing);
@@ -258,9 +258,9 @@ uint64_t materialFingerprint(const scene::RenderMaterial& material, const float4
     hashValue(hash, material.ior);
     hashValue(hash, material.thicknessFactor);
     hashValue(hash, material.attenuationDistance);
-    hashValue(hash, material.attenuationColor);
+    hashValue(hash, colors.attenuationColor);
     hashValue(hash, material.diffuseTransmissionFactor);
-    hashValue(hash, material.diffuseTransmissionColor);
+    hashValue(hash, colors.diffuseTransmissionColor);
     hashValue(hash, material.rtxcrHair);
     hashValue(hash, material.rtxcrHairFarField);
     hashValue(hash, static_cast<uint32_t>(material.rtxcrHairAbsorptionModel));
@@ -454,13 +454,15 @@ GPUSceneSourceView GPUSceneSourceView::fromScene(
         .materials = scene.materials(),
         .lifetimeRevision = graph.lifetimeRevision(),
         .structuralRevision = graph.structuralRevision(),
-        .contentRevision = scene.contentRevision(),
+        .contentRevision = graph.contentRevision(),
         .transformRevision = scene.transformRevision(),
         .visibilityRevision = scene.visibilityRevision(),
         .externalRevision = externalRevision,
         .renderLights = scene.lights(),
         .virtualLights = virtualLights,
         .constantAlphaOpaque = true,
+        .materialRevision = scene.materialRevision(),
+        .materialProgramRevision = scene.materialProgramRevision(),
     };
 }
 
@@ -667,7 +669,7 @@ Result<> GPUScene::rebuild(const GPUSceneSourceView& source, std::string& log)
             .index = static_cast<uint32_t>(materials_.size()),
             .generation = materialGeneration_,
         };
-        const uint64_t fingerprint = materialFingerprint(material, material.baseColorFactor);
+        const uint64_t fingerprint = materialFingerprint(material, material);
         materials_.push_back(GPUSceneMaterialRecord{
             .id = id,
             .sourceMaterialIndex = static_cast<int32_t>(index),
@@ -693,7 +695,7 @@ Result<> GPUScene::rebuild(const GPUSceneSourceView& source, std::string& log)
             .id = id,
             .material = fallback,
             .bucket = classifyGPUSceneMaterial(fallback),
-            .payloadFingerprint = materialFingerprint(fallback, fallback.baseColorFactor),
+            .payloadFingerprint = materialFingerprint(fallback, fallback),
             .fallback = true,
         });
         fallbackMaterial_ = id;
@@ -821,6 +823,7 @@ Result<> GPUScene::rebuild(const GPUSceneSourceView& source, std::string& log)
     sourceLifetimeRevision_ = source.lifetimeRevision;
     sourceStructuralRevision_ = source.structuralRevision;
     sourceContentRevision_ = source.contentRevision;
+    sourceMaterialRevision_ = source.materialRevision;
     sourceTransformRevision_ = source.transformRevision;
     sourceVisibilityRevision_ = source.visibilityRevision;
     sourceExternalRevision_ = source.externalRevision;
@@ -854,27 +857,14 @@ GPUSceneSyncResult GPUScene::sync(const GPUSceneSourceView& source)
         source.structuralRevision != sourceStructuralRevision_ ||
         source.contentRevision != sourceContentRevision_ ||
         source.externalRevision != sourceExternalRevision_;
-    struct ColorEdit { uint32_t index; uint64_t fingerprint; };
-    std::vector<ColorEdit> colorEdits;
+    struct MaterialEdit { uint32_t index; uint64_t fingerprint; };
+    std::vector<MaterialEdit> materialEdits;
     if (validateContent) {
         for (uint32_t index = 0; index < source.renderPrimitives.size(); ++index) {
             if (sourcePrimitiveFingerprint(source.renderPrimitives[index]) !=
                 primitiveFingerprints_[index]) {
                 return GPUSceneSyncResult::RebuildRequired;
             }
-        }
-        for (uint32_t index = 0; index < source.materials.size(); ++index) {
-            const auto& material = source.materials[index];
-            const uint64_t fingerprint = materialFingerprint(material, material.baseColorFactor);
-            if (fingerprint == materialFingerprints_[index]) { continue; }
-            // RGB alone cannot change draw buckets, instance flags or texture
-            // remaps. Defer all mutations until topology validation completes.
-            const auto& previous = materials_[materialForSourceMaterial_[index].index].material.baseColorFactor;
-            if (material.baseColorFactor.w != previous.w ||
-                materialFingerprint(material, previous) != materialFingerprints_[index]) {
-                return GPUSceneSyncResult::RebuildRequired;
-            }
-            colorEdits.push_back({index, fingerprint});
         }
         for (uint32_t index = 0; index < source.renderNodes.size(); ++index) {
             if (renderNodeTopologyFingerprint(source.renderNodes[index]) !=
@@ -883,10 +873,32 @@ GPUSceneSyncResult GPUScene::sync(const GPUSceneSourceView& source)
             }
         }
     }
+    if (validateContent || source.materialRevision != sourceMaterialRevision_) {
+        const bool parametersOnly = !validateContent && source.materialProgramRevision <= sourceMaterialRevision_ &&
+            sourceMaterialRevision_ < source.materialRevision;
+        for (uint32_t index = 0; index < source.materials.size(); ++index) {
+            const auto& material = source.materials[index];
+            const uint64_t fingerprint = materialFingerprint(material, material);
+            if (fingerprint == materialFingerprints_[index]) { continue; }
+            // An alpha edit can promote a draw to opaque. Culling and toon flags
+            // are also carried by instance records. Validate before publication.
+            const auto& previous = materials_[materialForSourceMaterial_[index].index];
+            if (parametersOnly) {
+                if (classifyGPUSceneMaterial(material, source.constantAlphaOpaque) != previous.bucket ||
+                    material.toonSurfaceMask != previous.material.toonSurfaceMask) {
+                    return GPUSceneSyncResult::RebuildRequired;
+                }
+            } else if (material.baseColorFactor.w != previous.material.baseColorFactor.w ||
+                materialFingerprint(material, previous.material) != materialFingerprints_[index]) {
+                return GPUSceneSyncResult::RebuildRequired;
+            }
+            materialEdits.push_back({index, fingerprint});
+        }
+    }
 
-    for (const auto& edit : colorEdits) {
+    for (const auto& edit : materialEdits) {
         auto& record = materials_[materialForSourceMaterial_[edit.index].index];
-        record.material.baseColorFactor = source.materials[edit.index].baseColorFactor;
+        record.material = source.materials[edit.index];
         record.payloadFingerprint = edit.fingerprint;
         materialFingerprints_[edit.index] = edit.fingerprint;
     }
@@ -924,11 +936,12 @@ GPUSceneSyncResult GPUScene::sync(const GPUSceneSourceView& source)
     sourceLifetimeRevision_ = source.lifetimeRevision;
     sourceStructuralRevision_ = source.structuralRevision;
     sourceContentRevision_ = source.contentRevision;
+    sourceMaterialRevision_ = source.materialRevision;
     sourceTransformRevision_ = source.transformRevision;
     sourceVisibilityRevision_ = source.visibilityRevision;
     sourceExternalRevision_ = source.externalRevision;
     const bool lightingUpdated = syncLights(source.renderLights, source.virtualLights);
-    if (!updated && !historyUpdated && colorEdits.empty()) {
+    if (!updated && !historyUpdated && materialEdits.empty()) {
         if (lightingUpdated) {
             return GPUSceneSyncResult::LightingUpdated;
         }
@@ -941,10 +954,10 @@ GPUSceneSyncResult GPUScene::sync(const GPUSceneSourceView& source)
         nextDrawSetRevision_ = 1;
     }
     if (updated || historyUpdated) { drawSet_.tableRevisions.instances = drawSet_.revision; }
-    if (!colorEdits.empty()) { drawSet_.tableRevisions.materials = drawSet_.revision; }
+    if (!materialEdits.empty()) { drawSet_.tableRevisions.materials = drawSet_.revision; }
     stats_.drawSetRevision = drawSet_.revision;
     ++stats_.incrementalSyncCount;
-    if (updated || !colorEdits.empty()) {
+    if (updated || !materialEdits.empty()) {
         ++temporalHistoryEpoch_;
         if (temporalHistoryEpoch_ == 0) {
             temporalHistoryEpoch_ = 1;
@@ -952,7 +965,7 @@ GPUSceneSyncResult GPUScene::sync(const GPUSceneSourceView& source)
     }
     invalidateVisibleDrawSets();
     invalidateGpuResources();
-    return updated || !colorEdits.empty() ? GPUSceneSyncResult::Updated : GPUSceneSyncResult::HistoryUpdated;
+    return updated || !materialEdits.empty() ? GPUSceneSyncResult::Updated : GPUSceneSyncResult::HistoryUpdated;
 }
 
 bool GPUScene::setDynamicInstanceTransform(
@@ -1169,6 +1182,7 @@ void GPUScene::clearSource()
     sourceLifetimeRevision_ = 0;
     sourceStructuralRevision_ = 0;
     sourceContentRevision_ = 0;
+    sourceMaterialRevision_ = 0;
     sourceTransformRevision_ = 0;
     sourceVisibilityRevision_ = 0;
     sourceExternalRevision_ = 0;

@@ -94,6 +94,212 @@ HighQualityCharacter.exe --lumen-dlss --lookdev-preset Asset/Characters/Gemini/G
 
 已有 25F 资源时，运行 `python -B Tools/BuildGeminiToonCouture.py` 重建 25G，再用 `python -B tests/tools/TestGeminiCharacter.py -v` 检查蒙皮、接缝和花孔。生成器按 25D 的裁片编号合并 `REPLACED` 和 `RECUT`，由 `GeminiToonCoutureBase.gltf` 保留原顶点与蒙皮偏移。新裁片使用 `GeminiToonCouture.gltf` 和独立的 [折痕图集](Toon/Textures/Couture_Folds.png)，肩带下缘的纹理接回 25E 上衣。修改上游裁片顺序时需同步核对两份编号表。
 
+## Stage 25H 星坠下方的斜褶裙片
+
+[25H 预设](GeminiToonFit_25H.lookdev_preset.json) 在 [25G](GeminiToonFit_25G.lookdev_preset.json) 的象牙白裙面上加了一层斜裁裙片。宽褶从腰链下方展开，外侧的窄褶逐段抬高，斜边下接一圈短荷叶边。深蓝前摆、腰饰、原裙边的 48 个镂空花孔和 47% 裙长保持不变。新裙片沿用裙腰与下摆的骨骼权重，未增加布料模拟。
+
+```powershell
+.\build-relwithdebinfo\Source\HighQualityCharacter.exe --lumen-dlss --lookdev-preset Asset/Characters/Gemini/GeminiToonFit_25H.lookdev_preset.json --watch-assets
+```
+
+已有 25G 资源时，运行 `python -B Tools/BuildGeminiToonPleats.py` 重建 25H，用 `python -B tests/tools/TestGeminiCharacter.py -v` 检查接缝和蒙皮。生成器从 25D 纸样的 `Ivory[15]` 取第 64 至 110 列，腰缝保留 47 个接点，腰下每个间隔细分为四段。`DARTS` 控制褶距，`REACH` 控制斜边落点。[折痕图集](Toon/Textures/Pleats_Folds.png) 的左下六格用于新裁片，右侧原裙面格绘制层间投影。两层共用图集，袖口和原有 25G 材质文件不变。
+
+## Stage 25I 细紫边与疏密褶
+
+[25I 预设](GeminiToonFit_25I.lookdev_preset.json) 保留 [25H](GeminiToonFit_25H.lookdev_preset.json) 的星坠、上层斜褶、前摆和 47% 裙长。下层沿用原紫色面料，包边宽度中位数从 7.91 毫米缩至 2.69 毫米。48 个镂空花孔随褶距错开，窄褶聚在一起，宽褶舒展成弧线。下沿向内折回约 0.91 毫米，内衬在部分褶谷露出。
+
+```powershell
+.\build-relwithdebinfo\Source\HighQualityCharacter.exe --lumen-dlss --lookdev-preset Asset/Characters/Gemini/GeminiToonFit_25I.lookdev_preset.json --watch-assets
+```
+
+已有 25H 资源时，运行 `python -B Tools/BuildGeminiToonFlounce.py` 重建 25I。生成器用索引在原裙装和 25G 裁片中移除旧裙边，保留原有顶点与蒙皮数据。`BINDING` 控制包边宽度比例，`pitch` 分配花孔间距，`scallop` 控制褶尾弧度。新裁片从 144 段包边接缝过渡到 576 段裙边，使用独立的[折痕贴图](Toon/Textures/Flounce_Folds.png)。用 `python -B tests/tools/TestGeminiCharacter.py -v -k flounce` 检查换片范围、接缝权重、花孔、褶距和折边。
+
+## Stage 25J 上衣曲面与紫色束带
+
+[25J 预设](GeminiToonFit_25J.lookdev_preset.json) 沿用 [25I](GeminiToonFit_25I.lookdev_preset.json) 的肩带、象牙白菱形裁片、星扣和裙装。深蓝衣身从胸前接缝连续延伸至后背，袖窿向内翻边，紫色束带沿下缘收进深蓝衬里。两块面料单独使用[折痕贴图](Toon/Textures/Bodice_Folds.png)，上半区绘制深蓝衣身的收褶和短反光，下半区绘制紫色束带的弧形折光。
+
+```powershell
+.\build-relwithdebinfo\Source\HighQualityCharacter.exe --lumen-dlss --lookdev-preset Asset/Characters/Gemini/GeminiToonFit_25J.lookdev_preset.json --watch-assets
+```
+
+已有 25I 资源时，运行 `python -B Tools/BuildGeminiToonBodice.py` 重建 25J。`neckline` 确定肩带接点和袖窿弧线，`drape` 控制胸前起伏，`waistband` 控制束带和折边。用 `python -B tests/tools/TestGeminiCharacter.py -v -k bodice` 检查换片范围、接缝、蒙皮和 UV。
+
+## Stage 25K 立领、肩带、菱形压边与袖套
+
+[25K 预设](GeminiToonFit_25K.lookdev_preset.json) 保留 [25J](GeminiToonFit_25J.lookdev_preset.json) 的衣身、束带、星饰和裙装。立领的三道细边直接嵌入领身，肩带外沿在接近袖窿时逐渐收薄。象牙白菱形裁片沿边缘压出窄槽，袖套则在上沿和袖箍处收褶。四个部位按这个顺序共用一张[折痕贴图](Toon/Textures/Tailoring_Folds.png)，每个部位占四分之一高度。
+
+```powershell
+.\build-relwithdebinfo\Source\HighQualityCharacter.exe --lumen-dlss --lookdev-preset Asset/Characters/Gemini/GeminiToonFit_25K.lookdev_preset.json --watch-assets
+```
+
+已有 25J 资源时，运行 `python -B Tools/BuildGeminiToonTailoring.py` 重建 25K。主脚本生成立领、肩带和菱形裁片，调用 `Tools/BuildGeminiToonSleeve.py` 生成上臂袖套。旧裁片移除后，原 `couture` 中的 `Ivory` 和 `Lining` 已无可见面，生成器同步移除对应绘制和蒙皮条目。其他裁片仍从原来的二进制偏移读取蒙皮数据。用 `python -B tests/tools/TestGeminiCharacter.py -v -k tailoring` 检查换片范围、材质映射、接缝和蒙皮。
+
+## Stage 25L 喇叭袖与双层折边
+
+[25L 预设](GeminiToonFit_25L.lookdev_preset.json) 沿用 [25K](GeminiToonFit_25K.lookdev_preset.json) 的袖箍、上臂袖套和骨架。深蓝外袖向后展开，腕部的两道斜褶止于滚边上方。象牙白内衬在手背侧回折，在垂角一侧分成两个长短错开的尖端。星坠仍挂在原来的长尖端上。垂坠造型由网格和蒙皮驱动，不依赖布料模拟。
+
+```powershell
+.\build-relwithdebinfo\Source\HighQualityCharacter.exe --lumen-dlss --lookdev-preset Asset/Characters/Gemini/GeminiToonFit_25L.lookdev_preset.json --watch-assets
+```
+
+保留 25K 资源，运行 `python -B Tools/BuildGeminiToonBell.py` 重建 25L。生成器从 `ribbon` 中移出左右喇叭袖及其星坠，将新裁片写入 `bell`。左右袖各占[折痕贴图](Toon/Textures/Bell_Folds.png)一半，四行依次对应外袖与滚边、折边、内衬和袖筒内侧。用 `python -B tests/tools/TestGeminiCharacter.py -v -k bell` 检查换片范围、接缝、蒙皮和星坠。
+
+## Stage 25M 自然垂臂与袖摆
+
+[25M 预设](GeminiToonFit_25M.lookdev_preset.json) 使用[单帧站姿](Animations/GeminiDrape.mcanim.json)，仅为左右锁骨、上臂、前臂和手腕写入旋转。其余骨骼保留 [25L](GeminiToonFit_25L.lookdev_preset.json) 三视图的绑定姿态。两版的默认预设有所不同，25L 打开时为 `relaxed`，25M 打开时为 `clip`。切换到 `bind` 可单独查看裁片变化。
+
+```powershell
+.\build-relwithdebinfo\Source\HighQualityCharacter.exe --lumen-dlss --lookdev-preset Asset/Characters/Gemini/GeminiToonFit_25M.lookdev_preset.json --watch-assets
+```
+
+运行 `python -B Tools/BuildGeminiToonDrape.py` 可从 25L 重建站姿与袖摆。25M 袖口沿用 25L 的材质、拓扑和蒙皮。生成器按站姿下袖尖的双四元数混合旋转反算星坠的绑定方向。静止时星坠垂直，换用 `Animations/GeminiWalk.mcanim.bin` 播放步行时随袖摆运动。运行 `python -B tests/tools/TestGeminiCharacter.py -v -k drape` 可核对两版衣装共用的资源、站姿轨道和星坠方向。
+
+## Stage 25N 偏重站姿
+
+[25N 预设](GeminiToonFit_25N.lookdev_preset.json) 直接复用 25M 的场景、服装和蒙皮。新的[单帧站姿](Animations/GeminiStance.mcanim.json) 将重心移向戴腿环的右腿，右脚平放，左膝内收，左脚稍后撤并以前掌着地。骨盆侧倾 4°，第一节脊柱抵消骨盆旋转。头部与双臂随躯干一起平移，朝向沿用 25M。
+
+```powershell
+.\build-relwithdebinfo\Source\HighQualityCharacter.exe --lumen-dlss --lookdev-preset Asset/Characters/Gemini/GeminiToonFit_25N.lookdev_preset.json --watch-assets
+```
+
+运行 `python -B Tools/BuildGeminiToonStance.py` 可从 25M 预设和角色骨架重建。生成器根据支撑腿长度求骨盆高度，再根据厚底鞋的前缘落点和膝盖朝向解算两条腿。运行 `python -B tests/tools/TestGeminiCharacter.py -v -k stance` 可检查上身方向和鞋底接地。姿态在生成时烘焙，不改变步行动画。
+
+## Stage 25O 膝部轮廓与堆堆袜
+
+[25O 预设](GeminiToonFit_25O.lookdev_preset.json) 复用 25N 的单帧姿态和蒙皮。腿部以原模型的截面中心为轴，略收膝盖与袜口上方的小腿，柔化胫骨正面的法线。独立的 `LegSkin` 材质只在身体原有的膝部 UV 区域加入暖色。白袜沿原有折边调整宽度和斜度，保留袜口、鞋口与星饰的安装位置。`GaiterIvory` 的两块褶皱贴图分别对应左右袜套，与裙衬共用原有的象牙白材质槽。
+
+```powershell
+python -B Tools/BuildGeminiToonLegs.py
+python -B tests/tools/TestGeminiCharacter.py -v -k toon_legs
+.\build-relwithdebinfo\Source\HighQualityCharacter.exe --lumen-dlss --lookdev-preset Asset/Characters/Gemini/GeminiToonFit_25O.lookdev_preset.json --watch-assets
+```
+
+## Stage 25P 厚底鞋与踝部蝴蝶结
+
+[25P 预设](GeminiToonFit_25P.lookdev_preset.json) 沿用 25O 的面部、站姿、蒙皮和鞋底接地点。鞋头从横带前方开始起弧，厚底沿周向展开 UV，前掌和后跟分别绘制蓝紫渐变与珠光亮带。踝部蝴蝶结的两翼、衬里和星扣一起转向，固定扣脚，错开两条垂带。袜套保留上下接缝和吊饰位置，向外撑起中段的斜褶。专用材质 `PlushIvory` 只在图集的第二行给袜褶亮面添加暖色补光，保留与它共用材质槽的裙衬原色。
+
+```powershell
+python -B Tools/BuildGeminiToonFootwear.py
+python -B tests/tools/TestGeminiCharacter.py -v -k footwear_fit
+.\build-relwithdebinfo\Source\HighQualityCharacter.exe --lumen-dlss --lookdev-preset Asset/Characters/Gemini/GeminiToonFit_25P.lookdev_preset.json --watch-assets
+```
+
+## Stage 25Q 蝴蝶结翻边与鞋面缎带
+
+[25Q 预设](GeminiToonFit_25Q.lookdev_preset.json) 沿用 25P 的面部、站姿、鞋底和袜套。原服装层保留金色包边、星扣和蒙皮，仅移除旧蝴蝶结布片与横带的三角形。新增的 `shoeSatin` 层把每个结翼从结心向外翻卷，缝合内衬与两侧切边，垂带单独做出厚度和燕尾形下摆。横带沿用两道金边之间的原始顶点，缎面亮带沿脚背展开，在星扣下方减弱。两个材质共用 `ShoeSatin_Folds.png`，分别控制深蓝布料与浅紫缎面的反光。
+
+```powershell
+python -B Tools/BuildGeminiToonShoeSatin.py
+python -B tests/tools/TestGeminiCharacter.py -v -k shoe_satin
+.\build-relwithdebinfo\Source\HighQualityCharacter.exe --lumen-dlss --lookdev-preset Asset/Characters/Gemini/GeminiToonFit_25Q.lookdev_preset.json --watch-assets
+```
+
+## Stage 25R 服装明暗与手绘折光
+
+[25R 预设](GeminiToonFit_25R.lookdev_preset.json) 复用 25Q 的模型、蒙皮、站姿、相机和灯光。深蓝上衣、袖子和腰裙共用染色，袖筒和腰间蝴蝶结在背光处增加蓝紫反光。紫缎的亮斑随布料转折断开。象牙白裁片与褶边共用暖白底色，内衬压暗一档。鞋袜、发型、肌肤和星饰保留 25Q 材质。
+
+`PaintedFabric.materialdef` 通过一张线性遮罩读取折影、折面反光和碎高光（RGB）。`PaintTrims_Folds.png` 的 Alpha 只控制短裙尾的染色过渡，深蓝与紫色在同一条接缝处过渡到靛紫，布料仍然不透明。`PaintBell_Folds.png` 和 `PaintBodice_Folds.png` 沿用原裁片的 UV。修改配色或笔触后从仓库根目录重新生成，25Q 可作为对照。
+
+```powershell
+python -B Tools/BuildGeminiToonPaint.py
+python -B tests/tools/TestGeminiCharacter.py -v -k painted_fabric
+.\build-relwithdebinfo\Source\HighQualityCharacter.exe --lumen-dlss --lookdev-preset Asset/Characters/Gemini/GeminiToonFit_25R.lookdev_preset.json --watch-assets
+```
+
+## Stage 25S 袖筒与腰裙的手绘折光
+
+[25S 预设](GeminiToonFit_25S.lookdev_preset.json) 沿用 25R 的站姿、面部、剪裁和布料配色。正面画面左袖用短折聚拢腕口，右袖用较长的斜折和留暗区。腰封星饰两侧的反光错开，裙片的碎亮边沿斜裁线收束，腰链下方保留一块较完整的深蓝。
+
+`BuildGeminiToonBrush.py` 在 25R 的折光遮罩上绘制。`BrushSleeves_Folds.png` 只处理两片深蓝袖筒，保留袖口包边和腋下接缝。`BrushWaist_Folds.png` 只改 `belt`、`yoke`、`wrap` 三块的 RGB，保留 Alpha 中的裙尾染色。两份材质仍使用 `PaintedFabric.materialdef`，背部蝴蝶结和飘带继续使用 25R 的原图。修改笔触后从仓库根目录运行以下命令。
+
+```powershell
+python -B Tools/BuildGeminiToonBrush.py
+python -B tests/tools/TestGeminiCharacter.py -v -k brush
+.\build-relwithdebinfo\Source\HighQualityCharacter.exe --lumen-dlss --lookdev-preset Asset/Characters/Gemini/GeminiToonFit_25S.lookdev_preset.json --watch-assets
+```
+
+## Stage 25T 深蓝布料的蓝紫环境色
+
+[25T 预设](GeminiToonFit_25T.lookdev_preset.json) 沿用 25S 的模型、蒙皮、站姿、灯光和机位。深蓝上衣、立领与肩带、袖筒、腰裙及背结飘带使用 `IndigoFabric.materialdef`。靠近头发、袖口和腰间紫缎的暗部偏紫，外侧转折与背结下沿偏蓝。紫缎、白褶边和鞋袜继续用原材质。
+
+`customTexture0` 保留 25S 的折影、反光、碎高光与裙尾染色。每个深蓝材质额外采样一张按原裁片 UV 绘制的线性 `customTexture1`。红通道控制暗部着色量，绿通道控制从冷蓝到淡紫的色相变化，蓝通道选出断续反光的位置。掠射角增强这些局部反光，褶谷降低其强度。色相分布固定在布料上，不随场景中其他物体的位置重新计算。
+
+用 `Tools/BuildGeminiToonIndigo.py` 调整笔触和分布，用 `IndigoFabric.materialdef` 的 `shift` 和 `edgeColor` 调整色调。腰封和腿带在不同网格上复用了同一块 UV，所以腰裙和背饰的反光遮罩分开生成。从仓库根目录执行以下命令。
+
+```powershell
+python -B Tools/BuildGeminiToonIndigo.py
+python -B tests/tools/TestGeminiCharacter.py -v -k indigo
+.\build-relwithdebinfo\Source\HighQualityCharacter.exe --lumen-dlss --lookdev-preset Asset/Characters/Gemini/GeminiToonFit_25T.lookdev_preset.json --watch-assets
+```
+
+## Stage 25U 象牙白袖口与裙摆
+
+[25U 预设](GeminiToonFit_25U.lookdev_preset.json) 沿用 25T 的网格、蒙皮、站姿和照明。两只喇叭袖的翻边与内衬、斜裁裙片和下摆蕾丝共用 `IvoryVeil.materialdef` 的象牙白配色，背衬单独使用偏冷的底色。深蓝布料、紫缎、上臂袖套、白色胸片和鞋袜保持原貌。
+
+`customTexture0` 保留原有折影和亮面。线性 `customTexture1` 的红通道标记叠层下的浅紫投影，绿通道标记薄边的暖色透光，蓝通道标记折面短笔触。褶谷与遮挡区压低透光，视线掠过自由边时亮度上升。投影固定在裁片 UV 上，透光由材质近似表现，布料保持不透明。蕾丝的透空由原网格提供，亮边位置取自 25I 的花孔上下沿。
+
+在 `Tools/BuildGeminiToonIvory.py` 调整袖口、斜裁裙片和蕾丝的笔触，在 `IvoryVeil.materialdef` 调整配色、`lavender` 和 `edgeLight`。修改默认配色后重新生成材质实例。底裙和堆堆袜共用一个绘制批次，单独复制 `Footwear_Folds.png` 并只改 `pleats` 区块，保留原有 `PlushIvory` 材质定义。
+
+```powershell
+python -B Tools/BuildGeminiToonIvory.py
+python -B tests/tools/TestGeminiCharacter.py -v -k ivory
+.\build-relwithdebinfo\Source\HighQualityCharacter.exe --lumen-dlss --lookdev-preset Asset/Characters/Gemini/GeminiToonFit_25U.lookdev_preset.json --watch-assets
+```
+
+## Stage 25V 深蓝腰封的缎面反光
+
+[25V 预设](GeminiToonFit_25V.lookdev_preset.json) 只替换 25U 的 `outfit / GeminiToonDress_Navy` 材质实例。腰封上片和腰链后的搭片沿用 `IndigoFabric.materialdef`，原有站姿、镜头、光照和网格保持不变。两侧星扣附近有方向不同的短褶，主星下方保留深色布面。
+
+`Tools/BuildGeminiToonWaistSatin.py` 沿用 25U 的两张图集和 UV，仅重画 `belt` 与 `yoke` 两个区块。斜裙与腰封共用一次绘制，其他区块和原有染色通道逐字节保留。
+
+`customTexture0` 的 RGB 记录褶谷、亮面和短笔触。拉褶与接触阴影固定在裁片 UV 上，亮面顺着褶谷展开，减弱零碎的尖锐高光。`customTexture1` 的 RGB 控制环境色强度、蓝紫偏色和边缘反光。布面沿用原有的视角响应，侧腰的亮色在接近接缝时渐隐。
+
+```powershell
+python -B Tools/BuildGeminiToonWaistSatin.py
+python -B tests/tools/TestGeminiCharacter.py -v -k waist_satin
+.\build-relwithdebinfo\Source\HighQualityCharacter.exe --lumen-dlss --lookdev-preset Asset/Characters/Gemini/GeminiToonFit_25V.lookdev_preset.json --watch-assets
+```
+
+## Stage 25W 腰封下沿与翻边
+
+[25W 预设](GeminiToonFit_25W.lookdev_preset.json) 沿用 25V 的镜头、灯光、面部和 `GeminiStance` 站姿。`GeminiToonWaistHemBase.gltf` 复用原服装的顶点和蒙皮数据，仅移除原搭片、紫边和白边的三组面。上腰封、星扣、腰链和斜裙都留在原来的位置。
+
+新裁片 `waistHem` 从原腰缝的 55 个连接点向两边各延伸 3 个，接到侧裙起点。每两个相邻连接点之间用三个三角形过渡到加密的布面。下沿的 121 个采样点形成略偏左的 V 形垂尖和两侧长短不同的褶皱。紫色包边与象牙白滚边共用接缝，深蓝布料从白边向内回折。整片沿用骨盆绑定，褶皱固定在裁片上。
+
+`Tools/BuildGeminiToonWaistHem.py` 用同一组褶皱曲线生成网格和局部明暗贴图。`WaistHem.material` 继承 25V 的深蓝缎面参数，贴图下方独立留给内翻面，避免外侧高光绕到背面。
+
+```powershell
+python -B Tools/BuildGeminiToonWaistHem.py
+python -B tests/tools/TestGeminiCharacter.py -v -k waist_hem
+.\build-relwithdebinfo\Source\HighQualityCharacter.exe --lumen-dlss --lookdev-preset Asset/Characters/Gemini/GeminiToonFit_25W.lookdev_preset.json --watch-assets
+```
+
+## Stage 25X 深蓝斜裙与局部卷边
+
+[25X 预设](GeminiToonFit_25X.lookdev_preset.json) 继承 25W 的面部、站姿、腰封和 47% 裙长方案。新裁片 `skirtDrape` 只替换深蓝斜裙的主片、浅紫拼片、象牙白细边和深蓝底边。原白裙、腰链和侧裙继续使用 25W 的网格与绑定。
+
+`Tools/BuildGeminiToonSkirtDrape.py` 沿腰线保留 41 个缝点，在下沿加密至 93 个采样点。长边顺着褶皱垂向偏左的圆弧低点，短边略向上挑。内折面沿布料的局部切线回卷。拼片和滚边在接缝处共用位置与蒙皮权重，随骨盆和两侧裙骨运动。卷边是预先塑形的网格。
+
+深蓝和浅紫两色使用相同的 `IndigoFabric` 材质定义，共用一张褶皱贴图和一张反光贴图。压暗的内折面在贴图底部单独采样。
+
+```powershell
+python -B Tools/BuildGeminiToonSkirtDrape.py
+python -B tests/tools/TestGeminiCharacter.py
+.\build-relwithdebinfo\Source\HighQualityCharacter.exe --lumen-dlss --lookdev-preset Asset/Characters/Gemini/GeminiToonFit_25X.lookdev_preset.json --watch-assets
+```
+
+## Stage 25Y 中央裙片、侧垂带与星链
+
+[25Y 预设](GeminiToonFit_25Y.lookdev_preset.json) 按设定图的腰裙拆分修正 25X，保留面部、站姿、上腰封、47% 裙长、白色褶裙和后腰蝴蝶结。正面看，中央深蓝裙片从两枚星扣之间垂下，象牙白细边沿两侧折向下端，浅紫拼片留在右下角。画面左侧的长垂带挂双星链，右侧短片让出白裙和斜挂的四角星。
+
+`Tools/BuildGeminiToonTabard.py` 从 25X 派生独立的场景、绑定和预设。新层 `tabard` 取代 `waistHem` 和 `skirtDrape`，三片布沿用同一排 61 个腰封缝点。旧腰链及两侧挂件从 `outfit` 的索引中移除，中央星饰仍用原网格。垂带和末端挂件跟随裙骨，链节各自保持刚性。垂坠由网格和蒙皮塑形，没有运行时布料模拟。
+
+```powershell
+python -B Tools/BuildGeminiToonTabard.py
+python -B tests/tools/TestGeminiCharacter.py
+.\build-relwithdebinfo\Source\HighQualityCharacter.exe --lumen-dlss --lookdev-preset Asset/Characters/Gemini/GeminiToonFit_25Y.lookdev_preset.json --watch-assets
+```
+
 ## 角色资源热重载
 
 在仓库根目录启动预览。已有窗口可以在角色面板的 `LookDev Presets` 下勾选 `Watch character assets`。

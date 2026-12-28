@@ -775,6 +775,13 @@ public:
     uint64_t geometryTransformRevision() const;
     uint64_t contentRevision() const { return sceneGraph_.contentRevision() + materialRevision_; }
     uint64_t materialRevision() const { return materialRevision_; }
+    uint64_t materialProgramRevision() const { return lastMaterialProgramRevision_; }
+    // Compare with the last successful publication, not just the last edit.
+    // A program/texture change followed by scalar edits still needs a rebuild.
+    bool onlyMaterialParametersChangedSince(uint64_t revision) const
+    {
+        return lastMaterialProgramRevision_ <= revision && revision < materialRevision_;
+    }
     uint64_t visibilityRevision() const { return sceneGraph_.visibilityRevision(); }
     uint64_t resourceIdentity() const { return resourceIdentity_; }
 
@@ -822,6 +829,7 @@ private:
         const SceneLoadProgressCallback& progressCallback,
         bool deferMeshletBuild);
     void finalizeDeferredMeshletStats();
+    void advanceMaterialRevision(bool parametersOnly);
     void clearParsedData();
     void refreshTransforms();
     void syncSceneNodeProjection();
@@ -863,6 +871,7 @@ private:
     bool streamGeometry_ = false;
     uint64_t resourceIdentity_ = 0;
     uint64_t materialRevision_ = 0;
+    uint64_t lastMaterialProgramRevision_ = 0;
 };
 
 bool matrixNearlyEqual(const float4x4& lhs, const float4x4& rhs, float epsilon = 0.000001f);

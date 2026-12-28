@@ -22,6 +22,7 @@
 
 namespace metallic::render {
 namespace {
+namespace hair_neural {
 
 constexpr float kMaxFiniteHalf = 65504.0f;
 
@@ -378,6 +379,7 @@ Result<> buildHairCoopVecBackend(Device& device, ResourceRegistry& registry, Que
 }
 #endif
 
+} // namespace hair_neural
 } // namespace
 
 std::filesystem::path defaultHairNeuralMlpPath(HairNeuralProfile profile)
@@ -440,7 +442,7 @@ Result<HairNeuralMlpData> loadHairNeuralMlpFile(const std::filesystem::path& pat
         log = "Failed to read hair neural MLP metadata from " + path.string();
         return makeError(Error::Failure);
     }
-    if (!validateHairMetadata(metadata, path, log)) {
+    if (!hair_neural::validateHairMetadata(metadata, path, log)) {
         return makeError(Error::InvalidArgument);
     }
 
@@ -453,7 +455,7 @@ Result<HairNeuralMlpData> loadHairNeuralMlpFile(const std::filesystem::path& pat
         .featureSchemaVersion = metadata.featureSchemaVersion,
     };
 
-    const uint64_t expectedBytes = expectedHairMlpFileBytes(spec, header.metadataBytes);
+    const uint64_t expectedBytes = hair_neural::expectedHairMlpFileBytes(spec, header.metadataBytes);
     if (static_cast<uint64_t>(rawFileSize) != expectedBytes) {
         log = "Hair neural MLP weights file size mismatch at " + path.string() +
             " (expected " + std::to_string(expectedBytes) + " bytes, got " +
@@ -471,7 +473,7 @@ Result<HairNeuralMlpData> loadHairNeuralMlpFile(const std::filesystem::path& pat
             log = "Failed to read hair neural MLP layer header " + std::to_string(i);
             return makeError(Error::Failure);
         }
-        const auto [expectedOut, expectedIn] = expectedHairLayerDims(spec, i);
+        const auto [expectedOut, expectedIn] = hair_neural::expectedHairLayerDims(spec, i);
         const uint32_t expectedWeights = expectedOut * expectedIn;
         if (layerHeader.outDim != expectedOut || layerHeader.inDim != expectedIn ||
             layerHeader.weightCount != expectedWeights || layerHeader.biasCount != expectedOut) {
@@ -492,7 +494,7 @@ Result<HairNeuralMlpData> loadHairNeuralMlpFile(const std::filesystem::path& pat
         }
         const auto validTensor = [](const std::vector<float>& values) {
             return std::ranges::all_of(values, [](float v) {
-                return std::isfinite(v) && std::abs(v) <= kMaxFiniteHalf;
+                return std::isfinite(v) && std::abs(v) <= hair_neural::kMaxFiniteHalf;
             });
         };
         if (!validTensor(layer.weights) || !validTensor(layer.biases)) {
@@ -509,10 +511,10 @@ Result<std::shared_ptr<const HairNeuralResources>> hairNeuralResourcesFromPath(
 {
     static const char kCacheKey = 0;
     auto state = device.sharedState(&kCacheKey, []() -> Result<std::shared_ptr<void>> {
-        return std::make_shared<HairNeuralDeviceCache>();
+        return std::make_shared<hair_neural::HairNeuralDeviceCache>();
     });
     if (!state) { return makeError(state.error()); }
-    auto cache = std::static_pointer_cast<HairNeuralDeviceCache>(*state);
+    auto cache = std::static_pointer_cast<hair_neural::HairNeuralDeviceCache>(*state);
 
     std::error_code ec;
     const std::filesystem::path canonical = std::filesystem::weakly_canonical(path, ec);
@@ -535,19 +537,19 @@ Result<std::shared_ptr<const HairNeuralResources>> hairNeuralResourcesFromPath(
     auto resources = std::make_shared<HairNeuralResources>();
     resources->spec = mlp->spec;
     resources->metadata = mlp->metadata;
-    auto portableResult = buildHairPortableBackend(device, registry, *graphics, compute, *mlp,
+    auto portableResult = hair_neural::buildHairPortableBackend(device, registry, *graphics, compute, *mlp,
         resources->portable, log);
     if (!portableResult) { return makeError(portableResult.error()); }
-    auto portableBindingsResult = uploadHairBindingsBuffer(device, registry, *graphics, compute, *mlp,
+    auto portableBindingsResult = hair_neural::uploadHairBindingsBuffer(device, registry, *graphics, compute, *mlp,
         resources->portable, resources->portableBindingsBuffer, resources->portableBindingsLease, log);
     if (!portableBindingsResult) { return makeError(portableBindingsResult.error()); }
 
 #ifdef VK_NV_cooperative_vector
     if (device.capabilities().cooperativeVector) {
-        auto coopResult = buildHairCoopVecBackend(device, registry, *graphics, compute, *mlp,
+        auto coopResult = hair_neural::buildHairCoopVecBackend(device, registry, *graphics, compute, *mlp,
             resources->coopVec, log);
         if (!coopResult) { return makeError(coopResult.error()); }
-        auto coopBindingsResult = uploadHairBindingsBuffer(device, registry, *graphics, compute, *mlp,
+        auto coopBindingsResult = hair_neural::uploadHairBindingsBuffer(device, registry, *graphics, compute, *mlp,
             resources->coopVec, resources->coopVecBindingsBuffer, resources->coopVecBindingsLease, log);
         if (!coopBindingsResult) { return makeError(coopBindingsResult.error()); }
     }

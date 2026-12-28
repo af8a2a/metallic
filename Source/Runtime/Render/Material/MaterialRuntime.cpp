@@ -5,6 +5,7 @@
 
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <cmath>
 #include <limits>
 #include <algorithm>
@@ -275,12 +276,45 @@ std::shared_ptr<const MaterialGeneration> MaterialGeneration::create(
     }
     for (bool value : used) { candidate->programCount_ += value ? 1u : 0u; }
     candidate->serial_ = nextGeneration.fetch_add(1, std::memory_order_relaxed);
+    candidate->classificationSerial_ = candidate->serial_;
     return candidate;
+}
+
+std::shared_ptr<const MaterialGeneration> MaterialGeneration::withUpdatedParameters(
+    std::span<const SceneMaterialData> parameters, uint64_t sourceRevision,
+    std::span<const scene::RenderMaterial> authored) const
+{
+    // Reuse the lowered closure IDs. Earlier frames can still hold the old payload.
+    assert(parameters.size() == parameters_.size());
+    assert(authored.size() == parameters.size());
+    auto next = std::make_shared<MaterialGeneration>(*this);
+    next->sourceRevision_ = sourceRevision;
+    next->serial_ = nextGeneration.fetch_add(1, std::memory_order_relaxed);
+    for (size_t i = 0; i < parameters.size(); ++i) {
+        const auto& old = parameters_[i];
+        auto& dst = next->parameters_[i];
+        dst = parameters[i];
+        dst.textureParams[2] = old.textureParams[2];
+        // Only crossing a lobe boundary can select another precompiled class.
+        // Track the culling signature independently of the shading bin.
+        if ((old.params[0] <= 0) != (dst.params[0] <= 0) ||
+            (old.params[0] >= 1) != (dst.params[0] >= 1) ||
+            (old.glassParams[0] > 0) != (dst.glassParams[0] > 0) || old.params[3] != dst.params[3]) {
+            auto semantic = authored[i];
+            semantic.metallicRoughnessTexture.textureIndex = dst.metallicRoughnessTexture.textureIndex != UINT32_MAX ? 0 : -1;
+            auto& features = next->features_[i];
+            features = material::resolveMaterialFeatures(semantic);
+            if (features.surfaceProgram != features_[i].surfaceProgram) {
+                next->classificationSerial_ = next->serial_;
+            }
+        }
+    }
+    return next;
 }
 
 MaterialBindingGeneration::MaterialBindingGeneration(
     std::shared_ptr<const MaterialGeneration> generation, std::unique_ptr<Buffer> buffer,
-    std::shared_ptr<const MaterialValueProgramSet> values, std::unique_ptr<Buffer> valueBuffer)
+    std::shared_ptr<const MaterialValueProgramSet> values, std::shared_ptr<Buffer> valueBuffer)
     : generation_(std::move(generation)), buffer_(std::move(buffer)),
       values_(std::move(values)), valueBuffer_(std::move(valueBuffer))
 {

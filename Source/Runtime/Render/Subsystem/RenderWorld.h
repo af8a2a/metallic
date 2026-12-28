@@ -34,6 +34,7 @@ public:
         RenderChangeBits::Geometry | RenderChangeBits::Material |
         RenderChangeBits::InvalidateTemporalHistory);
     void notifySceneTransformChanged(bool geometryChanged);
+    void notifySceneMaterialsChanged();
     const scene::Scene* scene() const { return scene_; }
 
     void setEnvironment(EnvironmentSettings settings);

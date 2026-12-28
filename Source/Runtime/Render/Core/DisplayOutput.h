@@ -49,7 +49,22 @@ struct DisplayLuminanceCapabilities {
     }
 };
 
-// Windows SDL reports SDR white in scRGB units and headroom relative to that white.
+// DisplayConfig reports white in thousandths of scRGB reference white. DXGI
+// reports peak in absolute nits, independent of whether white is available.
+inline DisplayLuminanceCapabilities displayLuminanceFromWindows(
+    bool hdrEnabled, uint32_t sdrWhiteLevel, float maxLuminance)
+{
+    DisplayLuminanceCapabilities display{.hdrEnabled = hdrEnabled};
+    if (sdrWhiteLevel != 0) {
+        display.sdrWhiteNits = kScRGBReferenceWhiteNits * sdrWhiteLevel / 1000.0f;
+    }
+    if (hdrEnabled && std::isfinite(maxLuminance) && maxLuminance > 0.0f) {
+        display.reportedPeakNits = maxLuminance;
+    }
+    return display;
+}
+
+// SDL reports SDR white in scRGB units and headroom relative to that white.
 inline DisplayLuminanceCapabilities displayLuminanceFromScRGB(
     bool hdrEnabled, float sdrWhiteLevel, float hdrHeadroom)
 {

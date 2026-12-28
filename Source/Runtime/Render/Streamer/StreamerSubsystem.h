@@ -49,6 +49,8 @@ public:
     void shutdown() override;
     void appendDebugBindings(const RenderSubsystemFrameContext& context, std::vector<DebugResourceBinding>& bindings) override;
 
+    // Only for an unchanged scene binding and geometry with new parameter values.
+    Result<> refreshMaterialParameters(const scene::Scene& scene, const PreparedSceneResources& prepared, std::string& log);
     Result<> prepareScene(const SceneStreamingRequirements& requirements,
         const RenderGraphProperties& properties, const scene::Scene* scene,
         std::shared_ptr<PreparedSceneResources>& prepared, std::string& log, bool debugReadback = false);

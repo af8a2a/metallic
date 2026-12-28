@@ -24,7 +24,10 @@ public:
             .textureFeedback = true};
     }
 
-    bool supportsFrameOverlap() const override { return !METALLIC_HAS_NRD; }
+    bool supportsFrameOverlap() const override
+    {
+        return !METALLIC_HAS_NRD || !boolProperty(&properties(), "sigmaDenoise", true);
+    }
     std::vector<std::string> debugCheckpoints() const override { return {"ShadowRayCapture", "AfterPass"}; }
 
     std::span<const RenderSubsystemId> requiredSubsystems() const override
@@ -35,7 +38,8 @@ public:
 
     RenderGraphSceneDependency sceneDependency() const override
     {
-        return {RenderGraphSceneSource::Input, {"depth", "rasterInfo", "accelerationStructure"}};
+        return {.source = RenderGraphSceneSource::Input, .inputs = {"depth", "rasterInfo", "accelerationStructure"},
+            .materialParameters = MaterialParameterUpdate::Refresh};
     }
 
     RenderPassReflection reflect(const RenderGraphCompileContext&) const override
@@ -75,6 +79,7 @@ public:
             return makeError(Error::InvalidArgument);
         }
         geometry_ = *context.preparedScene->snapshot->pathTraceResources;
+        dynamicMaterialParameters_ = context.dynamicMaterialParameters;
         Result<> result;
         history_ = std::make_shared<History>();
         shadows_.clear();
@@ -176,6 +181,7 @@ public:
             else { shadowProfile.end(); }
         };
         auto settings = screenSpaceShadowSettings(context.properties());
+        settings.dynamicMaterialParameters = dynamicMaterialParameters_;
         settings.diagnosticCaptureRays = context.properties().value("diagnosticCaptureRays", false);
         result = shadows_.record(*device_, commands, *context.streamer(), *depth.view(), view, lights, scene->contentRevision(), scene->transformRevision(), settings, log, *context.preparedScene()->textureFeedback.samplingMetadata,
             &geometry_, stream, &profiler, accelerationStructure, checkpoint, output.texture(), output.view()).transform([&](auto value) { shadow = std::move(value); });
@@ -248,6 +254,7 @@ private:
     };
     Device* device_ = nullptr;
     ScreenSpaceShadows shadows_;
+    bool dynamicMaterialParameters_ = false;
     ScenePathTraceResources geometry_;
     std::shared_ptr<History> history_;
 };

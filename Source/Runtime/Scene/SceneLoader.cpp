@@ -1,4 +1,5 @@
 #include "Runtime/Scene/SceneLoader.h"
+#include "Runtime/IO/Utf8Path.h"
 #include "Runtime/Scene/DeferredMeshletBuild.h"
 #include "Runtime/Scene/MeshletStreamAsset.h"
 
@@ -7,6 +8,7 @@
 
 #include <spdlog/spdlog.h>
 
+#define STBI_WINDOWS_UTF8
 #define STB_IMAGE_STATIC
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
@@ -66,24 +68,24 @@ bool readFileBytes(
 {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file.is_open()) {
-        error = "failed to open file '" + path.string() + "'";
+        error = "failed to open file '" + io::pathUtf8(path) + "'";
         return false;
     }
     const std::streampos endPos = file.tellg();
     if (endPos <= 0) {
-        error = "file '" + path.string() + "' is empty or unreadable";
+        error = "file '" + io::pathUtf8(path) + "' is empty or unreadable";
         return false;
     }
     const auto byteCount = static_cast<uint64_t>(endPos);
     if (byteCount > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-        error = "file '" + path.string() + "' is too large to read";
+        error = "file '" + io::pathUtf8(path) + "' is too large to read";
         return false;
     }
     outBytes.resize(static_cast<size_t>(byteCount));
     file.seekg(0, std::ios::beg);
     if (!file.read(reinterpret_cast<char*>(outBytes.data()), static_cast<std::streamsize>(byteCount))) {
         outBytes.clear();
-        error = "failed to read bytes from '" + path.string() + "'";
+        error = "failed to read bytes from '" + io::pathUtf8(path) + "'";
         return false;
     }
     return true;
@@ -120,7 +122,7 @@ std::filesystem::path imagePathForUri(
 #ifndef _WIN32
     std::replace(uri.begin(), uri.end(), '\\', '/');
 #endif
-    std::filesystem::path imagePath = std::move(uri);
+    auto imagePath = io::pathFromUtf8(uri);
     if (imagePath.is_relative()) {
         imagePath = scene.filename().parent_path() / imagePath;
     }
@@ -146,7 +148,7 @@ bool queryImageInfo(
     }
     if (!source.uri.empty() && source.uri.rfind("data:", 0) != 0) {
         const std::filesystem::path imagePath = imagePathForUri(scene, source.uri);
-        return stbi_info(imagePath.string().c_str(), &width, &height, &channels) != 0;
+        return stbi_info(io::pathUtf8(imagePath).c_str(), &width, &height, &channels) != 0;
     }
     return false;
 }
@@ -457,7 +459,7 @@ LoadedImageSource loadImageSource(
             return result;
         }
         const std::filesystem::path imagePath = imagePathForUri(scene, source.uri);
-        decoded = stbi_load(imagePath.string().c_str(), &width, &height, &channelCount, 4);
+        decoded = stbi_load(io::pathUtf8(imagePath).c_str(), &width, &height, &channelCount, 4);
     }
 
     if (decoded == nullptr || width <= 0 || height <= 0) {
@@ -1010,7 +1012,7 @@ SceneLoadHandle SceneLoader::request(
     auto state = std::make_shared<SceneLoadHandle::State>();
     state->progress.status = SceneLoadStatus::Running;
     state->progress.phase = SceneLoadPhase::Queued;
-    state->progress.currentItem = path.string();
+    state->progress.currentItem = io::pathUtf8(path);
 
     const std::shared_ptr<task::TaskSystem> system = task::detail::tryAcquireTaskSystem();
     if (system == nullptr || !system->acceptingTasks()) {
@@ -1071,8 +1073,8 @@ SceneLoadHandle SceneLoader::request(
                     cachedGeometry = asset.open(options.streamAssetPath, reason) &&
                         asset.isRuntimeCompatibleForSource(source.path, reason);
                     if (!cachedGeometry) {
-                        cacheFailure = "Cannot use cooked geometry cache '" + options.streamAssetPath.string() +
-                            "' for '" + source.path.string() + "': " + reason;
+                        cacheFailure = "Cannot use cooked geometry cache '" + io::nativePathUtf8(options.streamAssetPath) +
+                            "' for '" + io::nativePathUtf8(source.path) + "': " + reason;
                     }
                 }
             }

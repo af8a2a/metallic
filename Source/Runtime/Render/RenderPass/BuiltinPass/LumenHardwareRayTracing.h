@@ -159,9 +159,9 @@ inline RenderGraphSceneDependency lumenHardwareTraceSceneDependency(bool hardwar
     if (hardwareRayTracing) {
         return {.source = RenderGraphSceneSource::Input,
                 .inputs = {"accelerationStructure"},
-                .recompileOnTransform = false};
+                .recompileOnTransform = false, .materialParameters = MaterialParameterUpdate::Refresh};
     }
-    return {.source = RenderGraphSceneSource::World, .recompileOnTransform = false};
+    return {.source = RenderGraphSceneSource::World, .recompileOnTransform = false, .materialParameters = MaterialParameterUpdate::Refresh};
 }
 
 inline void reflectLumenHardwareTraceInputs(RenderPassReflection& reflection)

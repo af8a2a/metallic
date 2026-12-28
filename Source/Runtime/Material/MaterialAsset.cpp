@@ -1,4 +1,5 @@
 #include "Runtime/Material/MaterialAsset.h"
+#include "Runtime/IO/DocumentFile.h"
 #include "Runtime/Material/MaterialAssetFields.h"
 #include "Runtime/Material/MaterialValueIR.h"
 
@@ -8,14 +9,6 @@
 #include <limits>
 #include <set>
 #include <stdexcept>
-#include <chrono>
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <Windows.h>
-#undef DeviceCapabilities
-#endif
 
 namespace metallic::material {
 namespace {
@@ -54,10 +47,10 @@ Json parse(std::string_view text)
 
 std::string read(const std::filesystem::path& path)
 {
-    require(std::filesystem::is_regular_file(path), "Missing material asset: " + path.string());
+    require(std::filesystem::is_regular_file(path), "Missing material asset: " + io::pathUtf8(path));
     require(std::filesystem::file_size(path) <= 1024 * 1024, "Material asset exceeds 1 MiB");
     std::ifstream stream(path, std::ios::binary);
-    require(bool(stream), "Cannot read material asset: " + path.string());
+    require(bool(stream), "Cannot read material asset: " + io::pathUtf8(path));
     return {std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
 }
 
@@ -549,7 +542,7 @@ MaterialAssetLibrary::MaterialAssetLibrary(std::filesystem::path assetRoot)
 std::filesystem::path MaterialAssetLibrary::pathFor(std::string_view uri) const
 {
     require(uri.starts_with("asset://") && uri.size() > 8, "Expected asset:// URI");
-    const auto relative = std::filesystem::path(uri.substr(8));
+    const auto relative = io::pathFromUtf8(uri.substr(8));
     require(!relative.is_absolute() && !relative.has_root_name(), "Absolute asset path is invalid");
     const auto path = std::filesystem::weakly_canonical(root_ / relative);
     const auto local = path.lexically_relative(root_);
@@ -632,26 +625,8 @@ bool MaterialAssetLibrary::save(std::string_view uri, const MaterialInstance& in
             require(pathFor(dependency) != path, "Saving this instance would create a parent cycle");
         }
         const auto text = serializeMaterialInstance(instance);
-        std::filesystem::create_directories(path.parent_path());
-        auto temporary = path;
-        temporary += ".tmp." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-        require(!std::filesystem::exists(temporary), "Material temporary file already exists");
-        try {
-            std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
-            require(bool(stream), "Cannot write material asset: " + path.string());
-            stream << text;
-            stream.close();
-            require(bool(stream), "Material asset write failed: " + path.string());
-#if defined(_WIN32)
-            require(MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0,
-                "Could not atomically replace material asset");
-#else
-            std::filesystem::rename(temporary, path);
-#endif
-        } catch (...) {
-            std::error_code ignored;
-            std::filesystem::remove(temporary, ignored);
-            throw;
+        if (io::writeDocument(path, text, diagnostic) != io::DocumentWrite::Saved) {
+            throw std::runtime_error(diagnostic);
         }
     });
 }

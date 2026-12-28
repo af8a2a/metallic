@@ -7,315 +7,315 @@
   "sources": [
     {
       "sourceId": "main",
-      "skinBinary": "../../../Characters/Gemini/Gemini.mcskin.bin",
+      "skinBinary": "../../../Characters/Gemini/Toon/GeminiToonOptimized_Main.mcskin.bin",
       "meshes": [
         {
           "meshName": "Gemini_Head",
-          "vertexCount": 20375,
-          "jointsByteOffset": 4992,
-          "jointsByteLength": 163000,
-          "weightsByteOffset": 167992,
-          "weightsByteLength": 326000
+          "vertexCount": 1353,
+          "jointsByteOffset": 0,
+          "jointsByteLength": 10824,
+          "weightsByteOffset": 10824,
+          "weightsByteLength": 21648
         },
         {
           "meshName": "Gemini_Body",
-          "vertexCount": 9074,
-          "jointsByteOffset": 493992,
-          "jointsByteLength": 72592,
-          "weightsByteOffset": 566584,
-          "weightsByteLength": 145184
+          "vertexCount": 3636,
+          "jointsByteOffset": 32472,
+          "jointsByteLength": 29088,
+          "weightsByteOffset": 61560,
+          "weightsByteLength": 58176
         },
         {
           "meshName": "Gemini_Gloves",
-          "vertexCount": 14838,
-          "jointsByteOffset": 711768,
-          "jointsByteLength": 118704,
-          "weightsByteOffset": 830472,
-          "weightsByteLength": 237408
+          "vertexCount": 2974,
+          "jointsByteOffset": 119736,
+          "jointsByteLength": 23792,
+          "weightsByteOffset": 143528,
+          "weightsByteLength": 47584
         },
         {
           "meshName": "Gemini_Velour",
-          "vertexCount": 51397,
-          "jointsByteOffset": 1067880,
-          "jointsByteLength": 411176,
-          "weightsByteOffset": 1479056,
-          "weightsByteLength": 822352
+          "vertexCount": 6460,
+          "jointsByteOffset": 191112,
+          "jointsByteLength": 51680,
+          "weightsByteOffset": 242792,
+          "weightsByteLength": 103360
         },
         {
           "meshName": "Gemini_Pearl",
-          "vertexCount": 3658,
-          "jointsByteOffset": 2301408,
-          "jointsByteLength": 29264,
-          "weightsByteOffset": 2330672,
-          "weightsByteLength": 58528
+          "vertexCount": 1352,
+          "jointsByteOffset": 346152,
+          "jointsByteLength": 10816,
+          "weightsByteOffset": 356968,
+          "weightsByteLength": 21632
         },
         {
           "meshName": "Gemini_Gilt",
-          "vertexCount": 77280,
-          "jointsByteOffset": 2389200,
-          "jointsByteLength": 618240,
-          "weightsByteOffset": 3007440,
-          "weightsByteLength": 1236480
+          "vertexCount": 23479,
+          "jointsByteOffset": 378600,
+          "jointsByteLength": 187832,
+          "weightsByteOffset": 566432,
+          "weightsByteLength": 375664
         },
         {
           "meshName": "Gemini_Ivory",
-          "vertexCount": 8922,
-          "jointsByteOffset": 4243920,
-          "jointsByteLength": 71376,
-          "weightsByteOffset": 4315296,
-          "weightsByteLength": 142752
+          "vertexCount": 3550,
+          "jointsByteOffset": 942096,
+          "jointsByteLength": 28400,
+          "weightsByteOffset": 970496,
+          "weightsByteLength": 56800
         },
         {
           "meshName": "Gemini_Iolite",
-          "vertexCount": 3102,
-          "jointsByteOffset": 4458048,
-          "jointsByteLength": 24816,
-          "weightsByteOffset": 4482864,
-          "weightsByteLength": 49632
+          "vertexCount": 2842,
+          "jointsByteOffset": 1027296,
+          "jointsByteLength": 22736,
+          "weightsByteOffset": 1050032,
+          "weightsByteLength": 45472
         },
         {
           "meshName": "Gemini_Satin",
-          "vertexCount": 20809,
-          "jointsByteOffset": 4532496,
-          "jointsByteLength": 166472,
-          "weightsByteOffset": 4698968,
-          "weightsByteLength": 332944
+          "vertexCount": 3983,
+          "jointsByteOffset": 1095504,
+          "jointsByteLength": 31864,
+          "weightsByteOffset": 1127368,
+          "weightsByteLength": 63728
         },
         {
           "meshName": "Gemini_StarLace",
-          "vertexCount": 2262,
-          "jointsByteOffset": 5031912,
-          "jointsByteLength": 18096,
-          "weightsByteOffset": 5050008,
-          "weightsByteLength": 36192
+          "vertexCount": 734,
+          "jointsByteOffset": 1191096,
+          "jointsByteLength": 5872,
+          "weightsByteOffset": 1196968,
+          "weightsByteLength": 11744
         },
         {
           "meshName": "Gemini_NightRibbon",
-          "vertexCount": 1629,
-          "jointsByteOffset": 5086200,
-          "jointsByteLength": 13032,
-          "weightsByteOffset": 5099232,
-          "weightsByteLength": 26064
+          "vertexCount": 821,
+          "jointsByteOffset": 1208712,
+          "jointsByteLength": 6568,
+          "weightsByteOffset": 1215280,
+          "weightsByteLength": 13136
         },
         {
           "meshName": "Gemini_IrisSilk",
-          "vertexCount": 6499,
-          "jointsByteOffset": 5125296,
-          "jointsByteLength": 51992,
-          "weightsByteOffset": 5177288,
-          "weightsByteLength": 103984
+          "vertexCount": 1539,
+          "jointsByteOffset": 1228416,
+          "jointsByteLength": 12312,
+          "weightsByteOffset": 1240728,
+          "weightsByteLength": 24624
         },
         {
           "meshName": "Gemini_Lace",
-          "vertexCount": 4776,
-          "jointsByteOffset": 5281272,
-          "jointsByteLength": 38208,
-          "weightsByteOffset": 5319480,
-          "weightsByteLength": 76416
+          "vertexCount": 1306,
+          "jointsByteOffset": 1265352,
+          "jointsByteLength": 10448,
+          "weightsByteOffset": 1275800,
+          "weightsByteLength": 20896
         },
         {
           "meshName": "Gemini_CorsetInset",
-          "vertexCount": 7176,
-          "jointsByteOffset": 5395896,
-          "jointsByteLength": 57408,
-          "weightsByteOffset": 5453304,
-          "weightsByteLength": 114816
+          "vertexCount": 1460,
+          "jointsByteOffset": 1296696,
+          "jointsByteLength": 11680,
+          "weightsByteOffset": 1308376,
+          "weightsByteLength": 23360
         },
         {
           "meshName": "Gemini_Lilac",
-          "vertexCount": 10784,
-          "jointsByteOffset": 5568120,
-          "jointsByteLength": 86272,
-          "weightsByteOffset": 5654392,
-          "weightsByteLength": 172544
+          "vertexCount": 2111,
+          "jointsByteOffset": 1331736,
+          "jointsByteLength": 16888,
+          "weightsByteOffset": 1348624,
+          "weightsByteLength": 33776
         },
         {
           "meshName": "Gemini_Train",
-          "vertexCount": 6144,
-          "jointsByteOffset": 5826936,
-          "jointsByteLength": 49152,
-          "weightsByteOffset": 5876088,
-          "weightsByteLength": 98304
+          "vertexCount": 1082,
+          "jointsByteOffset": 1382400,
+          "jointsByteLength": 8656,
+          "weightsByteOffset": 1391056,
+          "weightsByteLength": 17312
         },
         {
           "meshName": "Gemini_Tail",
-          "vertexCount": 22917,
-          "jointsByteOffset": 5974392,
-          "jointsByteLength": 183336,
-          "weightsByteOffset": 6157728,
-          "weightsByteLength": 366672
+          "vertexCount": 9863,
+          "jointsByteOffset": 1408368,
+          "jointsByteLength": 78904,
+          "weightsByteOffset": 1487272,
+          "weightsByteLength": 157808
         },
         {
           "meshName": "Gemini_Onyx",
-          "vertexCount": 910,
-          "jointsByteOffset": 6524400,
-          "jointsByteLength": 7280,
-          "weightsByteOffset": 6531680,
-          "weightsByteLength": 14560
+          "vertexCount": 1060,
+          "jointsByteOffset": 1645080,
+          "jointsByteLength": 8480,
+          "weightsByteOffset": 1653560,
+          "weightsByteLength": 16960
         },
         {
           "meshName": "Gemini_Boot",
-          "vertexCount": 5044,
-          "jointsByteOffset": 6546240,
-          "jointsByteLength": 40352,
-          "weightsByteOffset": 6586592,
-          "weightsByteLength": 80704
+          "vertexCount": 1254,
+          "jointsByteOffset": 1670520,
+          "jointsByteLength": 10032,
+          "weightsByteOffset": 1680552,
+          "weightsByteLength": 20064
         },
         {
           "meshName": "Gemini_Liner",
-          "vertexCount": 1314,
-          "jointsByteOffset": 6667296,
-          "jointsByteLength": 10512,
-          "weightsByteOffset": 6677808,
-          "weightsByteLength": 21024
+          "vertexCount": 755,
+          "jointsByteOffset": 1700616,
+          "jointsByteLength": 6040,
+          "weightsByteOffset": 1706656,
+          "weightsByteLength": 12080
         },
         {
           "meshName": "Gemini_Lacrimal",
-          "vertexCount": 780,
-          "jointsByteOffset": 6698832,
-          "jointsByteLength": 6240,
-          "weightsByteOffset": 6705072,
-          "weightsByteLength": 12480
+          "vertexCount": 417,
+          "jointsByteOffset": 1718736,
+          "jointsByteLength": 3336,
+          "weightsByteOffset": 1722072,
+          "weightsByteLength": 6672
         },
         {
           "meshName": "Gemini_Eyes",
-          "vertexCount": 27342,
-          "jointsByteOffset": 6717552,
-          "jointsByteLength": 218736,
-          "weightsByteOffset": 6936288,
-          "weightsByteLength": 437472
+          "vertexCount": 1008,
+          "jointsByteOffset": 1728744,
+          "jointsByteLength": 8064,
+          "weightsByteOffset": 1736808,
+          "weightsByteLength": 16128
         },
         {
           "meshName": "Gemini_Ears",
-          "vertexCount": 21698,
-          "jointsByteOffset": 7373760,
-          "jointsByteLength": 173584,
-          "weightsByteOffset": 7547344,
-          "weightsByteLength": 347168
+          "vertexCount": 2105,
+          "jointsByteOffset": 1752936,
+          "jointsByteLength": 16840,
+          "weightsByteOffset": 1769776,
+          "weightsByteLength": 33680
         },
         {
           "meshName": "Gemini_EarFluff",
-          "vertexCount": 35700,
-          "jointsByteOffset": 7894512,
-          "jointsByteLength": 285600,
-          "weightsByteOffset": 8180112,
-          "weightsByteLength": 571200
+          "vertexCount": 3394,
+          "jointsByteOffset": 1803456,
+          "jointsByteLength": 27152,
+          "weightsByteOffset": 1830608,
+          "weightsByteLength": 54304
         },
         {
           "meshName": "Gemini_HairCap",
-          "vertexCount": 1619,
-          "jointsByteOffset": 8751312,
-          "jointsByteLength": 12952,
-          "weightsByteOffset": 8764264,
-          "weightsByteLength": 25904
+          "vertexCount": 822,
+          "jointsByteOffset": 1884912,
+          "jointsByteLength": 6576,
+          "weightsByteOffset": 1891488,
+          "weightsByteLength": 13152
         }
       ]
     },
     {
       "sourceId": "toonHair",
-      "skinBinary": "../../../Characters/Gemini/Toon/GeminiToonHair.mcskin.bin",
+      "skinBinary": "../../../Characters/Gemini/Toon/GeminiToonOptimized_Hair.mcskin.bin",
       "meshes": [
         {
           "meshName": "Gemini_ToonBangs",
-          "vertexCount": 10776,
+          "vertexCount": 2704,
           "jointsByteOffset": 0,
-          "jointsByteLength": 86208,
-          "weightsByteOffset": 86208,
-          "weightsByteLength": 172416
+          "jointsByteLength": 21632,
+          "weightsByteOffset": 21632,
+          "weightsByteLength": 43264
         },
         {
           "meshName": "Gemini_ToonBackHair",
-          "vertexCount": 53415,
-          "jointsByteOffset": 258624,
-          "jointsByteLength": 427320,
-          "weightsByteOffset": 685944,
-          "weightsByteLength": 854640
+          "vertexCount": 18801,
+          "jointsByteOffset": 64896,
+          "jointsByteLength": 150408,
+          "weightsByteOffset": 215304,
+          "weightsByteLength": 300816
         },
         {
           "meshName": "Gemini_ToonEyebrows",
-          "vertexCount": 266,
-          "jointsByteOffset": 1540584,
-          "jointsByteLength": 2128,
-          "weightsByteOffset": 1542712,
-          "weightsByteLength": 4256
+          "vertexCount": 359,
+          "jointsByteOffset": 516120,
+          "jointsByteLength": 2872,
+          "weightsByteOffset": 518992,
+          "weightsByteLength": 5744
         },
         {
           "meshName": "Gemini_ToonEyelashes",
-          "vertexCount": 1386,
-          "jointsByteOffset": 1546968,
-          "jointsByteLength": 11088,
-          "weightsByteOffset": 1558056,
-          "weightsByteLength": 22176
+          "vertexCount": 1860,
+          "jointsByteOffset": 524736,
+          "jointsByteLength": 14880,
+          "weightsByteOffset": 539616,
+          "weightsByteLength": 29760
         },
         {
           "meshName": "Gemini_ToonEarFluff",
-          "vertexCount": 3444,
-          "jointsByteOffset": 1580232,
-          "jointsByteLength": 27552,
-          "weightsByteOffset": 1607784,
-          "weightsByteLength": 55104
+          "vertexCount": 1428,
+          "jointsByteOffset": 569376,
+          "jointsByteLength": 11424,
+          "weightsByteOffset": 580800,
+          "weightsByteLength": 22848
         },
         {
           "meshName": "Gemini_ToonStarFrame",
-          "vertexCount": 412,
-          "jointsByteOffset": 1662888,
-          "jointsByteLength": 3296,
-          "weightsByteOffset": 1666184,
-          "weightsByteLength": 6592
+          "vertexCount": 436,
+          "jointsByteOffset": 603648,
+          "jointsByteLength": 3488,
+          "weightsByteOffset": 607136,
+          "weightsByteLength": 6976
         },
         {
           "meshName": "Gemini_ToonPrismStar",
           "vertexCount": 72,
-          "jointsByteOffset": 1672776,
+          "jointsByteOffset": 614112,
           "jointsByteLength": 576,
-          "weightsByteOffset": 1673352,
+          "weightsByteOffset": 614688,
           "weightsByteLength": 1152
         },
         {
           "meshName": "Gemini_ToonEyes",
-          "vertexCount": 19948,
-          "jointsByteOffset": 1674504,
-          "jointsByteLength": 159584,
-          "weightsByteOffset": 1834088,
-          "weightsByteLength": 319168
+          "vertexCount": 1062,
+          "jointsByteOffset": 615840,
+          "jointsByteLength": 8496,
+          "weightsByteOffset": 624336,
+          "weightsByteLength": 16992
         },
         {
           "meshName": "Gemini_ToonEars",
-          "vertexCount": 4624,
-          "jointsByteOffset": 2153256,
-          "jointsByteLength": 36992,
-          "weightsByteOffset": 2190248,
-          "weightsByteLength": 73984
+          "vertexCount": 1354,
+          "jointsByteOffset": 641328,
+          "jointsByteLength": 10832,
+          "weightsByteOffset": 652160,
+          "weightsByteLength": 21664
         }
       ]
     },
     {
       "sourceId": "toonFace",
-      "skinBinary": "../../../Characters/Gemini/Gemini.mcskin.bin",
+      "skinBinary": "../../../Characters/Gemini/Toon/GeminiToonOptimized_Face.mcskin.bin",
       "meshes": [
         {
           "meshName": "GeminiToon_Head",
-          "vertexCount": 20375,
-          "jointsByteOffset": 4992,
-          "jointsByteLength": 163000,
-          "weightsByteOffset": 167992,
-          "weightsByteLength": 326000
+          "vertexCount": 4777,
+          "jointsByteOffset": 0,
+          "jointsByteLength": 38216,
+          "weightsByteOffset": 38216,
+          "weightsByteLength": 76432
         },
         {
           "meshName": "GeminiToon_Liner",
-          "vertexCount": 1314,
-          "jointsByteOffset": 6667296,
-          "jointsByteLength": 10512,
-          "weightsByteOffset": 6677808,
-          "weightsByteLength": 21024
+          "vertexCount": 1944,
+          "jointsByteOffset": 114648,
+          "jointsByteLength": 15552,
+          "weightsByteOffset": 130200,
+          "weightsByteLength": 31104
         },
         {
           "meshName": "GeminiToon_Lacrimal",
-          "vertexCount": 780,
-          "jointsByteOffset": 6698832,
-          "jointsByteLength": 6240,
-          "weightsByteOffset": 6705072,
-          "weightsByteLength": 12480
+          "vertexCount": 832,
+          "jointsByteOffset": 161304,
+          "jointsByteLength": 6656,
+          "weightsByteOffset": 167960,
+          "weightsByteLength": 13312
         }
       ]
     }

@@ -440,10 +440,12 @@ public:
     {
         if (usesHardwareRayQuery()) {
             return {.source = RenderGraphSceneSource::Input, .inputs = {"accelerationStructure"},
-                .recompileOnTransform = false, .requireCpuGeometry = autoGenerateCards()};
+                .recompileOnTransform = false, .requireCpuGeometry = autoGenerateCards(),
+                .materialParameters = MaterialParameterUpdate::Refresh};
         }
         return {.source = RenderGraphSceneSource::World, .recompileOnTransform = false,
-            .requireCpuGeometry = autoGenerateCards()};
+            .requireCpuGeometry = autoGenerateCards(),
+            .materialParameters = MaterialParameterUpdate::Refresh};
     }
     RenderPassReflection reflect(const RenderGraphCompileContext&) const override;
     Result<> compile(const RenderGraphCompileContext& context, std::string& log) override;

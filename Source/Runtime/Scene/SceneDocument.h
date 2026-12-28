@@ -6,6 +6,7 @@
 #include "Runtime/Scene/TerrainHeightField.h"
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <map>
@@ -48,7 +49,24 @@ public:
     bool loadStreamMetadata(const std::filesystem::path& path,
         const SceneLoadProgressCallback& progressCallback = {});
     void clear();
-    bool save(std::string& message);
+    enum class SaveMode { CheckDisk, ReplaceConflictingVersion };
+    bool save(std::string& message, SaveMode mode = SaveMode::CheckDisk, bool* wroteFile = nullptr);
+    // Snapshot an unsaved document, rebasing asset references for its destination.
+    bool serializeDocument(const std::filesystem::path& path, std::string& contents, std::string& message) const;
+    // A recovered document gets a create-only destination. Neither its draft
+    // nor the original scene is the version the user is about to edit.
+    void editAsNewDocument(std::filesystem::path destination)
+    {
+        documentPath_ = std::move(destination);
+        savedDocumentText_.reset();
+        saveConflict_.reset();
+        setDirty(true);
+    }
+    bool saveCopy(const std::filesystem::path& path, std::string& message) const;
+    bool hasSaveConflict() const { return saveConflict_.has_value(); }
+    const std::string& saveConflictDescription() const { return saveConflict_->description; }
+    void cancelSaveConflict() { saveConflict_.reset(); }
+    const std::optional<std::string>& savedDocumentText() const { return savedDocumentText_; }
     bool revert(std::string& message);
     bool setObjectLocalMatrix(SceneEntity object, const float4x4& localMatrix);
     bool setObjectWorldMatrix(SceneEntity object, const float4x4& worldMatrix);
@@ -95,7 +113,12 @@ public:
     bool setTerrainPlacementEnabled(uint64_t id, bool enabled, std::string& error);
 
     bool dirty() const { return dirty_; }
-    void setDirty(bool dirty) { dirty_ = dirty; }
+    uint64_t editRevision() const { return editRevision_; }
+    void setDirty(bool dirty)
+    {
+        dirty_ = dirty;
+        if (dirty) { ++editRevision_; }
+    }
     const std::filesystem::path& sourcePath() const { return sourcePath_; }
     const std::filesystem::path& documentPath() const { return documentPath_; }
     const std::string& documentWarning() const { return documentWarning_; }
@@ -130,6 +153,12 @@ private:
 
     std::filesystem::path sourcePath_;
     std::filesystem::path documentPath_;
+    std::optional<std::string> savedDocumentText_;
+    struct SaveConflict {
+        std::optional<std::string> diskText;
+        std::string description;
+    };
+    std::optional<SaveConflict> saveConflict_;
     std::filesystem::path heightFieldPath_;
     std::optional<TerrainHeightField> heightField_;
     float terrainCameraClearance_ = 0.0f;
@@ -163,6 +192,7 @@ private:
     bool sidecarLoaded_ = false;
     bool hasEnvironmentSettings_ = false;
     bool compositionDocument_ = false;
+    uint64_t editRevision_ = 0;
     bool dirty_ = false;
 };
 

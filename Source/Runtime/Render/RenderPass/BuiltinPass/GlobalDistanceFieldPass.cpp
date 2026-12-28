@@ -572,7 +572,7 @@ public:
     bool supportsExternalFrameOverlap() const override { return false; }
     RenderGraphSceneDependency sceneDependency() const override
     {
-        return {.source = RenderGraphSceneSource::World, .recompileOnTransform = false};
+        return {.source = RenderGraphSceneSource::World, .recompileOnTransform = false, .materialParameters = MaterialParameterUpdate::Refresh};
     }
 
     RenderPassReflection reflect(const RenderGraphCompileContext&) const override

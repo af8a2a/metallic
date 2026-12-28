@@ -1867,6 +1867,38 @@ public:
             return RHITestResult::fail("static property update did not mark graph dirty");
         }
 
+        auto incomplete = nlohmann::json::parse(json);
+        incomplete["outputs"] = nlohmann::json::array();
+        render::RenderGraph draft;
+        if (render::deserializeRenderGraphFromString(incomplete.dump(), draft, message) ||
+            !render::deserializeRenderGraphFromString(incomplete.dump(), draft, message,
+                render::RenderGraphLoadMode::Draft) ||
+            draft.validate(message) || draft.findNode("Triangle") == nullptr) {
+            return RHITestResult::fail("a draft without an output must be editable but not executable");
+        }
+        for (const nlohmann::json& patch : {
+                nlohmann::json{{"position", {{"x", 1e100}}}},
+                nlohmann::json{{"id", 0x100000001ULL}},
+                nlohmann::json{{"properties", nlohmann::json::array()}}}) {
+            auto invalid = incomplete;
+            invalid["nodes"][0].update(patch);
+            if (render::deserializeRenderGraphFromString(invalid.dump(), draft, message,
+                    render::RenderGraphLoadMode::Draft) || draft.nodes().front().uiX != 123.0f) {
+                return RHITestResult::fail("invalid node data replaced the editable draft");
+            }
+        }
+        incomplete["nodes"].push_back(incomplete["nodes"].front());
+        if (render::deserializeRenderGraphFromString(incomplete.dump(), draft, message,
+                render::RenderGraphLoadMode::Draft) || draft.nodes().size() != 1) {
+            return RHITestResult::fail("duplicate draft node replaced the open document");
+        }
+        incomplete = nlohmann::json::parse(json);
+        incomplete["outputs"] = {"Absent.color"};
+        if (render::deserializeRenderGraphFromString(incomplete.dump(), draft, message,
+                render::RenderGraphLoadMode::Draft)) {
+            return RHITestResult::fail("invalid output reference accepted in a draft");
+        }
+
         const std::string legacyJson = R"json({
             "version": 1,
             "name": "LegacyMissingEdgeIds",

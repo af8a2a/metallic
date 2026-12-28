@@ -52,6 +52,7 @@ public:
             .source = RenderGraphSceneSource::World,
             .recompileOnTransform = false,
             .requireCpuGeometry = explicitTriangles,
+            .materialParameters = MaterialParameterUpdate::Refresh,
         };
     }
     QueueType queueType() const override

@@ -7,6 +7,7 @@
  */
 
 #include "Runtime/Scene/Scene.h"
+#include "Runtime/IO/Utf8Path.h"
 #include "Runtime/Environment/WorldEnvironment.h"
 #include "Runtime/Material/MaterialAsset.h"
 #include "Runtime/Material/MaterialAssetFields.h"
@@ -149,14 +150,14 @@ public:
     explicit SceneLoadScope(std::filesystem::path filename)
         : filename_(std::move(filename))
     {
-        spdlog::info("[SceneLoad] Begin load '{}'", filename_.string());
+        spdlog::info("[SceneLoad] Begin load '{}'", io::pathUtf8(filename_));
     }
 
     ~SceneLoadScope()
     {
         spdlog::info(
             "[SceneLoad] End load '{}' status={} in {:.2f} ms",
-            filename_.string(),
+            io::pathUtf8(filename_),
             success_ ? "success" : "failed",
             sceneLoadElapsedMilliseconds(begin_));
     }
@@ -3009,23 +3010,23 @@ nlohmann::json parseGltfMetadataJson(const std::filesystem::path& filename)
     if (ext == ".gltf") {
         std::ifstream input(filename, std::ios::binary);
         if (!input) {
-            throw std::runtime_error("Cannot open glTF scene: " + filename.string());
+            throw std::runtime_error("Cannot open glTF scene: " + io::pathUtf8(filename));
         }
         return nlohmann::json::parse(input);
     }
     if (ext == ".glb") {
         std::ifstream input(filename, std::ios::binary);
         if (!input) {
-            throw std::runtime_error("Cannot open GLB scene: " + filename.string());
+            throw std::runtime_error("Cannot open GLB scene: " + io::pathUtf8(filename));
         }
         std::error_code sizeError;
         const uint64_t fileSize = std::filesystem::file_size(filename, sizeError);
         if (sizeError || fileSize < 20u) {
-            throw std::runtime_error("Invalid GLB header in " + filename.string());
+            throw std::runtime_error("Invalid GLB header in " + io::pathUtf8(filename));
         }
         uint32_t header[5]{};
         if (!input.read(reinterpret_cast<char*>(header), sizeof(header))) {
-            throw std::runtime_error("Failed to read GLB header in " + filename.string());
+            throw std::runtime_error("Failed to read GLB header in " + io::pathUtf8(filename));
         }
         constexpr uint32_t kGlbMagic = 0x46546C67u;     // "glTF"
         constexpr uint32_t kGlbVersion = 2u;
@@ -3034,11 +3035,11 @@ nlohmann::json parseGltfMetadataJson(const std::filesystem::path& filename)
             header[2] < 20u || static_cast<uint64_t>(header[2]) > fileSize ||
             header[4] != kGlbChunkJson || header[3] == 0u ||
             static_cast<uint64_t>(header[3]) > static_cast<uint64_t>(header[2]) - 20u) {
-            throw std::runtime_error("Invalid GLB JSON chunk header in " + filename.string());
+            throw std::runtime_error("Invalid GLB JSON chunk header in " + io::pathUtf8(filename));
         }
         std::string jsonBytes(header[3], '\0');
         if (!input.read(jsonBytes.data(), static_cast<std::streamsize>(header[3]))) {
-            throw std::runtime_error("Failed to read GLB JSON chunk in " + filename.string());
+            throw std::runtime_error("Failed to read GLB JSON chunk in " + io::pathUtf8(filename));
         }
         return nlohmann::json::parse(jsonBytes);
     }
@@ -3071,7 +3072,7 @@ bool loadModel(
 
     std::string error;
     std::string warning;
-    const std::string filenameString = filename.string();
+    const std::string filenameString = io::pathUtf8(filename);
     if (streamMetadata) {
         // Preserve the authored scene metadata through the normal glTF parser,
         // Only instance accessor ranges may be read. External image descriptors
@@ -3135,7 +3136,7 @@ bool loadModel(
             }
             const std::string json = metadata.dump();
             const bool ok = loader.LoadASCIIFromString(&model, &error, &warning,
-                json.data(), static_cast<unsigned int>(json.size()), filename.parent_path().string());
+                json.data(), static_cast<unsigned int>(json.size()), io::pathUtf8(filename.parent_path()));
             if (ok) {
                 for (const auto& material : metadata.value("materials", nlohmann::json::array())) {
                     loadResult.gltfMaterialDescriptions.push_back(material.dump());
@@ -3185,7 +3186,7 @@ bool loadModel(
                 json = root.dump();
             }
             ok = loader.LoadASCIIFromString(&model, &error, &warning, json.data(),
-                static_cast<unsigned int>(json.size()), filename.parent_path().string());
+                static_cast<unsigned int>(json.size()), io::pathUtf8(filename.parent_path()));
             if (ok && hasExternalImages() &&
                 (json.find("mimeType") != std::string::npos || json.find("\\u") != std::string::npos)) {
                 restoreExternalImageTypes(model, nlohmann::json::parse(json));
@@ -3434,7 +3435,7 @@ bool Scene::compose(
     composed.filename_ = resourcePath.empty() ? sources.front().path : resourcePath;
     composed.sceneName_ = resourcePath.empty()
         ? std::string("Composed Scene")
-        : resourcePath.stem().string();
+        : io::pathUtf8(resourcePath.stem());
     if (composed.sceneName_.empty()) {
         composed.sceneName_ = "Composed Scene";
     }
@@ -3596,7 +3597,7 @@ bool Scene::compose(
             source.meshes().end());
         for (RenderImage image : source.images()) {
             if (!image.uri.empty() && image.uri.rfind("data:", 0) != 0) {
-                std::filesystem::path imagePath = image.uri;
+                auto imagePath = io::pathFromUtf8(image.uri);
                 if (imagePath.is_relative()) {
                     imagePath = source.filename().parent_path() / imagePath;
                 }
@@ -3606,9 +3607,7 @@ bool Scene::compose(
                 if (imageError) {
                     absoluteImage = std::filesystem::absolute(imagePath, imageError);
                 }
-                image.uri = (imageError ? imagePath : absoluteImage)
-                                .lexically_normal()
-                                .generic_string();
+                image.uri = io::pathUtf8((imageError ? imagePath : absoluteImage).lexically_normal());
             }
             composed.images_.push_back(std::move(image));
         }
@@ -3922,7 +3921,7 @@ bool Scene::compose(
             .fraction = 1.0f,
             .completedUnits = sources.size(),
             .totalUnits = sources.size(),
-            .currentItem = composed.filename_.string(),
+            .currentItem = io::pathUtf8(composed.filename_),
         });
     }
     *this = std::move(composed);
@@ -3970,13 +3969,13 @@ bool Scene::loadUsdInternal(
             0.01f,
             0,
             1,
-            filename.string())) {
+            io::pathUtf8(filename))) {
         return cancelLoad();
     }
 
     std::error_code existsError;
     if (!std::filesystem::exists(filename, existsError)) {
-        lastLoadResult_.error = "Scene file does not exist: " + filename.string();
+        lastLoadResult_.error = "Scene file does not exist: " + io::pathUtf8(filename);
         return false;
     }
 
@@ -3998,7 +3997,7 @@ bool Scene::loadUsdInternal(
             0.10f,
             1,
             1,
-            filename.filename().string())) {
+            io::pathUtf8(filename.filename()))) {
         return cancelLoad();
     }
 
@@ -4011,7 +4010,7 @@ bool Scene::loadUsdInternal(
     });
     sceneIndex_ = 0;
     lastLoadResult_.sceneIndex = sceneIndex_;
-    sceneName_ = imported.name.empty() ? filename.stem().string() : imported.name;
+    sceneName_ = imported.name.empty() ? io::pathUtf8(filename.stem()) : imported.name;
     assetInfo_ = std::move(imported.assetInfo);
     meshes_ = std::move(imported.meshes);
     images_ = std::move(imported.images);
@@ -4222,7 +4221,7 @@ bool Scene::loadUsdInternal(
         lastLoadResult_.meshletCacheLoaded = true;
         spdlog::info(
             "[SceneLoad] Meshlet cache loaded '{}' in {:.2f} ms",
-            meshletCachePath.string(),
+            io::pathUtf8(meshletCachePath),
             sceneLoadElapsedMilliseconds(meshletCacheBegin));
         if (!reportSceneLoadProgress(
                 progressCallback,
@@ -4236,7 +4235,7 @@ bool Scene::loadUsdInternal(
     } else {
         spdlog::info(
             "[SceneLoad] Meshlet cache unavailable '{}' reason='{}' checked in {:.2f} ms",
-            meshletCachePath.string(),
+            io::pathUtf8(meshletCachePath),
             meshletCacheReason,
             sceneLoadElapsedMilliseconds(meshletCacheBegin));
         if (!meshletCacheReason.empty()) {
@@ -4279,12 +4278,12 @@ bool Scene::loadUsdInternal(
                 lastLoadResult_.meshletCacheSaved = true;
                 spdlog::info(
                     "[SceneLoad] Meshlet cache saved '{}' in {:.2f} ms",
-                    meshletCachePath.string(),
+                    io::pathUtf8(meshletCachePath),
                     sceneLoadElapsedMilliseconds(meshletSaveBegin));
             } else if (!meshletCacheReason.empty()) {
                 spdlog::warn(
                     "[SceneLoad] Meshlet cache save failed '{}' reason='{}' in {:.2f} ms",
-                    meshletCachePath.string(),
+                    io::pathUtf8(meshletCachePath),
                     meshletCacheReason,
                     sceneLoadElapsedMilliseconds(meshletSaveBegin));
                 appendWarning(lastLoadResult_.warning, "Meshlet cache save failed: " + meshletCacheReason);
@@ -4401,13 +4400,13 @@ bool Scene::loadInternal(
             0.01f,
             0,
             1,
-            filename.string())) {
+            io::pathUtf8(filename))) {
         return cancelLoad();
     }
 
     std::error_code existsError;
     if (!std::filesystem::exists(filename, existsError)) {
-        lastLoadResult_.error = "Scene file does not exist: " + filename.string();
+        lastLoadResult_.error = "Scene file does not exist: " + io::pathUtf8(filename);
         return false;
     }
 
@@ -4428,7 +4427,7 @@ bool Scene::loadInternal(
             0.10f,
             1,
             1,
-            filename.filename().string())) {
+            io::pathUtf8(filename.filename()))) {
         return cancelLoad();
     }
 
@@ -4457,7 +4456,7 @@ bool Scene::loadInternal(
     });
     sceneIndex_ = sceneIndex;
     lastLoadResult_.sceneIndex = sceneIndex;
-    sceneName_ = defaultName(model.scenes[static_cast<size_t>(sceneIndex)].name, filename.stem().string(), sceneIndex);
+    sceneName_ = defaultName(model.scenes[static_cast<size_t>(sceneIndex)].name, io::pathUtf8(filename.stem()), sceneIndex);
     assetInfo_ = SceneAssetInfo{
         .version = model.asset.version,
         .generator = model.asset.generator,
@@ -4991,7 +4990,7 @@ bool Scene::loadInternal(
             lastLoadResult_.meshletCacheLoaded = true;
             spdlog::info(
                 "[SceneLoad] Meshlet cache loaded '{}' in {:.2f} ms",
-                meshletCachePath.string(),
+                io::pathUtf8(meshletCachePath),
                 sceneLoadElapsedMilliseconds(meshletCacheBegin));
             if (!reportSceneLoadProgress(
                     progressCallback,
@@ -5005,7 +5004,7 @@ bool Scene::loadInternal(
         } else {
             spdlog::info(
                 "[SceneLoad] Meshlet cache unavailable '{}' reason='{}' checked in {:.2f} ms",
-                meshletCachePath.string(),
+                io::pathUtf8(meshletCachePath),
                 meshletCacheReason,
                 sceneLoadElapsedMilliseconds(meshletCacheBegin));
             if (!meshletCacheReason.empty()) {
@@ -5048,12 +5047,12 @@ bool Scene::loadInternal(
                     lastLoadResult_.meshletCacheSaved = true;
                     spdlog::info(
                         "[SceneLoad] Meshlet cache saved '{}' in {:.2f} ms",
-                        meshletCachePath.string(),
+                        io::pathUtf8(meshletCachePath),
                         sceneLoadElapsedMilliseconds(meshletSaveBegin));
                 } else if (!meshletCacheReason.empty()) {
                     spdlog::warn(
                         "[SceneLoad] Meshlet cache save failed '{}' reason='{}' in {:.2f} ms",
-                        meshletCachePath.string(),
+                        io::pathUtf8(meshletCachePath),
                         meshletCacheReason,
                         sceneLoadElapsedMilliseconds(meshletSaveBegin));
                     appendWarning(lastLoadResult_.warning, "Meshlet cache save failed: " + meshletCacheReason);
@@ -5185,7 +5184,7 @@ bool Scene::finalizeDeferredMeshlets()
                 spdlog::info(
                     "[SceneLoad] Meshlet cache for source '{}' saved '{}' in {:.2f} ms",
                     target.sourceId,
-                    target.cachePath.string(),
+                    io::pathUtf8(target.cachePath),
                     sceneLoadElapsedMilliseconds(saveBegin));
             } else {
                 allCachesSaved = false;
@@ -5209,7 +5208,7 @@ bool Scene::finalizeDeferredMeshlets()
             lastLoadResult_.meshletCacheSaved = true;
             spdlog::info(
                 "[SceneLoad] Meshlet cache saved '{}' in {:.2f} ms",
-                lastLoadResult_.meshletCachePath.string(),
+                io::pathUtf8(lastLoadResult_.meshletCachePath),
                 sceneLoadElapsedMilliseconds(saveBegin));
         } else if (!cacheReason.empty()) {
             appendWarning(lastLoadResult_.warning, "Meshlet cache save failed: " + cacheReason);
@@ -5306,6 +5305,24 @@ int32_t Scene::materialIndexForSource(std::string_view sourceId, int32_t sourceM
         }
     }
     return kInvalidSceneIndex;
+}
+
+static bool sameMaterialProgram(const RenderMaterial& lhs, const RenderMaterial& rhs)
+{
+    // The raster buckets and compiled shading classes already exist. Factors,
+    // value slots and culling select among them at execution. Changing the
+    // coverage mode also changes texture pinning and the ray traversal contract.
+    return lhs.rtxcrHair == rhs.rtxcrHair && lhs.rtxcrHairFarField == rhs.rtxcrHairFarField &&
+        lhs.alphaMode == rhs.alphaMode && lhs.unlit == rhs.unlit &&
+        lhs.featurePolicies == rhs.featurePolicies && lhs.valueProgram == rhs.valueProgram &&
+        lhs.customTextures == rhs.customTextures;
+}
+
+void Scene::advanceMaterialRevision(bool parametersOnly)
+{
+    ++materialRevision_;
+    if (materialRevision_ == 0) { ++materialRevision_; }
+    if (!parametersOnly) { lastMaterialProgramRevision_ = materialRevision_; }
 }
 
 bool materialPropertiesEqual(const RenderMaterial& lhs, const RenderMaterial& rhs)
@@ -5412,8 +5429,8 @@ bool Scene::setMaterialProperties(int32_t materialIndex, const RenderMaterial& p
         }
     }
     RenderMaterial& current = materials_[static_cast<size_t>(materialIndex)];
-    const bool sameCustomTextures = current.customTextures == properties.customTextures;
-    if (materialPropertiesEqual(current, properties) && sameCustomTextures) { return false; }
+    if (materialPropertiesEqual(current, properties) && current.customTextures == properties.customTextures) { return false; }
+    const bool parametersOnly = sameMaterialProgram(current, properties);
     bool changedCustomTextureBindings = false;
     for (size_t i = 0; i < current.customTextures.size(); ++i) {
         changedCustomTextureBindings |= current.customTextures[i].textureIndex != properties.customTextures[i].textureIndex;
@@ -5456,8 +5473,7 @@ bool Scene::setMaterialProperties(int32_t materialIndex, const RenderMaterial& p
     current.attenuationColor = properties.attenuationColor;
     current.diffuseTransmissionFactor = properties.diffuseTransmissionFactor;
     current.diffuseTransmissionColor = properties.diffuseTransmissionColor;
-    ++materialRevision_;
-    if (materialRevision_ == 0) { ++materialRevision_; }
+    advanceMaterialRevision(parametersOnly);
     if (changedCustomTextureBindings) { resourceIdentity_ = nextSceneResourceIdentity(); }
     return true;
 }
@@ -5473,7 +5489,7 @@ struct PendingSceneTextures {
     {
         std::error_code error;
         if (!std::filesystem::is_regular_file(path, error)) { return kInvalidSceneIndex; }
-        const auto text = path.generic_string();
+        const auto text = io::pathUtf8(path);
         for (size_t index = 0; index < scene.textures().size(); ++index) {
             const auto image = scene.textures()[index].imageIndex;
             if (image >= 0 && size_t(image) < scene.images().size() && scene.images()[image].uri == text) {
@@ -5486,7 +5502,7 @@ struct PendingSceneTextures {
         if (scene.textures().size() + textures.size() >= INT32_MAX ||
             scene.images().size() + images.size() >= INT32_MAX) { return kInvalidSceneIndex; }
         const auto imageIndex = static_cast<int32_t>(scene.images().size() + images.size());
-        images.push_back({.name = path.filename().string(), .uri = text});
+        images.push_back({.name = io::pathUtf8(path.filename()), .uri = text});
         textures.push_back({.name = std::string(name), .imageIndex = imageIndex});
         return static_cast<int32_t>(scene.textures().size() + textures.size() - 1);
     }
@@ -5524,7 +5540,7 @@ bool Scene::setDecal(RenderDecal decal, const std::filesystem::path& baseColorFi
         std::error_code error;
         auto path = std::filesystem::absolute(file, error).lexically_normal();
         if (error) { return false; }
-        index = pending.resolve(*this, path, path.filename().string());
+        index = pending.resolve(*this, path, io::pathUtf8(path.filename()));
         return index != kInvalidSceneIndex;
     };
     if (!resolve(baseColorFile, decal.baseColorTexture) || !resolve(roughnessFile, decal.roughnessTexture)) {
@@ -5817,17 +5833,16 @@ bool Scene::applyMaterialInstance(int32_t materialIndex, const material::Resolve
         changedTextures |= terrainTextureIndices(previousTerrain) != nextIndices;
     }
     pending.publish(images_, textures_);
-    bool changed = changedTerrain || !materialPropertiesEqual(materials_[materialIndex], candidate);
+    bool changedBindings = changedTerrain || materials_[materialIndex].customTextures != candidate.customTextures;
     for (const auto& [name, member] : material::detail::kTextures) {
         const auto& a = materials_[materialIndex].*member;
         const auto& b = candidate.*member;
-        changed |= a.textureIndex != b.textureIndex || a.texCoord != b.texCoord || a.uvTransform != b.uvTransform || a.colorMetadata != b.colorMetadata;
+        changedBindings |= a != b;
     }
-    changed |= materials_[materialIndex].customTextures != candidate.customTextures;
-    if (changed) {
+    if (changedBindings || !materialPropertiesEqual(materials_[materialIndex], candidate)) {
+        const bool parametersOnly = !changedBindings && sameMaterialProgram(materials_[materialIndex], candidate);
         materials_[materialIndex] = std::move(candidate);
-        ++materialRevision_;
-        if (materialRevision_ == 0) { ++materialRevision_; }
+        advanceMaterialRevision(parametersOnly);
     }
     if (changedTextures) { resourceIdentity_ = nextSceneResourceIdentity(); }
     stats_.textureCount = textures_.size();
@@ -6306,6 +6321,7 @@ void Scene::clearParsedData()
     sourceRenderNodeRanges_.clear();
     sourceMaterialRanges_.clear();
     materialRevision_ = 0;
+    lastMaterialProgramRevision_ = 0;
     deferredMeshletCacheTargets_.clear();
     deferredMeshletBuildMask_.clear();
     deferredMeshletBuild_ = false;

@@ -100,10 +100,14 @@ Result<> readMetadata(BufferHandle buffer, T& value)
 
 class VolumetricFogPass final : public ComputePass {
 public:
+    // The self-submitting graph orders private fog history through the previous
+    // graph's GPU completion. Caller-owned recording does not guarantee that ordering.
+    bool supportsFrameOverlap() const override { return true; }
+    bool supportsExternalFrameOverlap() const override { return false; }
     RenderGraphSceneDependency sceneDependency() const override
     {
         return {.source = RenderGraphSceneSource::Input, .inputs = {"depth", "rasterInfo", "accelerationStructure"},
-            .recompileOnTransform = false};
+            .recompileOnTransform = false, .materialParameters = MaterialParameterUpdate::Refresh};
     }
     std::span<const RenderSubsystemId> requiredSubsystems() const override
     {
@@ -411,7 +415,7 @@ Result<> VolumetricFogPass::execute(RenderGraphExecutionContext& context)
         p.currentDepth = writer.sampledImageHandle(currentDepth.view());
         p.currentDepthOut = writer.storageImageHandle(currentDepth.view());
     }
-    std::vector<StageUse> shadowUses{{"shadow", Access::TextureStorageWrite}};
+    std::vector<StageUse> shadowUses{{"depth", Access::TextureSampleRead}, {"shadow", Access::TextureStorageWrite}};
     if (conservative) { shadowUses.push_back({"conservativeDepth", Access::TextureSampleRead}); }
     if (rayTraced) {
         auto shadow = context.outputTexture("shadow");
@@ -580,10 +584,11 @@ Result<> VolumetricFogPass::execute(RenderGraphExecutionContext& context)
 
 class VolumetricFogCompositePass final : public ComputePass {
 public:
+    bool supportsFrameOverlap() const override { return true; }
     RenderGraphSceneDependency sceneDependency() const override
     {
         return {.source = RenderGraphSceneSource::Input, .inputs = {"integrated", "view"},
-            .recompileOnTransform = false};
+            .recompileOnTransform = false, .materialParameters = MaterialParameterUpdate::Refresh};
     }
     RenderPassReflection reflect(const RenderGraphCompileContext&) const override
     {

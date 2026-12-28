@@ -58,6 +58,13 @@ void htmlReportProtocol()
     EXPECT_EQ(html.find(attack), std::string::npos);
     EXPECT_NE(html.find("\\u003c/script\\u003e"), std::string::npos);
     EXPECT_EQ(html.find("fetch("), std::string::npos);
+    EXPECT_NE(html.find("el('article','card"), std::string::npos);
+    EXPECT_NE(html.find("el('h2','case-name'"), std::string::npos);
+    EXPECT_NE(html.find("el('button','card-trigger'"), std::string::npos);
+    EXPECT_EQ(html.find("el('button','card "), std::string::npos);
+    EXPECT_EQ(html.find("el('button','card'"), std::string::npos);
+    EXPECT_EQ(html.find("el('h3','case-name'"), std::string::npos);
+    EXPECT_EQ(html.find("card.setAttribute('aria-label'"), std::string::npos);
     const auto data = embedded(root / "report.html");
     EXPECT_TRUE(data.at("complete").get<bool>());
     ASSERT_EQ(data.at("cases").size(), 7);

@@ -1,3 +1,4 @@
+#include "Runtime/IO/Utf8Path.h"
 #include "Editor/EditorApplication.h"
 
 #include "Runtime/Render/Core/ShellFurParameters.h"
@@ -191,11 +192,11 @@ std::string displayInspectorTexturePath(
     std::error_code ec;
     if (!baseDir.empty() && storedPath.is_absolute()) {
         const std::filesystem::path rel = std::filesystem::relative(storedPath, baseDir, ec);
-        if (!ec && !rel.empty() && !rel.string().starts_with("..")) {
-            return rel.generic_string();
+        if (!ec && !rel.empty() && !io::pathUtf8(rel).starts_with("..")) {
+            return io::pathUtf8(rel);
         }
     }
-    return storedPath.generic_string();
+    return io::pathUtf8(storedPath);
 }
 
 bool furTexturePathExists(const scene::SceneDocument& scene, const std::filesystem::path& path)
@@ -555,7 +556,7 @@ bool EditorApplication::drawShellFurInspector(scene::ShellFurInstance fur)
     ImGui::Text("Shell Fur: %s (ID %u)", title.c_str(), fur.id);
     if (!scene_.documentPath().empty()) {
         ImGui::TextDisabled("Document: %s%s",
-            scene_.documentPath().filename().string().c_str(),
+            io::pathUtf8(scene_.documentPath().filename()).c_str(),
             scene_.dirty() ? " *" : "");
     }
 
@@ -715,12 +716,12 @@ bool EditorApplication::drawShellFurInspector(scene::ShellFurInstance fur)
             if (inputStdString("##Path", pathStr, 512, ImGuiInputTextFlags_EnterReturnsTrue)) {
                 const std::filesystem::path resolved = pathStr.empty()
                     ? std::filesystem::path{}
-                    : resolveInspectorTexturePath(scene_, std::filesystem::path(pathStr));
+                    : resolveInspectorTexturePath(scene_, io::pathFromUtf8(pathStr));
                 if (resolved.empty() || furTexturePathExists(scene_, resolved)) {
                     texPath = resolved;
                     edited = true;
                 } else {
-                    sceneStatus_ = "Shell-Fur texture not found: " + resolved.string();
+                    sceneStatus_ = "Shell-Fur texture not found: " + io::pathUtf8(resolved);
                 }
             }
             ImGui::SameLine();
@@ -741,7 +742,7 @@ bool EditorApplication::drawShellFurInspector(scene::ShellFurInstance fur)
 
             if (!texPath.empty() && !furTexturePathExists(scene_, texPath)) {
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.35f, 1.0f));
-                ImGui::TextWrapped("Missing file: %s", texPath.generic_string().c_str());
+                ImGui::TextWrapped("Missing file: %s", io::pathUtf8(texPath).c_str());
                 ImGui::PopStyleColor();
             }
             ImGui::PopID();

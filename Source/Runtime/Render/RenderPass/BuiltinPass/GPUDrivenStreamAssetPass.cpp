@@ -1,3 +1,4 @@
+#include "Runtime/IO/Utf8Path.h"
 #include "Runtime/Render/Streamer/UploadStreamer.h"
 #include "StreamLODSettings.h"
 #include "Runtime/Render/Core/RenderFrameContext.h"
@@ -39,7 +40,7 @@ std::filesystem::path pathFromProperties(
     const std::filesystem::path& fallback)
 {
     if (props.contains(key) && props[key].is_string()) {
-        std::filesystem::path path = props[key].get<std::string>();
+        auto path = io::pathFromUtf8(props[key].get_ref<const std::string&>());
         if (path.is_relative()) {
             path = std::filesystem::path(PROJECT_SOURCE_DIR) / path;
         }
@@ -275,7 +276,7 @@ public:
 
     RenderGraphSceneDependency sceneDependency() const override
     {
-        return {RenderGraphSceneSource::World};
+        return {.source = RenderGraphSceneSource::World, .materialParameters = MaterialParameterUpdate::Refresh};
     }
 
     ~GPUDrivenStreamAssetPass() override

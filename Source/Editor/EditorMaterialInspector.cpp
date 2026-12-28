@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <exception>
 #include <string>
 
 namespace metallic {
@@ -42,8 +43,7 @@ std::vector<int32_t> EditorApplication::selectedMaterialIndices() const
 
 void EditorApplication::notifySceneMaterialsChanged(bool invalidateAccelerationStructure)
 {
-    renderWorld_.notifySceneChanged(
-        render::RenderChangeBits::Material | render::RenderChangeBits::InvalidateTemporalHistory);
+    renderWorld_.notifySceneMaterialsChanged();
     historyResources_.invalidateAll();
     historyFrameIndex_ = 0;
     if (graphExecutor_ == nullptr || !graphExecutor_->compiled()) { viewportPreviewValid_ = false; }
@@ -57,6 +57,31 @@ void EditorApplication::drawSelectedMaterialInspector()
     const auto materials = selectedMaterialIndices();
     for (const int32_t index : materials) { drawMaterialInspector(index); }
     if (!materials.empty()) { ImGui::Separator(); }
+}
+
+const EditorApplication::MaterialProgramControls& EditorApplication::materialProgramControls(
+    int32_t materialIndex, const std::string& source)
+{
+    static const MaterialProgramControls legacy;
+    if (source.empty()) { return legacy; }
+    // Instance values change during every drag. Only the program text changes
+    // the live slots and the surface inputs supported by MaterialValueProgramSet.
+    auto& controls = inspectorPrograms_[materialIndex];
+    if (controls.source != source) {
+        controls = {.source = source};
+        try {
+            const auto ir = render::MaterialValueIR::parse(source);
+            controls.parameterMask = ir.usage().parameterMask;
+            // A coverage-only program leaves the standard surface unchanged.
+            if (ir.outputs().size() > ir.outputs().count("coverage")) {
+                controls.supportsTransmission = !ir.closure() && ir.outputs().contains("attenuationColor");
+                controls.supportsDiffuseTransmission = false;
+            }
+        } catch (const std::exception& e) {
+            controls.error = e.what();
+        }
+    }
+    return controls;
 }
 
 void EditorApplication::drawMaterialInspector(int32_t materialIndex)
@@ -113,7 +138,9 @@ void EditorApplication::drawMaterialInspector(int32_t materialIndex)
         trackEdit();
     };
 
-    ImGui::BeginDisabled(transformEditing || componentEditing);
+    const auto& program = materialProgramControls(materialIndex, edited.valueProgram);
+    if (!program.error.empty()) { ImGui::TextWrapped("%s", program.error.c_str()); }
+    ImGui::BeginDisabled(transformEditing || componentEditing || !program.error.empty());
     // Keyboard input previews immediately, just like dragging. Applying values
     // before focus leaves also preserves transaction order between materials.
     ImGui::PushItemFlag(ImGuiItemFlags_LiveEditOnInputScalar, true);
@@ -121,10 +148,6 @@ void EditorApplication::drawMaterialInspector(int32_t materialIndex)
     ImGui::TextDisabled("Authored colors: linear Rec.709 (converted on upload)");
     if (!edited.valueProgram.empty() && ImGui::CollapsingHeader("Material program parameters", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::TextWrapped("Graph outputs override their corresponding legacy factors. Edit instance slots below; texture nodes read assigned resources.");
-        uint32_t activeParameterMask = 0;
-        try {
-            activeParameterMask = render::MaterialValueIR::parse(edited.valueProgram).usage().parameterMask;
-        } catch (...) {}
         std::array<const scene::RenderMaterialValueParameterDesc*, scene::kMaterialValueParameterSlots> metaBySlot{};
         for (const auto& entry : edited.valueParameterMetadata) {
             if (entry.slot < scene::kMaterialValueParameterSlots) { metaBySlot[entry.slot] = &entry; }
@@ -132,7 +155,7 @@ void EditorApplication::drawMaterialInspector(int32_t materialIndex)
         bool anyNamedOrActive = false;
         for (uint32_t slot = 0; slot < scene::kMaterialValueParameterSlots; ++slot) {
             const auto* meta = metaBySlot[slot];
-            if (meta == nullptr && (activeParameterMask & (1u << slot)) == 0) { continue; }
+            if (meta == nullptr && (program.parameterMask & (1u << slot)) == 0) { continue; }
             anyNamedOrActive = true;
             ImGui::PushID(static_cast<int>(slot));
             const std::string label = (meta != nullptr && !meta->name.empty())
@@ -236,13 +259,23 @@ void EditorApplication::drawMaterialInspector(int32_t materialIndex)
         }
     }
     if (ImGui::CollapsingHeader("Transmission and volume")) {
+        ImGui::BeginDisabled(!program.supportsTransmission);
         scalar("Transmission", edited.transmissionFactor, 0.0f, 1.0f);
+        ImGui::EndDisabled();
+        if (!program.supportsTransmission) {
+            ImGui::TextDisabled("Transmission requires an OpenPBR attenuationColor output.");
+        }
         scalar("IOR", edited.ior, 1.0f, 10.0f);
         scalar("Thickness", edited.thicknessFactor, 0.0f, 1000000.0f);
         scalar("Attenuation distance", edited.attenuationDistance, 0.0f, 1000000.0f);
         ImGui::TextDisabled("Distance 0 disables volume attenuation.");
         color("Attenuation color", edited.attenuationColor);
+        ImGui::BeginDisabled(!program.supportsDiffuseTransmission);
         scalar("Diffuse transmission", edited.diffuseTransmissionFactor, 0.0f, 1.0f);
+        ImGui::EndDisabled();
+        if (!program.supportsDiffuseTransmission) {
+            ImGui::TextDisabled("Surface programs do not support diffuse transmission.");
+        }
         color("Diffuse tint", edited.diffuseTransmissionColor);
     }
     ImGui::PopItemWidth();

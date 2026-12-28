@@ -1,14 +1,11 @@
 #include "Editor/EditorMaterialGraph.h"
-#include "Editor/EditorApplication.h"
+#include "Editor/EditorApplicationInternal.h"
+#include "Runtime/IO/DocumentFile.h"
 #include "Runtime/Render/Material/MaterialValueProgram.h"
-#include "imgui.h"
+#include "imgui_internal.h"
 #include "imnodes.h"
 #include <algorithm>
-#include <fstream>
 #include <cmath>
-#ifdef _WIN32
-#include <windows.h>
-#endif
 
 namespace metallic {
 namespace {
@@ -64,18 +61,10 @@ void combo(const char* label, Json& value, std::initializer_list<const char*> op
 }
 void writeFile(const std::filesystem::path& path, const std::string& contents)
 {
-    if (!path.parent_path().empty()) { std::filesystem::create_directories(path.parent_path()); }
-    auto temporary = path; temporary += ".tmp";
-    std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
-    file << contents; file.close();
-    if (!file) { throw std::runtime_error("Cannot write " + path.string()); }
-#ifdef _WIN32
-    if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        throw std::runtime_error("Cannot replace " + path.string());
+    std::string error;
+    if (io::writeDocument(path, contents, error) != io::DocumentWrite::Saved) {
+        throw std::runtime_error(error);
     }
-#else
-    std::filesystem::rename(temporary, path);
-#endif
 }
 } // namespace
 
@@ -129,7 +118,7 @@ bool EditorApplication::applyMaterialGraphBatch(std::span<const int32_t> materia
         }
         pushSceneEditCommand(scene::kNullSceneEntity, scene_.sceneGraph().lifetimeRevision(),
             beforeEntries.front(), afterEntries.front());
-        sceneStatus_ = "Applied Material Graph to " + beforeEntries.front().properties.name + ". Ctrl+Z to undo; Ctrl+S to save scene.";
+        sceneStatus_ = "Applied Material Graph to " + beforeEntries.front().properties.name + ". Use Undo Scene Edit or Save Scene in the main menu.";
         return true;
     }
     if (!applySceneEditValue(scene::kNullSceneEntity, MaterialBatchEditValue{afterEntries})) {
@@ -139,12 +128,13 @@ bool EditorApplication::applyMaterialGraphBatch(std::span<const int32_t> materia
     pushSceneEditCommand(scene::kNullSceneEntity, scene_.sceneGraph().lifetimeRevision(),
         MaterialBatchEditValue{beforeEntries}, MaterialBatchEditValue{afterEntries});
     sceneStatus_ = "Applied Material Graph to " + std::to_string(uniqueIndices.size()) +
-        " materials. Ctrl+Z to undo all atomically; Ctrl+S to save scene.";
+        " materials. Use Undo Scene Edit for the batch or Save Scene to persist it.";
     return true;
 }
 
 void EditorApplication::drawMaterialGraphEditor()
 {
+    if (!materialGraphEditor_.open) { return; }
     const auto selected = selectedMaterialIndices();
     std::string targetLabel;
     const char* name = nullptr;
@@ -162,6 +152,29 @@ void EditorApplication::drawMaterialGraphEditor()
         applyMaterialGraphBatch(selected, materialGraphEditor_.compiled());
         materialGraphEditor_.setStatus(sceneStatus_);
     }
+    auto& editor = materialGraphEditor_;
+    using Request = EditorMaterialGraph::Request;
+    const auto request = std::exchange(editor.request_, Request::None);
+    if (!editor.open) {
+        editor.open = true;
+        if (!documentPromptOpen()) { requestPendingSceneAction(PendingSceneAction::CloseMaterial); }
+        return;
+    }
+    if (documentPromptOpen()) { return; }
+    switch (request) {
+    case Request::LoadGraph:
+        requestPendingSceneAction(PendingSceneAction::LoadMaterialGraph, editor.targetPath(false, true));
+        break;
+    case Request::LoadSource:
+        requestPendingSceneAction(PendingSceneAction::LoadMaterialSource, editor.targetPath(true, true));
+        break;
+    case Request::LoadMaterial:
+        requestPendingSceneAction(PendingSceneAction::LoadFromMaterial, {}, std::string(targetGraphSource));
+        break;
+    case Request::SaveGraph: saveDocument(Document::MaterialGraph, true); break;
+    case Request::SaveSource: saveDocument(Document::MaterialSource, true); break;
+    case Request::None: break;
+    }
 }
 
 void EditorMaterialGraph::shutdown()
@@ -171,7 +184,10 @@ void EditorMaterialGraph::shutdown()
 
 void EditorMaterialGraph::replaceGraph(Json graph)
 {
-    graph_ = std::move(graph); restorePositions_ = true; selected_ = 0; editStart_.reset();
+    graph_ = std::move(graph);
+    graphHistory_.record(graph_);
+    restorePositions_ = true;
+    selected_ = 0;
 }
 
 bool EditorMaterialGraph::compile()
@@ -188,10 +204,12 @@ bool EditorMaterialGraph::compile()
     return valid;
 }
 
-bool EditorMaterialGraph::loadFromJson(const Json& inputGraph, std::string_view label)
+namespace {
+constexpr size_t kGraphBytes = 256 * 1024;
+
+bool validateGraphDocument(Json& graph, std::string& message)
 {
     try {
-        auto graph = inputGraph;
         // Allow incomplete links during authoring, but validate the editor's structural data.
         if (!graph.is_object() || graph.at("type") != "Metallic.MaterialGraph" || graph.at("version") != 1 ||
             !graph.at("nodes").is_array() || !graph.at("output").is_number_integer()) {
@@ -214,11 +232,15 @@ bool EditorMaterialGraph::loadFromJson(const Json& inputGraph, std::string_view 
         };
         std::vector<int> ids;
         for (auto& node : graph["nodes"]) {
-            const int id = node.at("id").get<int>();
-            if (id <= 0 || id > 100000 || std::find(ids.begin(),ids.end(),id) != ids.end()) { throw std::runtime_error("Invalid node ID"); }
+            const auto& rawId = node.at("id");
+            if (!rawId.is_number_integer() || rawId.get<uint64_t>() > 100000) { throw std::runtime_error("Invalid node ID"); }
+            const int id = rawId.get<int>();
+            if (id == 0 || std::find(ids.begin(), ids.end(), id) != ids.end()) { throw std::runtime_error("Invalid node ID"); }
             ids.push_back(id);
             auto prototype = material::makeMaterialGraphNode(node.at("kind").get<std::string>(), id);
-            if (!node.at("inputs").is_object() || node.at("position").size() != 2) { throw std::runtime_error("Invalid node properties"); }
+            if (!node.at("inputs").is_object() || !node.at("position").is_array() || node.at("position").size() != 2) {
+                throw std::runtime_error("Invalid node properties");
+            }
             for (const auto& coordinate : node["position"]) {
                 if (!coordinate.is_number() || !std::isfinite(coordinate.get<float>())) { throw std::runtime_error("Invalid position"); }
             }
@@ -295,24 +317,163 @@ bool EditorMaterialGraph::loadFromJson(const Json& inputGraph, std::string_view 
             if (node["kind"] == "Constant") { validateValue(node["value"]); }
             if (node["kind"] == "Parameter") { validateValue(node["default"]); }
         }
-        undo_.push_back(graph_); redo_.clear(); replaceGraph(std::move(graph)); dirty_ = false;
-        status_ = "Loaded " + std::string(label); return true;
-    } catch (const std::exception& error) { status_ = error.what(); return false; }
+        return true;
+    } catch (const std::exception& error) { message = error.what(); return false; }
+}
+
+bool readMaterialFile(const std::filesystem::path& path, size_t limit, io::DocumentText& bytes, std::string& status)
+{
+    std::error_code ec;
+    if (std::filesystem::file_size(path, ec) > limit || ec) {
+        status = (ec ? "Cannot read " : "File too large: ") + io::pathUtf8(path);
+        return false;
+    }
+    if (!io::readDocument(path, bytes, status)) { return false; }
+    if (!bytes || bytes->size() > limit) {
+        status = "File disappeared or exceeded the size limit: " + io::pathUtf8(path);
+        return false;
+    }
+    return true;
+}
+} // namespace
+
+bool EditorMaterialGraph::loadFromJson(const Json& inputGraph, std::string_view label)
+{
+    auto graph = inputGraph;
+    if (!validateGraphDocument(graph, status_)) { return false; }
+    graph_ = std::move(graph);
+    graphHistory_.reset(graph_);
+    graphFile_ = {};
+    restorePositions_ = true;
+    selected_ = 0;
+    status_ = "Loaded " + std::string(label);
+    return true;
+}
+
+bool EditorMaterialGraph::serializeGraph(std::string& bytes, std::string& error) const
+{
+    auto graph = graph_;
+    if (!validateGraphDocument(graph, error)) { return false; }
+    bytes = graph.dump(2);
+    if (bytes.size() > kGraphBytes) { error = "Graph exceeds 256 KiB."; return false; }
+    return true;
 }
 
 bool EditorMaterialGraph::load(const std::filesystem::path& path)
 {
     try {
-        std::ifstream file(path, std::ios::binary);
-        if (!file || std::filesystem::file_size(path) > 262144) { throw std::runtime_error("Cannot read graph (256 KiB limit)"); }
-        return loadFromJson(Json::parse(file), path.string());
+        const auto target = std::filesystem::absolute(path).lexically_normal();
+        io::DocumentText bytes;
+        if (!readMaterialFile(target, kGraphBytes, bytes, status_) ||
+            !loadFromJson(Json::parse(*bytes), io::pathUtf8(path))) { return false; }
+        graphFile_ = {target, std::move(bytes)};
+        path_ = io::pathUtf8(path);
+        return true;
     } catch (const std::exception& error) { status_ = error.what(); return false; }
+}
+
+bool EditorMaterialGraph::setSource(const std::string& source)
+{
+    if (source.size() >= source_.size() || source.find('\0') != std::string::npos) {
+        status_ = "SDK text must contain at most 16 KiB and no embedded NUL.";
+        return false;
+    }
+    // Validate UTF-8 with the JSON encoder before changing the live text buffer.
+    try { (void)Json(source).dump(); }
+    catch (const Json::exception& error) { status_ = error.what(); return false; }
+    sourceHistory_.reset(source);
+    restore(true);
+    return true;
+}
+
+bool EditorMaterialGraph::loadSource(const std::filesystem::path& path)
+{
+    io::DocumentText bytes;
+    std::error_code ec;
+    const auto target = std::filesystem::absolute(path, ec).lexically_normal();
+    if (ec) { status_ = "Cannot resolve SDK path: " + io::pathUtf8(path); return false; }
+    if (!readMaterialFile(target, source_.size() - 1, bytes, status_) || !setSource(*bytes)) { return false; }
+    sourceFile_ = {target, std::move(bytes)};
+    sourcePath_ = io::pathUtf8(path);
+    status_ = "Loaded " + sourcePath_;
+    return true;
+}
+
+std::filesystem::path EditorMaterialGraph::targetPath(bool source, bool useInput) const
+{
+    const auto& file = source ? sourceFile_ : graphFile_;
+    if (!useInput && !file.path.empty()) { return file.path; }
+    if (source && !sourcePath_.empty()) { return io::pathFromUtf8(sourcePath_); }
+    auto path = io::pathFromUtf8(path_);
+    if (source && !path.empty()) { path.replace_extension(".material.slang"); }
+    return path;
 }
 
 bool EditorMaterialGraph::save(const std::filesystem::path& path)
 {
-    try { writeFile(path, graph_.dump(2)); dirty_ = false; status_ = "Saved " + path.string(); return true; }
-    catch (const std::exception& error) { status_ = error.what(); return false; }
+    return saveFile(path, false);
+}
+
+bool EditorMaterialGraph::saveFile(const std::filesystem::path& path, bool source, bool exporting)
+{
+    try {
+        const auto name = io::pathUtf8(path);
+        const char* suffix = source ? ".material.slang" : ".materialgraph";
+        if (!name.ends_with(suffix)) {
+            status_ = std::string("Choose a filename ending in ") + suffix;
+            return false;
+        }
+        auto& file = source ? sourceFile_ : graphFile_;
+        std::string bytes;
+        if (source) { bytes = sourceHistory_.current(); }
+        else if (!serializeGraph(bytes, status_)) { return false; }
+        const auto target = std::filesystem::absolute(path).lexically_normal();
+        const io::DocumentText createOnly;
+        const auto& expected = target == file.path ? file.version : createOnly;
+        io::DocumentText disk;
+        const auto result = io::writeDocument(target, bytes, status_, &expected, &disk);
+        if (result != io::DocumentWrite::Saved &&
+            !(result == io::DocumentWrite::Conflict && disk && *disk == bytes)) { return false; }
+        if (exporting && target != file.path) { return true; }
+        file = {target, std::move(bytes)};
+        if (source) {
+            sourcePath_ = name;
+            sourceHistory_.markSaved();
+        } else {
+            path_ = name;
+            graphHistory_.markSaved();
+        }
+        status_ = "Saved " + name;
+        return true;
+    } catch (const std::exception& error) { status_ = error.what(); return false; }
+}
+
+void EditorMaterialGraph::restore(bool source)
+{
+    if (source) {
+        const auto& text = sourceHistory_.current();
+        std::copy(text.begin(), text.end(), source_.begin());
+        source_[text.size()] = 0;
+        if (sourceInputId_ && ImGui::GetCurrentContext()) {
+            if (auto* state = ImGui::GetInputTextState(sourceInputId_)) { state->ReloadUserBufAndKeepSelection(); }
+        }
+    } else {
+        graph_ = graphHistory_.current();
+        restorePositions_ = true;
+        selected_ = 0;
+    }
+}
+
+void EditorMaterialGraph::discard(bool source)
+{
+    if (source) { sourceHistory_.reset(sourceHistory_.saved()); }
+    else { graphHistory_.reset(graphHistory_.saved()); }
+    restore(source);
+}
+
+void EditorMaterialGraph::step(bool source, bool redo)
+{
+    if (source ? sourceHistory_.step(redo) : graphHistory_.step(redo)) { restore(source); }
 }
 
 bool EditorMaterialGraph::exportAssets(const std::filesystem::path& definitionPath)
@@ -320,14 +481,18 @@ bool EditorMaterialGraph::exportAssets(const std::filesystem::path& definitionPa
     if (!compile()) { return false; }
     try {
         material::MaterialInstance instance;
-        instance.definition = "asset://" + definitionPath.filename().generic_string();
+        instance.definition = "asset://" + io::pathUtf8(definitionPath.filename());
         auto instancePath = definitionPath; instancePath.replace_extension(".material");
         auto reflectionPath = definitionPath; reflectionPath.replace_extension(".reflection.json");
         writeFile(definitionPath, material::serializeMaterialDefinition(compiled_.definition));
         writeFile(instancePath, material::serializeMaterialInstance(instance));
         writeFile(reflectionPath, compiled_.reflection.dump(2));
-        if (textMode_) { auto sourcePath = definitionPath; sourcePath.replace_extension(".material.slang"); writeFile(sourcePath,source_.data()); }
-        status_ = "Exported definition, instance and reflection: " + definitionPath.string(); return true;
+        if (textMode_) {
+            auto sourcePath = definitionPath;
+            sourcePath.replace_extension(".material.slang");
+            if (!saveFile(sourcePath, true, true)) { return false; }
+        }
+        status_ = "Exported definition, instance and reflection: " + io::pathUtf8(definitionPath); return true;
     } catch (const std::exception& error) { status_ = error.what(); return false; }
 }
 
@@ -576,7 +741,8 @@ void EditorMaterialGraph::canvas()
     if (count > 0) { std::vector<int> selection(count); ImNodes::GetSelectedNodes(selection.data()); selected_ = selection.front(); }
     for (auto& node : graph_["nodes"]) {
         const auto position = ImNodes::GetNodeGridSpacePos(node["id"].get<int>());
-        node["position"] = {position.x,position.y};
+        auto& stored = node["position"];
+        if (stored[0] != position.x || stored[1] != position.y) { stored = {position.x, position.y}; }
     }
     restorePositions_ = false;
     ImNodes::SetCurrentContext(previous);
@@ -586,28 +752,22 @@ bool EditorMaterialGraph::draw(const char* targetName, std::string_view targetGr
 {
     if (!open) { return false; }
     ImGui::SetNextWindowSize({1120,700}, ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Material Graph", &open)) { ImGui::End(); return false; }
+    const bool unsaved = graphHistory_.dirty() || sourceHistory_.dirty();
+    if (!ImGui::Begin("Material Graph", &open, unsaved ? ImGuiWindowFlags_UnsavedDocument : 0)) {
+        ImGui::End();
+        return false;
+    }
     bool apply = false;
-    ImGui::InputText("Graph path", path_.data(),path_.size());
-    if (ImGui::Button("Save graph")) { save(path_.data()); }
+    editor_app_detail::inputUtf8Text("Graph path", path_);
+    if (ImGui::Button("Save graph")) { request_ = Request::SaveGraph; }
     ImGui::SameLine();
-    if (ImGui::Button("Load graph")) { if (dirty_) { ImGui::OpenPopup("Replace unsaved graph?"); } else { load(path_.data()); } }
+    if (ImGui::Button("Load graph")) { request_ = Request::LoadGraph; }
     ImGui::SameLine();
     ImGui::BeginDisabled(targetGraphSource.empty());
-    if (ImGui::Button("Load from material")) {
-        try {
-            loadFromJson(Json::parse(targetGraphSource), targetName ? targetName : "selected material");
-        } catch (const std::exception& err) { status_ = err.what(); }
-    }
+    if (ImGui::Button("Load from material")) { request_ = Request::LoadMaterial; }
     ImGui::EndDisabled();
-    if (ImGui::BeginPopupModal("Replace unsaved graph?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::TextUnformatted("The current graph has unsaved changes.");
-        if (ImGui::Button("Load and replace")) { load(path_.data()); ImGui::CloseCurrentPopup(); }
-        ImGui::SameLine(); if (ImGui::Button("Cancel")) { ImGui::CloseCurrentPopup(); }
-        ImGui::EndPopup();
-    }
     ImGui::SameLine();
-    if (ImGui::Button("Export assets")) { auto path=std::filesystem::path(path_.data()); path.replace_extension(".materialdef"); exportAssets(path); }
+    if (ImGui::Button("Export assets")) { auto path=io::pathFromUtf8(path_); path.replace_extension(".materialdef"); exportAssets(path); }
     ImGui::SameLine(); if (ImGui::Button("Compile")) { compile(); }
     ImGui::SameLine(); ImGui::BeginDisabled(targetName == nullptr);
     const char* applyLabel = targetCount > 1
@@ -615,39 +775,30 @@ bool EditorMaterialGraph::draw(const char* targetName, std::string_view targetGr
         : "Apply to selected material";
     if (ImGui::Button(applyLabel) && compile()) { apply = true; }
     ImGui::EndDisabled();
-    ImGui::Text("Target: %s%s", targetName ? targetName : "select one or more materials in the Scene Browser", dirty_ ? " | graph modified" : "");
+    ImGui::Text("Target: %s%s%s", targetName ? targetName : "select one or more materials in the Scene Browser",
+        graphHistory_.dirty() ? " | graph modified" : "", sourceHistory_.dirty() ? " | SDK text modified" : "");
     ImGui::Checkbox("Slang SDK expression profile", &textMode_);
     if (textMode_) {
         ImGui::TextWrapped("Read-only subset: let, float4, Material and SDK functions. No arbitrary Slang modules. Parameter defaults come from graph Parameter nodes.");
-        auto sourcePath=std::filesystem::path(path_.data()); sourcePath.replace_extension(".material.slang");
-        if (ImGui::Button("Save SDK source")) {
-            try { writeFile(sourcePath,source_.data()); status_="Saved "+sourcePath.string(); }
-            catch (const std::exception& error) { status_=error.what(); }
-        }
+        const auto target = io::pathUtf8(targetPath(true, true));
+        editor_app_detail::inputUtf8Text("SDK path", sourcePath_, target.c_str());
+        if (ImGui::Button("Save SDK source")) { request_ = Request::SaveSource; }
         ImGui::SameLine();
-        if (ImGui::Button("Load SDK source")) { ImGui::OpenPopup("Replace SDK source?"); }
-        if (ImGui::BeginPopupModal("Replace SDK source?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {
-            ImGui::TextWrapped("Replace the text buffer with %s?",sourcePath.string().c_str());
-            if (ImGui::Button("Load source")) {
-                try {
-                    std::ifstream file(sourcePath,std::ios::binary);
-                    if (!file || std::filesystem::file_size(sourcePath)>source_.size()-1) { throw std::runtime_error("Cannot read SDK source (16 KiB limit)"); }
-                    const std::string source{std::istreambuf_iterator<char>(file),std::istreambuf_iterator<char>()};
-                    source_.fill(0); std::copy(source.begin(),source.end(),source_.begin()); status_="Loaded "+sourcePath.string();
-                } catch (const std::exception& error) { status_=error.what(); }
-                ImGui::CloseCurrentPopup();
-            }
-            ImGui::SameLine(); if (ImGui::Button("Cancel")) { ImGui::CloseCurrentPopup(); }
-            ImGui::EndPopup();
+        if (ImGui::Button("Load SDK source")) { request_ = Request::LoadSource; }
+        sourceInputId_ = ImGui::GetID("##SDK");
+        if (ImGui::InputTextMultiline("##SDK", source_.data(), source_.size(),
+                {-1, ImGui::GetContentRegionAvail().y * .65f}, ImGuiInputTextFlags_NoUndoRedo)) {
+            sourceHistory_.record(source_.data());
         }
-        ImGui::InputTextMultiline("##SDK",source_.data(),source_.size(),{-1,ImGui::GetContentRegionAvail().y * .65f});
     } else {
-        ImGui::BeginDisabled(undo_.empty());
-        if (ImGui::Button("Undo graph")) { redo_.push_back(graph_); replaceGraph(undo_.back()); undo_.pop_back(); dirty_=true; }
-        ImGui::EndDisabled(); ImGui::SameLine(); ImGui::BeginDisabled(redo_.empty());
-        if (ImGui::Button("Redo graph")) { undo_.push_back(graph_); replaceGraph(redo_.back()); redo_.pop_back(); dirty_=true; }
-        ImGui::EndDisabled(); ImGui::SameLine();
-        const auto before = graph_;
+        ImGui::BeginDisabled(!graphHistory_.canUndo());
+        if (ImGui::Button("Undo graph")) { step(false, false); }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!graphHistory_.canRedo());
+        if (ImGui::Button("Redo graph")) { step(false, true); }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
         ImGui::BeginDisabled(graph_["nodes"].size() >= 128);
         if (ImGui::BeginCombo("Add node", "Choose node")) {
             for (const auto& kind : material::materialGraphNodes()) {
@@ -662,14 +813,7 @@ bool EditorMaterialGraph::draw(const char* targetName, std::string_view targetGr
         const float height = std::max(180.0f,ImGui::GetContentRegionAvail().y - 115.0f);
         ImGui::BeginChild("GraphCanvas",{ImGui::GetContentRegionAvail().x * .64f,height},true); canvas(); ImGui::EndChild();
         ImGui::SameLine(); ImGui::BeginChild("NodeProperties",{0,height},true); properties(); ImGui::EndChild();
-        if (before != graph_) {
-            if (!editStart_) { editStart_=before; }
-            redo_.clear(); dirty_=true;
-        }
-        if (editStart_ && !ImGui::IsMouseDown(ImGuiMouseButton_Left) && !ImGui::IsAnyItemActive()) {
-            undo_.push_back(std::move(*editStart_)); editStart_.reset();
-            if (undo_.size()>128) { undo_.erase(undo_.begin()); }
-        }
+        graphHistory_.record(graph_, ImGui::IsMouseDown(ImGuiMouseButton_Left) || ImGui::IsAnyItemActive());
     }
     ImGui::TextWrapped("%s", status_.c_str());
     if (ImGui::CollapsingHeader("Last successful compile: resource / feature reflection")) { ImGui::TextWrapped("%s", compiled_.reflection.dump(2).c_str()); }

@@ -759,6 +759,29 @@ TEST_F(MaterialAssets, SaveFailurePreservesOldAsset)
     EXPECT_FALSE(library.save("asset://Existing.material", asset, error));
 }
 
+TEST_F(MaterialAssets, Utf8AssetUriSurvivesSceneCopy)
+{
+    scene::SceneDocument document;
+    loadScene(document);
+    const auto assets = root / u8"材质库_🌕";
+    std::filesystem::create_directories(assets);
+    std::filesystem::copy_file(root / "OpenPBR.materialdef", assets / u8"标准.materialdef");
+    MaterialAssetLibrary library(assets);
+    auto material = instance();
+    material.definition = "asset://标准.materialdef";
+    material.parameters["roughness"] = 0.45;
+    const char* uri = "asset://金属_🌕.material";
+    ASSERT_TRUE(library.save(uri, material, error)) << error;
+    ASSERT_TRUE(std::filesystem::is_regular_file(assets / u8"金属_🌕.material"));
+    ASSERT_TRUE(document.setMaterialAsset(0, uri, assets, error)) << error;
+    const auto copy = root / u8"副本" / u8"场景.metallic_scene.json";
+    ASSERT_TRUE(document.saveCopy(copy, error)) << error;
+    scene::SceneDocument reloaded;
+    ASSERT_TRUE(reloaded.load(copy)) << reloaded.documentWarning();
+    ASSERT_TRUE(reloaded.reloadMaterialAsset(0, error)) << error;
+    EXPECT_FLOAT_EQ(reloaded.materials()[0].roughnessFactor, 0.45f);
+}
+
 TEST_F(MaterialAssets, SceneBindingPersistsReferenceAndInheritsNewDefaults)
 {
     MaterialAssetLibrary library(root);

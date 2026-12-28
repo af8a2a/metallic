@@ -74,18 +74,23 @@ public:
         std::span<const scene::RenderMaterial> materials, std::string& diagnostics,
         std::span<const uint32_t> textureIndexMap = {},
         std::span<const uint32_t> textureFormatFlags = {});
+    // Only for edits which preserve the compiled graph, coverage and texture layout.
+    // A change to a float4 slot produces a new instance block sharing the same code.
+    static std::shared_ptr<const MaterialValueProgramSet> updateParameters(
+        const std::shared_ptr<const MaterialValueProgramSet>& previous,
+        std::span<const scene::RenderMaterial> materials, std::string& diagnostics);
     uint32_t programCount() const { return programCount_; }
     uint32_t openPBRValueProgramCount() const { return openPBRValueProgramCount_; }
     uint32_t coverageProgramCount() const { return coverageProgramCount_; }
-    std::span<const std::byte> inputBytes() const { return inputBytes_; }
+    std::span<const std::byte> inputBytes() const { return std::as_bytes(instances()); }
     uint64_t key() const { return key_; }
     uint64_t openPBRValueKey() const { return openPBRValueKey_; }
-    const std::string& source() const { return source_; }
+    const std::string& source() const { return code_->source; }
     uint64_t coverageKey() const { return coverageKey_; }
-    const std::string& coverageSource() const { return coverageSource_; }
+    const std::string& coverageSource() const { return code_->coverageSource; }
     std::span<const MaterialValueInstance> instances() const { return instances_; }
-    std::span<const MaterialValueManifest> manifests() const { return manifests_; }
-    const std::string& programSource(uint32_t programId) const { return programSources_.at(programId - 1); }
+    std::span<const MaterialValueManifest> manifests() const { return code_->manifests; }
+    const std::string& programSource(uint32_t programId) const { return code_->programSources.at(programId - 1); }
     // Materialize only validated generated code. Detect key collisions/corruption.
     bool writeInclude(const std::filesystem::path& root, std::filesystem::path& directory,
         std::string& diagnostics) const;
@@ -97,15 +102,17 @@ private:
     uint32_t programCount_ = 0;
     uint32_t openPBRValueProgramCount_ = 0;
     uint32_t coverageProgramCount_ = 0;
-    std::vector<std::byte> inputBytes_;
     uint64_t key_ = 0;
     uint64_t openPBRValueKey_ = 0;
-    std::string source_;
     uint64_t coverageKey_ = 0;
-    std::string coverageSource_;
-    std::vector<std::string> programSources_;
+    struct GeneratedCode {
+        std::string source;
+        std::string coverageSource;
+        std::vector<std::string> programSources;
+        std::vector<MaterialValueManifest> manifests;
+    };
+    std::shared_ptr<const GeneratedCode> code_;
     std::vector<MaterialValueInstance> instances_;
-    std::vector<MaterialValueManifest> manifests_;
 };
 
 } // namespace metallic::render

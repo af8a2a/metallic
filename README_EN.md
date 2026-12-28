@@ -194,6 +194,14 @@ Headless 1080p showcase capture and built-in sample discovery:
 .\build-relwithdebinfo\Source\MetallicGroomSample.exe --compare-flagship Captures\GroomFlagship
 ```
 
+#### Save and recover LookDev documents
+
+- Click a scene panel, the material graph, the SDK text editor or the render graph. `Ctrl+S` saves that document. `Ctrl+Z` undoes one edit and `Ctrl+Y` or `Ctrl+Shift+Z` redoes it. The File and Edit menus show the target. Ordinary text fields keep their own undo.
+- Applying a material graph changes the scene. Use `Edit → Undo Scene Edit` to revert the entire batch. Compiling or previewing a graph leaves its unsaved changes intact.
+- Viewport resolution changes belong to the render graph, even while its editor is closed. Focus the Render Graph Editor and press `Ctrl+Z` to restore the previous resolution without moving the camera.
+- `Ctrl+Shift+S` saves all modified documents. The prompt before switching files, closing a window or quitting lists affected documents. Discard leaves items marked `stays open` untouched. Cancelling a save keeps completed saves and leaves the remaining documents open.
+- After about two idle seconds, automatic drafts go to `.metallic-local/drafts/`. Saving or undoing back to the saved state removes the current automatic draft. `Keep Drafts` writes the latest edits before closing. Use `File → Recover Drafts...` to reopen a draft as an unsaved copy in `.metallic-local/recovered/`. The editor numbers copies when filenames collide. The recovery list shows the newest drafts first. You can delete old drafts after verifying your copies.
+
 #### Record MP4 or GIF offline
 
 `LookDev --record` renders the sample preview in one process, preserving frame history. The clip excludes desktop windows, editor UI and audio. Use FFmpeg with `libx264` for MP4 or `palettegen` and `paletteuse` for GIF. Put it on PATH or pass `--ffmpeg <executable>`. With `imageio-ffmpeg` installed, run `python -c "import imageio_ffmpeg as f; print(f.get_ffmpeg_exe())"` to find its executable.

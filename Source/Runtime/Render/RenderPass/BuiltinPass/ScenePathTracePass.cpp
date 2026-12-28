@@ -147,6 +147,7 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
         return makeError(Error::InvalidArgument);
     }
     preparedScene_ = context.preparedScene;
+    dynamicMaterialParameters_ = context.dynamicMaterialParameters;
     sceneResources_ = *context.preparedScene->snapshot->pathTraceResources;
     if (!validateMaterialTarget(log)) { return makeError(Error::Unsupported); }
     const auto valuePrograms = sceneResources_.materialBinding()->values();
@@ -234,7 +235,10 @@ Result<> ScenePathTracePass::compile(const RenderGraphCompileContext& context, s
         !pathDiagnosticsEnabled() && !splitPrimaryGuides && !rayMaterialQueue &&
         GroomSubsystem::peekSceneSegmentCount(compileScene) > 0u;
     const bool sceneHasFiber = sceneResources_.materialBinding()->hasFiberMaterials() || groomRayTracing;
-    const bool sceneStrictlyOpaque = sceneResources_.materialBinding()->strictlyOpaqueSurface() && !groomRayTracing;
+    // The opaque-only PT variant removes transmission code. An editable world
+    // needs it even when the first uploaded transmission factor happens to be 0.
+    const bool sceneStrictlyOpaque = !context.dynamicMaterialParameters &&
+        sceneResources_.materialBinding()->strictlyOpaqueSurface() && !groomRayTracing;
     const bool sceneHasAlphaCoverage = sceneResources_.materialBinding()->hasAlphaCoverage();
     const bool fastPathNoTerrainLayers = !usesTerrainVirtualTexture() &&
         sceneResources_.materialGeneration() != nullptr &&

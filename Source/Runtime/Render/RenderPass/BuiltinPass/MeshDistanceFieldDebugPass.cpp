@@ -60,7 +60,7 @@ void setCamera(const ViewCameraConstants& camera, MeshDistanceFieldDebugParams& 
 
 class MeshDistanceFieldDebugPass final : public ComputePass {
 public:
-    RenderGraphSceneDependency sceneDependency() const override { return {RenderGraphSceneSource::World}; }
+    RenderGraphSceneDependency sceneDependency() const override { return {.source = RenderGraphSceneSource::World, .materialParameters = MaterialParameterUpdate::Refresh}; }
 
     RenderPassReflection reflect(const RenderGraphCompileContext&) const override
     {

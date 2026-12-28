@@ -2,6 +2,8 @@
 #include "Runtime/Scene/PhysicalLightPresets.h"
 #include "SceneTestsInternal.h"
 
+#include <barrier>
+
 namespace {
 namespace scene_editing_env_tests {
 using namespace metallic::scene_tests_detail;
@@ -1199,6 +1201,199 @@ TEST(SceneEditing, DocumentRoundTrip)
     scene_editing_env_tests::testSceneDocumentRoundTrip(prepareOutputDirectory());
 }
 
+TEST(SceneEditing, DocumentSaveConflictsAndCopies)
+{
+    using namespace metallic::scene_tests_detail;
+    using namespace metallic::scene;
+    namespace fs = std::filesystem;
+    const auto directory = prepareOutputDirectory() / "scene_save_conflicts";
+    fs::create_directories(directory);
+    const auto source = writeMaterialFeatureScene(directory);
+    const auto file = SceneDocument::sidecarPathForSource(source);
+    const auto copy = directory / "copies" / "edited.metallic_scene.json";
+    fs::remove(file);
+    fs::remove(copy);
+    std::string message;
+    SceneDocument a, b;
+    ASSERT_TRUE(a.load(source));
+    ASSERT_TRUE(b.load(source));
+    ASSERT_TRUE(a.save(message)) << message;
+    EXPECT_FALSE(b.save(message)) << "A sidecar appeared after B opened the source";
+    ASSERT_TRUE(b.hasSaveConflict());
+    EXPECT_TRUE(b.saveConflictDescription().contains("created"));
+    ASSERT_TRUE(b.load(file));
+    EXPECT_FALSE(b.hasSaveConflict());
+
+    // An unchanged save must not replace the file even on fast filesystems.
+    fs::last_write_time(file, fs::last_write_time(file) - std::chrono::seconds(10));
+    const auto before = fs::last_write_time(file);
+    ASSERT_TRUE(a.save(message)) << message;
+    EXPECT_EQ(fs::last_write_time(file), before);
+
+    auto fromA = a.materials()[1];
+    auto fromB = b.materials()[1];
+    fromA.roughnessFactor = 0.811f;
+    fromB.metallicFactor = 0.567f;
+    ASSERT_TRUE(a.setMaterialProperties(1, fromA));
+    const auto version = b.savedDocumentText();
+    const auto revision = b.editRevision();
+    ASSERT_TRUE(b.setMaterialProperties(1, fromB));
+    EXPECT_GT(b.editRevision(), revision);
+    const auto firstEdit = b.editRevision();
+    fromB.metallicFactor = 0.568f;
+    ASSERT_TRUE(b.setMaterialProperties(1, fromB));
+    EXPECT_GT(b.editRevision(), firstEdit);
+    fromB.metallicFactor = 0.567f;
+    ASSERT_TRUE(b.setMaterialProperties(1, fromB));
+    std::string draft;
+    ASSERT_TRUE(b.serializeDocument(copy, draft, message)) << message;
+    EXPECT_FALSE(draft.empty());
+    EXPECT_FALSE(fs::exists(copy));
+    EXPECT_TRUE(b.dirty());
+    EXPECT_EQ(b.savedDocumentText(), version);
+    EXPECT_EQ(fs::last_write_time(file), before);
+    ASSERT_TRUE(a.save(message)) << message;
+    ASSERT_FALSE(b.save(message));
+    ASSERT_TRUE(b.hasSaveConflict());
+    EXPECT_TRUE(b.dirty());
+    EXPECT_FLOAT_EQ(b.materials()[1].metallicFactor, 0.567f);
+    SceneDocument disk;
+    ASSERT_TRUE(disk.load(source));
+    EXPECT_FLOAT_EQ(disk.materials()[1].roughnessFactor, 0.811f);
+    ASSERT_TRUE(b.saveCopy(copy, message)) << message;
+    EXPECT_FALSE(b.saveCopy(copy, message)) << "Copies never replace another document";
+    EXPECT_TRUE(b.dirty());
+    EXPECT_EQ(b.documentPath(), file);
+    SceneDocument other;
+    ASSERT_TRUE(other.load(copy)) << other.documentWarning();
+    EXPECT_FLOAT_EQ(other.materials()[1].metallicFactor, 0.567f);
+    EXPECT_TRUE(fs::equivalent(other.sourcePath(), source));
+
+    // The confirmation from B cannot apply to newer changes by A, even with
+    // equal length and a restored timestamp.
+    const auto stamp = fs::last_write_time(file);
+    const auto length = fs::file_size(file);
+    fromA.roughnessFactor = 0.812f;
+    ASSERT_TRUE(a.setMaterialProperties(1, fromA));
+    ASSERT_TRUE(a.save(message)) << message;
+    ASSERT_EQ(fs::file_size(file), length);
+    fs::last_write_time(file, stamp);
+    ASSERT_FALSE(b.save(message, SceneDocument::SaveMode::ReplaceConflictingVersion));
+    ASSERT_TRUE(b.hasSaveConflict());
+    EXPECT_TRUE(b.saveConflictDescription().contains("roughnessFactor = 0.812")) << b.saveConflictDescription();
+    EXPECT_TRUE(b.dirty());
+    ASSERT_TRUE(disk.load(source));
+    EXPECT_FLOAT_EQ(disk.materials()[1].roughnessFactor, 0.812f);
+    ASSERT_TRUE(b.save(message, SceneDocument::SaveMode::ReplaceConflictingVersion)) << message;
+    EXPECT_FALSE(b.dirty());
+    EXPECT_FALSE(b.hasSaveConflict());
+    ASSERT_TRUE(disk.load(source));
+    EXPECT_FLOAT_EQ(disk.materials()[1].metallicFactor, 0.567f);
+
+    fs::remove(file);
+    EXPECT_FALSE(b.save(message));
+    ASSERT_TRUE(b.hasSaveConflict());
+    EXPECT_TRUE(b.saveConflictDescription().contains("deleted"));
+    EXPECT_FALSE(b.saveCopy(file, message)) << "A copy must not recreate the deleted original";
+    b.cancelSaveConflict();
+    EXPECT_FALSE(b.save(message, SceneDocument::SaveMode::ReplaceConflictingVersion));
+    EXPECT_FALSE(fs::exists(file));
+
+    // An external writer may still be halfway through a document. A failed
+    // reload must keep both the local edit and the conflict available.
+    std::ofstream(file, std::ios::binary) << "{";
+    fromB.metallicFactor = 0.456f;
+    ASSERT_TRUE(b.setMaterialProperties(1, fromB));
+    ASSERT_FALSE(b.save(message));
+    ASSERT_TRUE(b.hasSaveConflict());
+    EXPECT_TRUE(b.saveConflictDescription().contains("not valid JSON"));
+    EXPECT_FALSE(b.revert(message));
+    EXPECT_TRUE(b.hasSaveConflict());
+    EXPECT_TRUE(b.dirty());
+    EXPECT_FLOAT_EQ(b.materials()[1].metallicFactor, 0.456f);
+    EXPECT_EQ(fs::file_size(file), 1u);
+}
+
+TEST(SceneEditing, ConcurrentSceneSavesKeepOneCompleteRevision)
+{
+    using namespace metallic::scene_tests_detail;
+    using namespace metallic::scene;
+    namespace fs = std::filesystem;
+    const auto directory = prepareOutputDirectory() / "scene_concurrent_saves";
+    fs::create_directories(directory);
+    const auto source = writeMaterialFeatureScene(directory);
+    const auto file = SceneDocument::sidecarPathForSource(source);
+    fs::remove(file);
+    SceneDocument a, b;
+    std::string messageA, messageB;
+    ASSERT_TRUE(a.load(source));
+    ASSERT_TRUE(a.save(messageA)) << messageA;
+    ASSERT_TRUE(b.load(source));
+    auto material = a.materials()[1];
+    material.roughnessFactor = 0.234f;
+    ASSERT_TRUE(a.setMaterialProperties(1, material));
+    material.roughnessFactor = 0.789f;
+    ASSERT_TRUE(b.setMaterialProperties(1, material));
+
+    std::barrier start(2);
+    bool savedA = false;
+    std::jthread writer([&] {
+        start.arrive_and_wait();
+        savedA = a.save(messageA);
+    });
+    start.arrive_and_wait();
+    const bool savedB = b.save(messageB);
+    writer.join();
+    ASSERT_NE(savedA, savedB) << messageA << " / " << messageB;
+    auto& loser = savedA ? b : a;
+    EXPECT_TRUE(loser.dirty());
+    // A simultaneous attempt may have found the short-lived write lock busy.
+    // Retrying must now report a version conflict, never overwrite the winner.
+    EXPECT_FALSE(loser.save(messageA));
+    EXPECT_TRUE(loser.hasSaveConflict());
+    SceneDocument reopened;
+    ASSERT_TRUE(reopened.load(file)) << reopened.documentWarning();
+    EXPECT_EQ(reopened.savedDocumentText(), (savedA ? a : b).savedDocumentText());
+    EXPECT_FLOAT_EQ(reopened.materials()[1].roughnessFactor, savedA ? 0.234f : 0.789f);
+    for (const auto& entry : fs::directory_iterator(directory)) {
+        EXPECT_NE(entry.path().extension(), ".tmp");
+    }
+}
+
+TEST(SceneEditing, Utf8DocumentAndAssetsRoundTrip)
+{
+    using namespace metallic::scene_tests_detail;
+    using namespace metallic::scene;
+    namespace fs = std::filesystem;
+    const auto directory = prepareOutputDirectory() / u8"中文场景_🌳";
+    fs::create_directories(directory);
+    const auto source = directory / u8"着色球_🌕.gltf";
+    fs::copy_file(writeFullScene(directory), source, fs::copy_options::overwrite_existing);
+    const auto file = directory / u8"着色球_🌕.metallic_scene.json";
+    fs::remove(file);
+    const auto env = directory / u8"摄影棚_🌅.hdr";
+    writeTextFile(env, "environment path fixture");
+    SceneDocument original;
+    ASSERT_TRUE(original.load(source)) << original.lastLoadResult().error;
+    EXPECT_EQ(original.documentPath(), file);
+    ASSERT_TRUE(original.setEnvironment(EnvironmentSettings{.enabled = true, .path = env}));
+    std::string message;
+    ASSERT_TRUE(original.save(message)) << message;
+    const auto json = nlohmann::json::parse(*original.savedDocumentText());
+    EXPECT_EQ(json["source"], "着色球_🌕.gltf");
+    EXPECT_EQ(json["world"]["environment"]["path"], "摄影棚_🌅.hdr");
+    SceneDocument reopened;
+    ASSERT_TRUE(reopened.load(file)) << reopened.documentWarning();
+    EXPECT_TRUE(fs::equivalent(reopened.sourcePath(), source));
+    EXPECT_TRUE(fs::equivalent(reopened.environment().path, env));
+    const auto copy = directory / u8"副本" / u8"场景.METALLIC_SCENE.JSON";
+    fs::remove(copy);
+    ASSERT_TRUE(original.saveCopy(copy, message)) << message;
+    ASSERT_TRUE(reopened.load(copy)) << reopened.documentWarning();
+    EXPECT_TRUE(fs::equivalent(reopened.sourcePath(), source));
+    EXPECT_TRUE(fs::equivalent(reopened.environment().path, env));
+}
+
 TEST(SceneEditing, DecalDocumentRoundTrip)
 {
     using namespace metallic::scene_tests_detail;
@@ -1270,7 +1465,12 @@ TEST(SceneEditing, DecalDocumentRoundTrip)
     decal.worldFromDecal.a00 = 0.0f;
     EXPECT_FALSE(loaded.setDecal(decal));
     ASSERT_TRUE(loaded.removeDecal(14));
-    ASSERT_TRUE(loaded.save(message));
+    // The failed load above did not adopt the invalid file as a save baseline.
+    ASSERT_FALSE(loaded.save(message));
+    ASSERT_TRUE(loaded.hasSaveConflict());
+    EXPECT_TRUE(loaded.dirty());
+    EXPECT_EQ(nlohmann::json::parse(std::ifstream(sidecar)), rejected);
+    ASSERT_TRUE(loaded.save(message, SceneDocument::SaveMode::ReplaceConflictingVersion)) << message;
     ASSERT_TRUE(loaded.load(sidecar));
     EXPECT_TRUE(loaded.decals().empty());
 }
