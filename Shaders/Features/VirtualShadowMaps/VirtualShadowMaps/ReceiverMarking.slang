@@ -8,6 +8,16 @@
 #ifndef VSM_VIEW_MARK_LOCAL_FILTERED
 #define VSM_VIEW_MARK_LOCAL_FILTERED 1
 #endif
+#ifndef VSM_VIEW_MARK_LOCAL_FILTER_MODE
+#if VSM_VIEW_MARK_LOCAL_FILTERED
+#define VSM_VIEW_MARK_LOCAL_FILTER_MODE 2
+#else
+#define VSM_VIEW_MARK_LOCAL_FILTER_MODE 0
+#endif
+#endif
+#ifndef VSM_VIEW_MARK_HAS_POINT_LIGHTS
+#define VSM_VIEW_MARK_HAS_POINT_LIGHTS 1
+#endif
 // Local-only hard view marking skips tiles with zero local lights before touching
 // LDS mark caches or neighbor depth loads.
 #if VSM_VIEW_MARK && !VSM_VIEW_MARK_CELESTIAL && !VSM_VIEW_MARK_LOCAL_FILTERED && VSM_LIGHT_GRID_PROJECTION && !VSM_RECEIVER_MASK
@@ -382,6 +392,152 @@ void vsmMarkDirectionalPCFFootprint(float3 position, float3 normal, float3 toLig
 }
 #endif
 
+#if !VSM_DIRECTIONAL_MARK && !(VSM_VIEW_MARK && !VSM_VIEW_MARK_LOCAL_FILTERED)
+// Local spot/point 3x3 PCF taps form an affine parallelogram in world space and
+// share identical perspective rows across all local mip levels. Project the four
+// corners once through proj0 to mark the unique page footprint per mip level.
+void vsmMarkLocalPCFFootprint(float3 position, float3 normal, ShadowProjection proj0,
+    StructuredBuffer<ShadowProjection> projections, RWStructuredBuffer<uint4> pages,
+    ShadowPush push, uint firstLevel, inout uint3 workCounts, uint markTag = 0u)
+{
+    if (firstLevel >= push.clipmapCount) { return; }
+    uint axis0 = proj0.page.y;
+    uint axisR = max(1u, axis0 >> firstLevel);
+    float3 origin = proj0.originNear.xyz;
+#if VSM_VIEW_MARK && !VSM_VIEW_MARK_HAS_POINT_LIGHTS
+    float axial = dot(proj0.rowW, float4(position, 1.0));
+#else
+    float3 delta = abs(position - origin);
+    float axial = push.lightType == 2u ? max(delta.x, max(delta.y, delta.z)) :
+        dot(proj0.rowW, float4(position, 1.0));
+#endif
+    float worldTexelSize = 2.0 * max(axial, proj0.originNear.w) * proj0.metric.x / float(axisR * push.pageSize);
+    float scale = push.pcfRadius * worldTexelSize;
+
+    float3 right = normalize(proj0.rowX.xyz);
+    float3 up = normalize(proj0.rowY.xyz);
+    float3 toLight = normalize(origin - position);
+#if !VSM_VIEW_MARK || VSM_VIEW_MARK_HAS_POINT_LIGHTS
+    if (push.lightType == 2u) {
+        float3 forward;
+        virtualShadowMapPointBasis(virtualShadowMapPointFace(position - origin), right, up, forward);
+    }
+#endif
+    float3 stepX = right * scale;
+    float3 stepY = up * scale;
+    float denominator = dot(normal, toLight);
+    if (abs(denominator) > 1e-5) {
+        float invDenom = 1.0 / denominator;
+        stepX -= toLight * (dot(normal, stepX) * invDenom);
+        stepY -= toLight * (dot(normal, stepY) * invDenom);
+    }
+
+    float4 clipC = vsmProjectClip(position, proj0);
+    float4 dClipX = float4(dot(proj0.rowX.xyz, stepX), dot(proj0.rowY.xyz, stepX),
+                           dot(proj0.rowZ.xyz, stepX), dot(proj0.rowW.xyz, stepX));
+    float4 dClipY = float4(dot(proj0.rowX.xyz, stepY), dot(proj0.rowY.xyz, stepY),
+                           dot(proj0.rowZ.xyz, stepY), dot(proj0.rowW.xyz, stepY));
+    float4 c00 = clipC - dClipX - dClipY;
+    float4 c10 = clipC + dClipX - dClipY;
+    float4 c01 = clipC - dClipX + dClipY;
+    float4 c11 = clipC + dClipX + dClipY;
+
+    bool fastFootprint = min(min(c00.w, c10.w), min(c01.w, c11.w)) > 0.0;
+#if !VSM_VIEW_MARK || VSM_VIEW_MARK_HAS_POINT_LIGHTS
+    if (fastFootprint && push.lightType == 2u) {
+        float3 d0 = position - origin;
+        fastFootprint =
+            virtualShadowMapPointFace(d0 - stepX - stepY) == push.projectionFace &&
+            virtualShadowMapPointFace(d0 + stepX - stepY) == push.projectionFace &&
+            virtualShadowMapPointFace(d0 - stepX + stepY) == push.projectionFace &&
+            virtualShadowMapPointFace(d0 + stepX + stepY) == push.projectionFace;
+    }
+#endif
+
+    if (fastFootprint) {
+        float3 p00 = c00.xyz / c00.w;
+        float3 p10 = c10.xyz / c10.w;
+        float3 p01 = c01.xyz / c01.w;
+        float3 p11 = c11.xyz / c11.w;
+        float3 lo = min(min(p00, p10), min(p01, p11));
+        float3 hi = max(max(p00, p10), max(p01, p11));
+        if (all(isfinite(lo)) && all(isfinite(hi))) {
+            if (hi.z < 0.0 || lo.z > 1.0 || any(hi.xy < -1.0) || any(lo.xy > 1.0)) {
+                ++workCounts.x;
+                return;
+            }
+            // Only use the bounding-box footprint when all four corners stay
+            // inside the frustum and within a tight 2x2 page neighborhood. On
+            // near-grazing surfaces where plane projection stretches a corner
+            // across many pages, fall back to exact per-tap marking so phantom
+            // intermediate pages are never requested.
+            if (all(lo.xy >= -1.0) && all(hi.xy <= 1.0) && lo.z >= 0.0 && hi.z <= 1.0) {
+                float2 loUV = lo.xy * 0.5 + 0.5;
+                float2 hiUV = hi.xy * 0.5 + 0.5;
+                const float kGuardTexels = 0.0625;
+#if VSM_MARK_PAGE_SHIFT >= 0
+                uint res0 = axisR << VSM_MARK_PAGE_SHIFT;
+#else
+                uint res0 = axisR * push.pageSize;
+#endif
+                float res0F = float(res0);
+                float maxTexel0 = res0F - 1.0;
+                uint2 firstTexel0 = uint2(floor(clamp(loUV * res0F - kGuardTexels, 0.0, maxTexel0)));
+                uint2 lastTexel0 = uint2(floor(clamp(hiUV * res0F + kGuardTexels, 0.0, maxTexel0)));
+#if VSM_MARK_PAGE_SHIFT >= 0
+                uint2 firstPage0 = firstTexel0 >> VSM_MARK_PAGE_SHIFT;
+                uint2 lastPage0 = lastTexel0 >> VSM_MARK_PAGE_SHIFT;
+#else
+                uint2 firstPage0 = firstTexel0 / push.pageSize;
+                uint2 lastPage0 = lastTexel0 / push.pageSize;
+#endif
+                if (all((lastPage0 - firstPage0) <= 1u)) {
+                    ++workCounts.x;
+                    bool pow2Axis0 = axis0 != 0u && (axis0 & (axis0 - 1u)) == 0u;
+                    uint pagesPerLevel = push.virtualPagesPerAxis * push.virtualPagesPerAxis;
+                    uint levelBase = firstLevel * pagesPerLevel;
+                    for (uint level = firstLevel; level < push.clipmapCount; ++level) {
+                        uint axis = max(1u, axis0 >> level);
+                        uint2 firstPage, lastPage;
+                        if (pow2Axis0) {
+                            uint shift = level - firstLevel;
+                            firstPage = min(firstPage0 >> shift, uint2(axis - 1u));
+                            lastPage = min(lastPage0 >> shift, uint2(axis - 1u));
+                        } else {
+                            float resF = float(axis * push.pageSize);
+                            float maxTexel = resF - 1.0;
+                            firstPage = uint2(floor(clamp(loUV * resF - kGuardTexels, 0.0, maxTexel))) / push.pageSize;
+                            lastPage = uint2(floor(clamp(hiUV * resF + kGuardTexels, 0.0, maxTexel))) / push.pageSize;
+                        }
+                        if (all(firstPage == lastPage)) {
+                            ++workCounts.y;
+                            vsmMarkPage(pages, levelBase + firstPage.y * axis + firstPage.x, workCounts, markTag);
+                        } else {
+                            workCounts.y += (lastPage.x - firstPage.x + 1u) * (lastPage.y - firstPage.y + 1u);
+                            for (uint y = firstPage.y; y <= lastPage.y; ++y) {
+                                uint rowBase = levelBase + y * axis;
+                                for (uint x = firstPage.x; x <= lastPage.x; ++x) {
+                                    vsmMarkPage(pages, rowBase + x, workCounts, markTag);
+                                }
+                            }
+                        }
+                        levelBase += pagesPerLevel;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            vsmMarkPosition(position + stepX * float(x) + stepY * float(y),
+                projections, pages, push, firstLevel, workCounts, false, markTag);
+        }
+    }
+}
+#endif
+
 struct VSMMarkReceiver
 {
     VSMReceiverBasis basis;
@@ -430,15 +586,16 @@ void vsmMarkReceiver(uint3 id, ShadowPush push, inout VSMMarkReceiver receiver,
     float3 position = receiver.position;
     float linearDepth = receiver.linearDepth;
     StructuredBuffer<ShadowProjection> projections = resolveUniform(ResourceHandle<StructuredBuffer<ShadowProjection>>(push.projections));
+    ShadowProjection proj0 = projections[0];
     bool nearPlane;
-#if VSM_MARK_LOCAL_HARD_ONLY
-    if (!vsmReceiverDomain(position, projections[0], push, nearPlane, pointFaceSelected)) { return; }
+#if VSM_MARK_LOCAL_HARD_ONLY || (VSM_VIEW_MARK && !VSM_VIEW_MARK_HAS_POINT_LIGHTS)
+    if (!vsmReceiverDomain(position, proj0, push, nearPlane, pointFaceSelected)) { return; }
 #else
     if (push.lightType == 2u && push.filterMode != 0u) {
-        float3 delta = abs(position - projections[0].originNear.xyz);
+        float3 delta = abs(position - proj0.originNear.xyz);
         if ((push.lightRange > 0.0 && length(delta) >= push.lightRange) ||
-            max(delta.x, max(delta.y, delta.z)) <= projections[0].originNear.w) { return; }
-    } else if (!vsmReceiverDomain(position, projections[0], push, nearPlane, pointFaceSelected)) { return; }
+            max(delta.x, max(delta.y, delta.z)) <= proj0.originNear.w) { return; }
+    } else if (!vsmReceiverDomain(position, proj0, push, nearPlane, pointFaceSelected)) { return; }
 #endif
     receiverDispatch = 1u;
     RWStructuredBuffer<uint4> pages = resolveUniform(ResourceHandle<RWStructuredBuffer<uint4>>(push.pages));
@@ -451,7 +608,7 @@ void vsmMarkReceiver(uint3 id, ShadowPush push, inout VSMMarkReceiver receiver,
         receiver.hasNormal = true;
     }
     uint receiverLevel = vsmReceiverLevel(position, projections, push,
-        vsmProjectedReceiverFootprint(position, receiver.footprint, projections[0], push));
+        vsmProjectedReceiverFootprint(position, receiver.footprint, proj0, push));
     vsmMarkPosition(position, projections, pages, push, receiverLevel, workCounts, pointFaceSelected, markTag);
     return;
 #else
@@ -464,21 +621,23 @@ void vsmMarkReceiver(uint3 id, ShadowPush push, inout VSMMarkReceiver receiver,
     float3 toLight = float3(0.0);
     float sinAngularRadius = 0.0;
     float ndotl = 0.0;
+#if !VSM_VIEW_MARK || VSM_VIEW_MARK_CELESTIAL
     if (push.lightType == 0u) {
-        toLight = normalize(projections[0].rowZ.xyz);
+        toLight = normalize(proj0.rowZ.xyz);
         sinAngularRadius = sin(push.angularRadius);
         float sinAlpha = max(sinAngularRadius, 0.1);
         ndotl = dot(normal, toLight);
         if (ndotl < -sinAlpha) { return; }
     }
+#endif
     uint receiverLevel = vsmReceiverLevel(position, projections, push,
-        vsmProjectedReceiverFootprint(position, receiver.footprint, projections[0], push));
+        vsmProjectedReceiverFootprint(position, receiver.footprint, proj0, push));
     if (push.filterMode == 0u) {
         vsmMarkPosition(position, projections, pages, push, receiverLevel, workCounts, pointFaceSelected, markTag);
         return;
     }
     if (push.filterMode == 1u) {
-#if VSM_DIRECTIONAL_MARK || VSM_VIEW_MARK
+#if VSM_DIRECTIONAL_MARK || (VSM_VIEW_MARK && VSM_VIEW_MARK_CELESTIAL)
         if (VSM_DIRECTIONAL_MARK || push.lightType == 0u) {
             vsmMarkDirectionalPCFFootprint(position, normal, toLight, ndotl,
                 projections, pages, push, receiverLevel, workCounts, markTag);
@@ -486,14 +645,11 @@ void vsmMarkReceiver(uint3 id, ShadowPush push, inout VSMMarkReceiver receiver,
         }
 #endif
 #if !VSM_DIRECTIONAL_MARK && !(VSM_VIEW_MARK && !VSM_VIEW_MARK_LOCAL_FILTERED)
-        for (int y = -1; y <= 1; ++y) {
-            for (int x = -1; x <= 1; ++x) {
-                vsmMarkPosition(vsmPCFPosition(position, normal, projections[receiverLevel], push, int2(x, y)),
-                    projections, pages, push, receiverLevel, workCounts, false, markTag);
-            }
-        }
+        vsmMarkLocalPCFFootprint(position, normal, proj0, projections, pages, push, receiverLevel, workCounts, markTag);
 #endif
-    } else if (push.filterMode == 2u) {
+    }
+#if !VSM_VIEW_MARK || VSM_VIEW_MARK_CELESTIAL || VSM_VIEW_MARK_LOCAL_FILTER_MODE == 2
+    else if (push.filterMode == 2u) {
         ShadowPush trace = push;
         trace.rayLength = vsmSearchLength(position, linearDepth, basis, push);
 #if VSM_RECEIVER_COVERAGE_DIAGNOSTICS
@@ -512,7 +668,7 @@ void vsmMarkReceiver(uint3 id, ShadowPush push, inout VSMMarkReceiver receiver,
         coverageData[coverageRecord + kVSMReceiverCoverageLinearDepthOffset] = asuint(linearDepth);
         coverageData[coverageRecord] = 1u;
 #endif
-#if VSM_DIRECTIONAL_MARK || VSM_VIEW_MARK
+#if VSM_DIRECTIONAL_MARK || (VSM_VIEW_MARK && VSM_VIEW_MARK_CELESTIAL)
         if (VSM_DIRECTIONAL_MARK || push.lightType == 0u) {
             float3 right = normalize(cross(abs(toLight.y) < 0.95 ? float3(0, 1, 0) : float3(1, 0, 0), toLight));
             float3 up = cross(toLight, right);
@@ -521,7 +677,7 @@ void vsmMarkReceiver(uint3 id, ShadowPush push, inout VSMMarkReceiver receiver,
             return;
         }
 #endif
-#if !VSM_DIRECTIONAL_MARK && !(VSM_VIEW_MARK && !VSM_VIEW_MARK_LOCAL_FILTERED)
+#if !VSM_DIRECTIONAL_MARK && !(VSM_VIEW_MARK && VSM_VIEW_MARK_LOCAL_FILTER_MODE != 2)
         uint lastPages[VSM_MARK_CACHE_LEVELS];
         [unroll]
         for (uint level = 0u; level < VSM_MARK_CACHE_LEVELS; ++level) { lastPages[level] = 0xffffffffu; }
@@ -581,6 +737,7 @@ void vsmMarkReceiver(uint3 id, ShadowPush push, inout VSMMarkReceiver receiver,
 #endif
     }
 #endif
+#endif
 }
 
 void vsmClearMarkCacheEntries(uint lane)
@@ -617,6 +774,7 @@ void vsmPublishMarkJob(uint lane, ShadowPush push, uint3 counts, uint receiverDi
         }
     }
 #endif
+#if VSM_WORKLOAD_DIAGNOSTICS
     uint4 totals = WaveActiveSum(uint4(counts, receiverDispatch));
     if (WaveIsFirstLane()) {
         if (totals.w != 0u) { vsmWorkAdd(push, kVSMWorkMarkReceiverDispatches, totals.w); }
@@ -624,6 +782,7 @@ void vsmPublishMarkJob(uint lane, ShadowPush push, uint3 counts, uint receiverDi
         if (totals.y != 0u) { vsmWorkAdd(push, kVSMWorkMarkLevelTests, totals.y); }
         if (totals.z != 0u) { vsmWorkAdd(push, kVSMWorkMarkPageRequests, totals.z); }
     }
+#endif
 }
 
 [shader("compute")]
@@ -689,6 +848,7 @@ void vsmMarkViewFace(uint3 id, uint lane, ShadowPush push, uint jobSlot, bool me
 void vsmMarkViewRange(uint3 id, uint lane, StructuredBuffer<ShadowPush> jobs, uint first, uint count,
     bool member, inout VSMMarkReceiver receiver, inout uint pointMaskParity)
 {
+#if VSM_VIEW_MARK_HAS_POINT_LIGHTS
     uint pointFace = 0xffffffffu, pointGroupEnd = 0u;
     uint pointFaceMask = 0u;
     for (uint index = 0u; index < count; ++index) {
@@ -705,6 +865,12 @@ void vsmMarkViewRange(uint3 id, uint lane, StructuredBuffer<ShadowPush> jobs, ui
         // Every lane enters the same face job and its shared-cache barriers.
         vsmMarkViewFace(id, lane, job, jobSlot, member && (!pointGroup || pointFace == job.projectionFace), receiver, pointGroup);
     }
+#else
+    for (uint index = 0u; index < count; ++index) {
+        uint jobSlot = first + index;
+        vsmMarkViewFace(id, lane, jobs[jobSlot], jobSlot, member, receiver, false);
+    }
+#endif
 }
 
 #if VSM_LIGHT_GRID_PROJECTION
@@ -779,6 +945,7 @@ void vsmMarkViewMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, u
         tileMask = uint2(0u);
         for (uint w = 0u; w < warpCount; ++w) { tileMask |= gVsmMarkTileMaskWarps[w]; }
     }
+    if ((tileMask.x | tileMask.y) == 0u) { return; }
     for (uint word = 0u; word < 2u; ++word) {
         uint pending = tileMask[word];
         while (pending != 0u) {

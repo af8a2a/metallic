@@ -34,7 +34,7 @@ using namespace virtual_shadow_map_detail;
 Result<> VirtualShadowMapPhysicalPool::Impl::recordViewMark(CommandBuffer& commands, ResourceRegistry& registry,
     ShadowPush common, uint32_t jobTable, std::span<const VirtualShadowMapFaceRequest> faces,
     const VirtualShadowMapSettings& settings, const ClusterLightGridSnapshot* grid, const ViewConstants& view,
-    bool localFiltered, bool includeCelestial, std::string& log, CPUProfileRecorder* profiler)
+    int localFilterMode, bool includeCelestial, bool hasPointLights, std::string& log, CPUProfileRecorder* profiler)
 {
     CPUProfileScope scope(profiler, "Record VSM view mark");
     VirtualShadowMapProjectionGrid gridData{};
@@ -58,16 +58,19 @@ Result<> VirtualShadowMapPhysicalPool::Impl::recordViewMark(CommandBuffer& comma
     const bool celestial = includeCelestial || grid == nullptr;
     const MarkPermutation permutation{std::countr_zero(settings.pageSize), grid != nullptr,
         settings.cacheEnabled && settings.cacheLayering && settings.filter == VirtualShadowMapFilter::SMRT, settings.collectGPUWork,
-        localFiltered, celestial};
+        celestial, hasPointLights, localFilterMode};
     if (!viewMark || viewMark->permutation != permutation) {
         const auto shift = std::to_string(permutation.pageShift);
+        const auto localFilterModeDefine = std::to_string(permutation.localFilterMode);
         const std::array macros{SlangMacroDefine{"VSM_VIEW_MARK", "1"}, SlangMacroDefine{"VSM_LOCAL_MARK", "1"},
             SlangMacroDefine{"VSM_MARK_PAGE_SHIFT", shift.c_str()}, SlangMacroDefine{"VSM_MARK_CACHE_LEVELS", "12"},
             SlangMacroDefine{"VSM_RECEIVER_MASK", permutation.receiverMask ? "1" : "0"},
             SlangMacroDefine{"VSM_WORKLOAD_DIAGNOSTICS", permutation.gpuWork ? "1" : "0"},
             SlangMacroDefine{"VSM_LIGHT_GRID_PROJECTION", permutation.lightGrid ? "1" : "0"},
-            SlangMacroDefine{"VSM_VIEW_MARK_LOCAL_FILTERED", permutation.localFiltered ? "1" : "0"},
+            SlangMacroDefine{"VSM_VIEW_MARK_LOCAL_FILTERED", permutation.localFilterMode != 0 ? "1" : "0"},
+            SlangMacroDefine{"VSM_VIEW_MARK_LOCAL_FILTER_MODE", localFilterModeDefine.c_str()},
             SlangMacroDefine{"VSM_VIEW_MARK_CELESTIAL", permutation.celestial ? "1" : "0"},
+            SlangMacroDefine{"VSM_VIEW_MARK_HAS_POINT_LIGHTS", permutation.hasPointLights ? "1" : "0"},
             SlangMacroDefine{"VSM_SHARED_PHYSICAL_POOL", "1"}};
         auto& shaders = ShaderRegistry::instance();
         auto shader = shaders.getShader({.moduleName = "Features/VirtualShadowMaps/VSMMark",
@@ -617,9 +620,25 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
         CPUProfileScope markCPU(profiler, "Record VSM marking commands");
         auto markGpu = gpuProfiler ? gpuProfiler->profileScope(commands, "VSM view mark") : RenderGraphExecutionContext::ProfileScope{};
         if (std::ranges::any_of(states, [](const auto& state) { return state->push.clipmapCount != 0; })) {
-            const bool localFiltered = std::ranges::any_of(states, [](const auto& state) {
-                return state->push.lightType != 0u && state->push.filterMode != 0u;
-            });
+            int localFilterMode = 0;
+            bool anyCelestialOrDirectional = false;
+            bool hasPointLights = false;
+            for (size_t i = 0; i < states.size(); ++i) {
+                const auto& state = states[i];
+                if (faces[i].sourceSlot < 2u || state->push.lightType == 0u) {
+                    if (state->push.clipmapCount != 0u && state->push.enabled != 0u) {
+                        anyCelestialOrDirectional = true;
+                    }
+                } else {
+                    if (state->push.lightType == 2u) { hasPointLights = true; }
+                    if (state->push.filterMode == 2u) {
+                        localFilterMode = 2;
+                    } else if (state->push.filterMode == 1u && localFilterMode == 0) {
+                        localFilterMode = 1;
+                    }
+                }
+            }
+            const bool localFiltered = localFilterMode != 0;
             bool splitCelestialMark = !settings.collectGPUWork && markGrid != nullptr && !localFiltered &&
                 device.capabilities().computeSubgroupBallotArithmetic && !layered;
             if (splitCelestialMark) {
@@ -651,7 +670,7 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
                 // between them so both overlap concurrently on disjoint per-face page buffers.
                 if (anyLocalMark) {
                     if (auto r = pool.recordViewMark(commands, *registry, states.front()->push, push.jobs, faces, settings,
-                        markGrid, view, localFiltered, false, log, profiler); !r) { return std::unexpected(r.error()); }
+                        markGrid, view, localFilterMode, false, hasPointLights, log, profiler); !r) { return std::unexpected(r.error()); }
                 }
                 const uint32_t groupsX = (uint32_t(view.current.viewport[1]) + 7u) / 8u;
                 const uint32_t groupsY = (uint32_t(view.current.viewport[2]) + 7u) / 8u;
@@ -665,7 +684,7 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
                 }
             } else {
                 if (auto r = pool.recordViewMark(commands, *registry, states.front()->push, push.jobs, faces, settings,
-                    markGrid, view, localFiltered, true, log, profiler); !r) { return std::unexpected(r.error()); }
+                    markGrid, view, localFilterMode, anyCelestialOrDirectional, hasPointLights, log, profiler); !r) { return std::unexpected(r.error()); }
             }
             if (auto r = publishSubset(false, false, true, settings.collectGPUWork, layered); !r) { return std::unexpected(r.error()); }
         }

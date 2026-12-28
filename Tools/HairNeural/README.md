@@ -251,19 +251,23 @@ spot lighting) against linear FP32 `32 x 4 = 128 spp`, `maxDepth = 24` Hardware 
   bit-exact at `16.69 / 16.44 dB`).
 - **HWRT Lumen GI Mode** (`groom-orange-tabby-neural-lumen`): replaces cool white `WhiteStudio02`
   IBL with physically shadowed multi-bounce warm walnut/limewash indirect radiance via HWRT
-  `SurfaceCache` (`0.002 ms`) + `Radiosity` (`0.076 ms`) + `RadianceCache` (`0.200 ms`) +
-  `TranslucencyVolume` (`0.603 ms`) + `ReSTIR Gather` (`1.710 ms`) + `Temporal` (`0.870 ms`) =
-  **`3.46 ms` total Lumen GI** (`Fiber` overhead only `+0.31 / +0.83 / +1.04 ms` via per-pixel RC
-  caching; VSM `Shadows` `17.7–18.0 ms` on 773K static triangles).
+  `SurfaceCache` (`0.002 ms`) + `Radiosity` (`0.075 ms`) + `RadianceCache` (`0.202 ms`) +
+  `TranslucencyVolume` (`0.600 ms`) + `ReSTIR Gather` (`1.71 ms`) + `Temporal` (`0.87 ms`) =
+  **`3.46–3.61 ms` total Lumen GI** (`Fiber` overhead `+0.06 / +0.94 / +0.56 ms` via per-pixel RC
+  caching; VSM `Shadows` optimized from `17.7–18.1 ms` down to **`4.12–4.37 ms`** via local-PCF
+  filter-mode/celestial/point-light shader specialization, 4-corner local PCF footprint marking in
+  `ReceiverMarking.slang`, and uniform-descriptor same-page `vsmFilterLocalSpotPCF` in
+  `ShadowFiltering.slang`, cutting `VSM view mark` `9.3 -> 1.55 ms` and `VSM one-pass projection`
+  `8.0 -> 2.28 ms` with bit-identical shadow quality).
 
-| Mode (Photometric, `1920x1080`, CoopVec FP16) | `furOnly` PSNR / MAE | Fur Lab $\Delta L$ / $\Delta a$ / $\Delta b$ / $\Delta C$ / $\Delta E$ | `catRoi` (`524K` px) | `Bogu` Shelf/Wall | `Face` / `Body` / `Dark` Fur | `Fiber` / `Lumen GI` / `Total` |
+| Mode (Photometric, `1920x1080`, CoopVec FP16) | `furOnly` PSNR / MAE | Fur Lab $\Delta L$ / $\Delta a$ / $\Delta b$ / $\Delta C$ / $\Delta E$ | `catRoi` (`524K` px) | `Bogu` Shelf/Wall | `Face` / `Body` / `Dark` Fur | `Fiber` / `Lumen GI` / `Shadows` / `Total` |
 |---|---|---|---:|---:|---|---:|
-| IBL `DualScattering` | `16.18 dB` / `0.1189` | `+6.27` / `-1.25` / `-3.04` / `-3.34` / `16.48` | `14.47 dB` | `12.97 dB` | `14.77` / `16.46` / `13.54 dB` | `3.21` / `0.00` / `12.89 ms` |
-| IBL `Neural Balanced` (`2x32`) | `15.95 dB` / `0.1238` | `+7.24` / `-2.45` / `-4.39` / `-4.98` / `17.24` | `14.38 dB` | `12.97 dB` | `15.59` / `15.98` / `13.99 dB` | `5.14` / `0.00` / `15.11 ms` |
-| IBL `Neural Quality` (`4x64`) | `16.27 dB` / `0.1167` | `+4.96` / `-1.85` / `-4.74` / `-5.11` / `16.30` | `14.50 dB` | `12.98 dB` | `14.95` / `16.52` / `14.58 dB` | `6.54` / `0.00` / `16.18 ms` |
-| **Lumen GI `DualScattering`** | **`18.55 dB` (`+2.37`)** / `0.0895` | **`+0.06`** / **`-0.22`** / **`-2.12`** / **`-2.08`** / **`13.53`** | **`18.85 dB` (`+4.38`)** | **`19.28 dB` (`+6.31`)** | `15.66` / `19.34` / `18.29 dB` | `3.52` / `3.46` / `34.94 ms` |
-| **Lumen GI `Neural Balanced`** | **`17.59 dB` (`+1.64`)** / `0.1016` | `+3.11` / `-1.94` / `-4.51` / `-4.90` / `14.90` | **`18.25 dB` (`+3.87`)** | **`19.28 dB` (`+6.31`)** | **`16.29`** / `17.84` / `17.44 dB` | `5.97` / `3.47` / `37.68 ms` |
-| **Lumen GI `Neural Quality`** | **`17.95 dB` (`+1.68`)** / `0.0948` | **`+0.50`** / `-1.30` / `-4.99` / `-5.13` / **`13.98`** | **`18.48 dB` (`+3.98`)** | **`19.29 dB` (`+6.31`)** | `15.47` / `18.57` / **`18.74 dB`** | `7.58` / `3.46` / `39.09 ms` |
+| IBL `DualScattering` | `16.18 dB` / `0.1189` | `+6.27` / `-1.25` / `-3.04` / `-3.34` / `16.48` | `14.47 dB` | `12.97 dB` | `14.77` / `16.46` / `13.54 dB` | `3.36` / `0.00` / `0.00` / `13.65 ms` |
+| IBL `Neural Balanced` (`2x32`) | `15.95 dB` / `0.1238` | `+7.24` / `-2.45` / `-4.39` / `-4.98` / `17.24` | `14.38 dB` | `12.97 dB` | `15.59` / `15.98` / `13.99 dB` | `5.23` / `0.00` / `0.00` / `14.99 ms` |
+| IBL `Neural Quality` (`4x64`) | `16.27 dB` / `0.1167` | `+4.96` / `-1.85` / `-4.74` / `-5.11` / `16.30` | `14.50 dB` | `12.98 dB` | `14.95` / `16.52` / `14.58 dB` | `6.55` / `0.00` / `0.00` / `16.38 ms` |
+| **Lumen GI `DualScattering`** | **`18.55 dB` (`+2.37`)** / `0.0895` | **`+0.06`** / **`-0.22`** / **`-2.12`** / **`-2.08`** / **`13.53`** | **`18.85 dB` (`+4.38`)** | **`19.28 dB` (`+6.31`)** | `15.66` / `19.33` / `18.29 dB` | `3.42` / `3.48` / **`4.34`** / **`21.53 ms`** |
+| **Lumen GI `Neural Balanced`** | **`17.59 dB` (`+1.64`)** / `0.1016` | `+3.11` / `-1.94` / `-4.51` / `-4.90` / `14.90` | **`18.25 dB` (`+3.87`)** | **`19.28 dB` (`+6.31`)** | **`16.29`** / `17.84` / `17.44 dB` | `6.17` / `3.46` / **`4.37`** / **`24.57 ms`** |
+| **Lumen GI `Neural Quality`** | **`17.95 dB` (`+1.68`)** / `0.0948` | **`+0.50`** / `-1.30` / `-4.99` / `-5.13` / **`13.98`** | **`18.48 dB` (`+3.98`)** | **`19.29 dB` (`+6.31`)** | `15.47` / `18.56` / **`18.74 dB`** | `7.11` / `3.61` / **`4.12`** / **`25.22 ms`** |
 
 Under authored sample settings (`strandVariation = 0.24`), Lumen GI reaches **`18.02 dB` (`MAE 0.0937`,
 $\Delta L = -0.04$, `Dark` `18.98 dB`, `catRoi` `18.53 dB`)** on `Neural Quality`, **`17.72 dB`

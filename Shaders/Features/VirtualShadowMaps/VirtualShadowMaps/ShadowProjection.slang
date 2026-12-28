@@ -8,6 +8,9 @@
 #ifndef VSM_ONE_PASS_LOCAL_FILTERED
 #define VSM_ONE_PASS_LOCAL_FILTERED 1
 #endif
+#ifndef VSM_ONE_PASS_LOCAL_FILTER_MODE
+#define VSM_ONE_PASS_LOCAL_FILTER_MODE -1
+#endif
 // Local-only hard one-pass projection skips tiles with zero active local lights,
 // so staging a 10x10 LDS depth tile and syncing every tile is net negative there.
 #if VSM_ONE_PASS_PROJECTION && VSM_LIGHT_GRID_PROJECTION && VSM_ONE_PASS_DIR_FILTER_MODE == -3 && !VSM_ONE_PASS_LOCAL_FILTERED
@@ -52,7 +55,7 @@ bool vsmLoadProjectionReceiverFromTile(uint2 pixel, ShadowPush push, out VSMProj
     VSMReceiverBasis basis = gVsmTileBasis;
     if (any(pixel >= uint2(basis.viewportSize))) { return false; }
     receiver.valid = vsmReceiverFromTile(pixel, basis, receiver.position, receiver.linearDepth);
-#if VSM_PROJECTION_FILTER_MODE == 0 || VSM_PROJECTION_FILTER_MODE == 1 || (VSM_ONE_PASS_PROJECTION && VSM_ONE_PASS_DIR_FILTER_MODE == -3 && !VSM_ONE_PASS_LOCAL_FILTERED)
+#if VSM_PROJECTION_FILTER_MODE == 0 || VSM_PROJECTION_FILTER_MODE == 1 || (VSM_ONE_PASS_PROJECTION && VSM_ONE_PASS_DIR_FILTER_MODE == -3 && (!VSM_ONE_PASS_LOCAL_FILTERED || VSM_ONE_PASS_LOCAL_FILTER_MODE == 1))
     receiver.searchLength = 0.0;
 #else
     receiver.searchLength = vsmSearchLength(receiver.position, receiver.linearDepth, basis, push);
@@ -154,6 +157,7 @@ bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
     float3 normal = receiver.normal;
     float3 toLight = float3(0.0);
     float ndotl = 0.0;
+#if !VSM_ONE_PASS_PROJECTION || VSM_ONE_PASS_DIR_FILTER_MODE != -3
     if (kDirectionalOnly || (!kLocalHardOnly && push.lightType == 0u)) {
         toLight = normalize(proj0.rowZ.xyz);
         float sinAlpha = max(sin(push.angularRadius), 0.1);
@@ -163,6 +167,7 @@ bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
             return true;
         }
     }
+#endif
     StructuredBuffer<uint4> pages = resolveUniform(ResourceHandle<StructuredBuffer<uint4>>(push.pages));
     uint receiverLevel = vsmReceiverLevel(position, projections, push,
         vsmProjectedReceiverFootprint(position, receiver.footprint, proj0, push), useGroupCache);
@@ -174,9 +179,7 @@ bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
     // Any fine-work overflow invalidates the entire partial fine atlas. The
     // independent coarse draw always traverses every caster slot.
     bool allowClipmaps = statistics[5] == 0u;
-#if VSM_DIRECTIONAL_PROJECTION || VSM_ONE_PASS_PROJECTION
     bool ownReceiverMapping = false;
-#endif
     if (allowClipmaps) {
         if (kLocalHardOnly) {
             // Local mip levels share identical projection rows (rowX..rowW);
@@ -190,16 +193,10 @@ bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
                     uint2 texel = virtualShadowMapLocalTexel(p.xy, projection.page.y * push.pageSize);
                     uint page = vsmVirtualPage(texel, projection, push.pageSize);
                     uint mappedPhysical, mappedLevel;
-#if VSM_DIRECTIONAL_PROJECTION || VSM_ONE_PASS_PROJECTION
                     bool isOwnMapping;
                     if (vsmLookupPropagated(position, float2(projection.rowX.w, projection.rowY.w),
                             page, p, texel, projections, pages, push, level,
                             mappedPhysical, mappedLevel, isOwnMapping, useGroupCache)) {
-#else
-                    if (vsmLookupPropagated(position, float2(projection.rowX.w, projection.rowY.w),
-                            page, p, texel, projections, pages, push, level,
-                            mappedPhysical, mappedLevel, useGroupCache)) {
-#endif
                         if (mappedLevel == push.clipmapCount) { break; }
                         physicalPage = mappedPhysical; selectedLevel = mappedLevel;
                         projected = p; virtualTexel = texel;
@@ -227,19 +224,13 @@ bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
                     vsmVirtualTexel(p, projection, push.pageSize);
                 uint page = vsmVirtualPage(texel, projection, push.pageSize);
                 uint mappedPhysical, mappedLevel;
-#if VSM_DIRECTIONAL_PROJECTION || VSM_ONE_PASS_PROJECTION
                 bool isOwnMapping;
                 if (vsmLookupPropagated(position, float2(projection.rowX.w, projection.rowY.w),
                         page, p, texel, projections, pages, push, level,
                         mappedPhysical, mappedLevel, isOwnMapping, useGroupCache)) {
-                    if ((kDirectionalOnly || push.lightType == 0u) && level == receiverLevel && isOwnMapping) {
+                    if ((kDirectionalOnly || push.lightType == 0u || push.lightType == 1u) && level == receiverLevel && isOwnMapping) {
                         ownReceiverMapping = true;
                     }
-#else
-                if (vsmLookupPropagated(position, float2(projection.rowX.w, projection.rowY.w),
-                        page, p, texel, projections, pages, push, level,
-                        mappedPhysical, mappedLevel, useGroupCache)) {
-#endif
                     if (mappedLevel == push.clipmapCount) { break; }
                     physicalPage = mappedPhysical; selectedLevel = mappedLevel;
                     projected = p; virtualTexel = texel;
@@ -313,26 +304,35 @@ bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
                 projected, virtualTexel, physicalPage,
                 projections, trace, filterCounts, useGroupCache);
 #elif VSM_ONE_PASS_PROJECTION
-#ifndef VSM_ONE_PASS_LOCAL_FILTERED
-#define VSM_ONE_PASS_LOCAL_FILTERED 1
-#endif
-// Local-only hard one-pass projection skips tiles with zero active local lights,
-// so staging a 10x10 LDS depth tile and syncing every tile is net negative there.
-#if VSM_ONE_PASS_PROJECTION && VSM_LIGHT_GRID_PROJECTION && VSM_ONE_PASS_DIR_FILTER_MODE == -3 && !VSM_ONE_PASS_LOCAL_FILTERED
-#define VSM_PROJECTION_USES_DEPTH_TILE 0
-#else
-#define VSM_PROJECTION_USES_DEPTH_TILE 1
-#endif
+#if VSM_ONE_PASS_DIR_FILTER_MODE != -3
             if (kDirectionalOnly || (VSM_ONE_PASS_LOCAL_FILTERED == 0) || push.lightType == 0u) {
                 visibility = vsmFilterVisibilityDirectional(position, normal, toLight, ndotl,
                     receiverLevel, id.xy, allowClipmaps, ownReceiverMapping,
                     projected, virtualTexel, physicalPage,
                     projections, trace, filterCounts, useGroupCache);
-            } else {
+            } else
+#endif
+#if VSM_PROJECTION_FILTER_MODE != 2 && VSM_ONE_PASS_LOCAL_FILTER_MODE != 2
+            if (push.lightType == 1u && (VSM_ONE_PASS_LOCAL_FILTER_MODE == 1 || push.filterMode == 1u)) {
+                visibility = vsmFilterLocalSpotPCF(position, normal, receiverLevel,
+                    allowClipmaps, ownReceiverMapping, virtualTexel, physicalPage,
+                    projections, trace, filterCounts, useGroupCache);
+            } else
+#endif
+            {
                 visibility = vsmFilterVisibility(position, normal, receiverLevel, id.xy, projections, trace, filterCounts, useGroupCache);
             }
 #else
-            visibility = vsmFilterVisibility(position, normal, receiverLevel, id.xy, projections, trace, filterCounts, useGroupCache);
+#if VSM_PROJECTION_FILTER_MODE != 2
+            if (push.lightType == 1u && (VSM_PROJECTION_FILTER_MODE == 1 || push.filterMode == 1u)) {
+                visibility = vsmFilterLocalSpotPCF(position, normal, receiverLevel,
+                    allowClipmaps, ownReceiverMapping, virtualTexel, physicalPage,
+                    projections, trace, filterCounts, useGroupCache);
+            } else
+#endif
+            {
+                visibility = vsmFilterVisibility(position, normal, receiverLevel, id.xy, projections, trace, filterCounts, useGroupCache);
+            }
 #endif
             return true;
         }

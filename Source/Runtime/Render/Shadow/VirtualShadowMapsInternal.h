@@ -261,7 +261,8 @@ struct VirtualShadowMapPhysicalPool::Impl
     struct MarkPermutation
     {
         int pageShift;
-        bool lightGrid, receiverMask, gpuWork, localFiltered, celestial;
+        bool lightGrid, receiverMask, gpuWork, celestial, hasPointLights;
+        int localFilterMode;
         bool operator==(const MarkPermutation&) const = default;
     };
     struct MarkPipeline
@@ -292,8 +293,8 @@ struct VirtualShadowMapPhysicalPool::Impl
     std::vector<BufferBarrierDesc> barriers, activeViewBarriers;
     Result<> recordViewMark(CommandBuffer& commands, ResourceRegistry& registry, ShadowPush common, uint32_t jobTable,
         std::span<const VirtualShadowMapFaceRequest> faces, const VirtualShadowMapSettings& settings,
-        const ClusterLightGridSnapshot* grid, const ViewConstants& view, bool localFiltered, bool includeCelestial,
-        std::string& log, CPUProfileRecorder* profiler);
+        const ClusterLightGridSnapshot* grid, const ViewConstants& view, int localFilterMode, bool includeCelestial,
+        bool hasPointLights, std::string& log, CPUProfileRecorder* profiler);
 };
 
 struct VirtualShadowMaps::Programs
@@ -342,6 +343,7 @@ struct VirtualShadowMaps::Programs
     std::unique_ptr<ComputePipeline> prepareHierarchyHZB, resetHierarchyPost, retestHierarchyHZB, finalizeHierarchyPost;
     int onePassPageShift = -1;
     bool onePassLocalFiltered = false;
+    int onePassLocalFilterMode = -2;
     int onePassDirFilterMode = -2;
     std::array<std::unique_ptr<ShaderModule>, 2> onePassShaders;
     std::array<std::unique_ptr<ComputePipeline>, 2> onePassComputes;

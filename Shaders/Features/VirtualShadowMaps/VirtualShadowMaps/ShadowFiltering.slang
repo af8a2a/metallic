@@ -27,6 +27,9 @@ float vsmRayDepth(float depth, ShadowProjection projection, uint2 virtualTexel, 
 #ifndef VSM_ONE_PASS_DIR_FILTER_MODE
 #define VSM_ONE_PASS_DIR_FILTER_MODE -1
 #endif
+#ifndef VSM_ONE_PASS_LOCAL_FILTER_MODE
+#define VSM_ONE_PASS_LOCAL_FILTER_MODE -1
+#endif
 #if VSM_PROJECTION_FILTER_MODE != 2 && VSM_ONE_PASS_DIR_FILTER_MODE != 2
 float vsmFilterDirectionalPCF(float3 position, float3 normal, float3 toLight, float ndotl,
     uint receiverLevel, bool allowClipmaps, bool ownReceiverMapping,
@@ -412,12 +415,285 @@ float vsmFilterVisibility(float3 position, float3 normal, uint receiverLevel, ui
         statistics[5] == 0u, false, float3(0.0), uint2(0u), 0xffffffffu, projections, push, filterCounts, useGroupCache);
 }
 #else
+#ifndef VSM_ONE_PASS_LOCAL_FILTER_MODE
+#define VSM_ONE_PASS_LOCAL_FILTER_MODE -1
+#endif
+
+#if VSM_PROJECTION_FILTER_MODE != 2 && !(VSM_ONE_PASS_PROJECTION && VSM_ONE_PASS_LOCAL_FILTER_MODE == 2)
+// Fast 3x3 PCF filter for spot lights (push.lightType == 1u). All spot mip levels
+// share identical perspective rows and uniform face descriptors, eliminating
+// resolveNonUniform waterfalls, repeated projection loads, and redundant page lookups.
+float vsmFilterLocalSpotPCF(float3 position, float3 normal, uint receiverLevel,
+    bool allowClipmaps, bool ownReceiverMapping, uint2 receiverVirtualTexel, uint receiverPhysicalPage,
+    StructuredBuffer<ShadowProjection> projections, ShadowPush push, inout uint3 filterCounts, bool useGroupCache)
+{
+    ShadowProjection proj0 = vsmGetCachedProjection(projections, 0u, useGroupCache);
+    uint axis0 = proj0.page.y;
+    uint axisR = max(1u, axis0 >> receiverLevel);
+#if VSM_PROJECTION_PAGE_SHIFT >= 0
+    uint receiverRes = axisR << VSM_PROJECTION_PAGE_SHIFT;
+#else
+    uint receiverRes = axisR * push.pageSize;
+#endif
+    float3 origin = proj0.originNear.xyz;
+    float nearPlane = proj0.originNear.w;
+    float bias = proj0.metric.z;
+    float tangent = proj0.metric.x;
+    float tan2 = tangent * tangent;
+    float3 projRight = normalize(proj0.rowX.xyz);
+    float3 projUp = normalize(proj0.rowY.xyz);
+    float3 projForward = normalize(proj0.rowW.xyz);
+    float depthScale = dot(proj0.rowZ.xyz, projForward);
+    float depthOffset = dot(proj0.rowZ, float4(origin, 1.0));
+    float nF = dot(normal, projForward);
+    float nR = dot(normal, projRight) * tangent;
+    float nU = dot(normal, projUp) * tangent;
+    float planeD0 = dot(normal, position - origin);
+
+    float axial0 = dot(proj0.rowW, float4(position, 1.0));
+    float scale = push.pcfRadius * (2.0 * max(axial0, nearPlane) * tangent / float(receiverRes));
+    float3 toLight = normalize(origin - position);
+    float denomL = dot(normal, toLight);
+    float3 stepX = projRight * scale;
+    float3 stepY = projUp * scale;
+    if (abs(denomL) > 1e-5) {
+        float invDenomL = 1.0 / denomL;
+        stepX -= toLight * (dot(normal, stepX) * invDenomL);
+        stepY -= toLight * (dot(normal, stepY) * invDenomL);
+    }
+    float dPlaneDX = dot(normal, stepX);
+    float dPlaneDY = dot(normal, stepY);
+
+    float4 clipC = vsmProjectClip(position, proj0);
+    float4 dClipX = float4(dot(proj0.rowX.xyz, stepX), dot(proj0.rowY.xyz, stepX),
+                           dot(proj0.rowZ.xyz, stepX), dot(proj0.rowW.xyz, stepX));
+    float4 dClipY = float4(dot(proj0.rowX.xyz, stepY), dot(proj0.rowY.xyz, stepY),
+                           dot(proj0.rowZ.xyz, stepY), dot(proj0.rowW.xyz, stepY));
+
+    VSMAtlas atlas = resolveUniform(ResourceHandle<VSMAtlas>(push.atlas));
+
+    // Fast path: when center is own-mapped on receiverLevel and all 9 taps stay
+    // inside the spot frustum and the exact same virtual/physical page, read all
+    // 9 texels directly from the resolved atlas page with zero page-table loads.
+    if (ownReceiverMapping) {
+        float4 c00 = clipC - dClipX - dClipY;
+        float4 c10 = clipC + dClipX - dClipY;
+        float4 c01 = clipC - dClipX + dClipY;
+        float4 c11 = clipC + dClipX + dClipY;
+        if (min(min(c00.w, c10.w), min(c01.w, c11.w)) > 0.0) {
+            float3 p00 = c00.xyz / c00.w;
+            float3 p10 = c10.xyz / c10.w;
+            float3 p01 = c01.xyz / c01.w;
+            float3 p11 = c11.xyz / c11.w;
+            float3 lo = min(min(p00, p10), min(p01, p11));
+            float3 hi = max(max(p00, p10), max(p01, p11));
+            if (all(lo.xy >= -1.0) && all(hi.xy <= 1.0) && lo.z >= 0.0 && hi.z <= 1.0) {
+                uint2 minTexel = virtualShadowMapLocalTexel(lo.xy, receiverRes);
+                uint2 maxTexel = virtualShadowMapLocalTexel(hi.xy, receiverRes);
+#if VSM_PROJECTION_PAGE_SHIFT >= 0
+                uint2 minPage = minTexel >> VSM_PROJECTION_PAGE_SHIFT;
+                uint2 maxPage = maxTexel >> VSM_PROJECTION_PAGE_SHIFT;
+                uint2 centerPage = receiverVirtualTexel >> VSM_PROJECTION_PAGE_SHIFT;
+#else
+                uint2 minPage = minTexel / push.pageSize;
+                uint2 maxPage = maxTexel / push.pageSize;
+                uint2 centerPage = receiverVirtualTexel / push.pageSize;
+#endif
+                if (all(minPage == maxPage) && all(minPage == centerPage)) {
+                    uint2 physical = vsmPhysicalPageCoord(receiverPhysicalPage, push.physicalPagesX);
+                    uint2 pageOrigin;
+                    uint atlasLayer;
+                    vsmAtlasPageBase(physical, push, pageOrigin, atlasLayer);
+                    float invRes = 2.0 / float(receiverRes);
+                    float sum = 0.0;
+                    [unroll]
+                    for (int y = -1; y <= 1; ++y) {
+                        float4 clipRow = clipC + dClipY * float(y);
+                        float planeRow = planeD0 + dPlaneDY * float(y);
+                        [unroll]
+                        for (int x = -1; x <= 1; ++x) {
+                            float4 c = clipRow + dClipX * float(x);
+                            uint2 texel = virtualShadowMapLocalTexel(c.xy / c.w, receiverRes);
+                            float storedDepth = vsmAtlasLoadPage(atlas, pageOrigin, atlasLayer, vsmPageLocalTexel(texel, push.pageSize));
+                            if (storedDepth == 0.0) {
+                                sum += 1.0;
+                            } else {
+                                float2 sampleNDC = fma(float2(texel) + 0.5, float2(invRes), float2(-1.0));
+                                float denom = fma(nR, sampleNDC.x, fma(nU, sampleNDC.y, nF));
+                                float rayLen = sqrt(fma(tan2, dot(sampleNDC, sampleNDC), 1.0));
+                                float planeD = planeRow + dPlaneDX * float(x);
+                                float t = abs(denom) > 1e-5 * rayLen ? (planeD / denom) : 0.0;
+                                float compare;
+                                if (t > 0.0 && isfinite(t)) {
+                                    compare = t <= nearPlane ? 1.0 :
+                                        (depthScale + depthOffset / max(t - bias / rayLen, nearPlane));
+                                } else {
+                                    float3 tapDelta = (position + stepX * float(x) + stepY * float(y)) - origin;
+                                    float axial = c.w;
+                                    compare = axial <= nearPlane ? 1.0 :
+                                        (depthScale + depthOffset / max(axial * (1.0 - bias / length(tapDelta)), nearPlane));
+                                }
+                                sum += compare >= storedDepth ? 1.0 : 0.0;
+                            }
+                        }
+                    }
+                    filterCounts.x += 9u;
+                    vsmWorkAdd(push, kVSMWorkProjectionAtlasLoads, 9u);
+                    return sum / 9.0;
+                }
+            }
+        }
+    }
+
+    // Boundary / ancestor / coarse fallback: still uses uniform spot descriptors,
+    // hoisted projection math, and a 1-entry last-page cache across the 9 taps.
+    StructuredBuffer<uint4> pages = resolveUniform(ResourceHandle<StructuredBuffer<uint4>>(push.pages));
+    uint pagesPerLevel = push.virtualPagesPerAxis * push.virtualPagesPerAxis;
+    uint tableSize = push.clipmapCount * pagesPerLevel + 1u;
+    uint coarsePage = tableSize - 1u;
+    uint lastSourcePage = 0xffffffffu;
+    uint lastPhysicalPage = 0xffffffffu;
+    uint lastTargetLevel = push.clipmapCount;
+    float sum = 0.0;
+    for (int y = -1; y <= 1; ++y) {
+        float4 clipRow = clipC + dClipY * float(y);
+        float planeRow = planeD0 + dPlaneDY * float(y);
+        for (int x = -1; x <= 1; ++x) {
+            ++filterCounts.x;
+            float4 c = clipRow + dClipX * float(x);
+            if (c.w <= 0.0) { sum += 1.0; continue; }
+            float3 p = c.xyz / c.w;
+            if (any(p.xy < -1.0) || any(p.xy > 1.0) || p.z < 0.0 || p.z > 1.0) { sum += 1.0; continue; }
+
+            uint physicalPage = 0xffffffffu;
+            uint targetLevel = push.clipmapCount;
+            uint2 texel = uint2(0u);
+            if (allowClipmaps) {
+                uint2 fineTexel = virtualShadowMapLocalTexel(p.xy, receiverRes);
+#if VSM_PROJECTION_PAGE_SHIFT >= 0
+                uint2 pageCoord = fineTexel >> VSM_PROJECTION_PAGE_SHIFT;
+#else
+                uint2 pageCoord = fineTexel / push.pageSize;
+#endif
+                uint sourcePage = receiverLevel * pagesPerLevel + pageCoord.y * axisR + pageCoord.x;
+                if (sourcePage == lastSourcePage) {
+                    physicalPage = lastPhysicalPage;
+                    targetLevel = lastTargetLevel;
+                    if (targetLevel == receiverLevel) {
+                        texel = fineTexel;
+                    } else if (targetLevel < push.clipmapCount) {
+                        uint targetAxis = max(1u, axis0 >> targetLevel);
+#if VSM_PROJECTION_PAGE_SHIFT >= 0
+                        texel = virtualShadowMapLocalTexel(p.xy, targetAxis << VSM_PROJECTION_PAGE_SHIFT);
+#else
+                        texel = virtualShadowMapLocalTexel(p.xy, targetAxis * push.pageSize);
+#endif
+                    }
+                } else {
+                    uint4 mapping = pages[tableSize + sourcePage];
+                    vsmWorkAdd(push, kVSMWorkProjectionMappingLoads, 1u);
+                    if (mapping.w == 1u) {
+                        physicalPage = mapping.x;
+                        targetLevel = receiverLevel;
+                        texel = fineTexel;
+                        lastSourcePage = sourcePage;
+                        lastPhysicalPage = physicalPage;
+                        lastTargetLevel = targetLevel;
+                    } else if (mapping.w != 0u) {
+                        uint mappedLevel = vsmMappingLevel(mapping.y);
+                        if (mappedLevel < push.clipmapCount) {
+                            physicalPage = mapping.x;
+                            targetLevel = mappedLevel;
+                            uint targetAxis = max(1u, axis0 >> targetLevel);
+#if VSM_PROJECTION_PAGE_SHIFT >= 0
+                            texel = virtualShadowMapLocalTexel(p.xy, targetAxis << VSM_PROJECTION_PAGE_SHIFT);
+#else
+                            texel = virtualShadowMapLocalTexel(p.xy, targetAxis * push.pageSize);
+#endif
+                            vsmWorkAdd(push, kVSMWorkProjectionMappedAncestors, 1u);
+                        }
+                        lastSourcePage = sourcePage;
+                        lastPhysicalPage = physicalPage;
+                        lastTargetLevel = targetLevel;
+                    } else {
+                        vsmWorkAdd(push, kVSMWorkProjectionMappingSlowPaths, 1u);
+                        for (uint level = receiverLevel; level < push.clipmapCount; ++level) {
+                            uint axis = max(1u, axis0 >> level);
+#if VSM_PROJECTION_PAGE_SHIFT >= 0
+                            uint2 lvlTexel = virtualShadowMapLocalTexel(p.xy, axis << VSM_PROJECTION_PAGE_SHIFT);
+                            uint2 lvlPage = lvlTexel >> VSM_PROJECTION_PAGE_SHIFT;
+#else
+                            uint2 lvlTexel = virtualShadowMapLocalTexel(p.xy, axis * push.pageSize);
+                            uint2 lvlPage = lvlTexel / push.pageSize;
+#endif
+                            uint page = level * pagesPerLevel + lvlPage.y * axis + lvlPage.x;
+                            vsmWorkAdd(push, kVSMWorkProjectionPageTableLoads, 1u);
+                            uint4 entry = pages[page];
+                            if (entry.x == 0xffffffffu || (entry.y & 2u) == 0u || (entry.w & 1u) == 0u) { continue; }
+                            physicalPage = entry.x;
+                            targetLevel = level;
+                            texel = lvlTexel;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (physicalPage == 0xffffffffu) {
+                vsmWorkAdd(push, kVSMWorkProjectionPageTableLoads, 1u);
+                uint4 entry = pages[coarsePage];
+                if ((entry.y & 2u) == 0u || (entry.w & 1u) == 0u) {
+                    ++filterCounts.z;
+                    sum += 1.0;
+                    continue;
+                }
+                physicalPage = entry.x;
+                targetLevel = push.clipmapCount;
+                texel = virtualShadowMapLocalTexel(p.xy, push.pageSize);
+                ++filterCounts.y;
+            }
+
+            uint2 physical = vsmPhysicalPageCoord(physicalPage, push.physicalPagesX);
+            uint2 atlasTexel = vsmAtlasTexelFromVirtual(physical, texel, push.pageSize);
+            float storedDepth = vsmAtlasLoad(atlas, atlasTexel, push);
+            vsmWorkAdd(push, kVSMWorkProjectionAtlasLoads, 1u);
+            if (storedDepth == 0.0) {
+                sum += 1.0;
+            } else {
+                uint targetAxis = targetLevel == push.clipmapCount ? 1u : max(1u, axis0 >> targetLevel);
+#if VSM_PROJECTION_PAGE_SHIFT >= 0
+                float invRes = 2.0 / float(targetAxis << VSM_PROJECTION_PAGE_SHIFT);
+#else
+                float invRes = 2.0 / float(targetAxis * push.pageSize);
+#endif
+                float2 sampleNDC = fma(float2(texel) + 0.5, float2(invRes), float2(-1.0));
+                float denom = fma(nR, sampleNDC.x, fma(nU, sampleNDC.y, nF));
+                float invRayLen = rsqrt(fma(tan2, dot(sampleNDC, sampleNDC), 1.0));
+                float planeD = planeRow + dPlaneDX * float(x);
+                float t = abs(denom) * invRayLen > 1e-5 ? (planeD / denom) : 0.0;
+                float compare;
+                if (t > 0.0 && isfinite(t)) {
+                    compare = t <= nearPlane ? 1.0 :
+                        (depthScale + depthOffset / max(t - bias * invRayLen, nearPlane));
+                } else {
+                    float3 tapDelta = (position + stepX * float(x) + stepY * float(y)) - origin;
+                    float axial = c.w;
+                    compare = axial <= nearPlane ? 1.0 :
+                        (depthScale + depthOffset / max(axial * (1.0 - bias * rsqrt(dot(tapDelta, tapDelta))), nearPlane));
+                }
+                sum += compare >= storedDepth ? 1.0 : 0.0;
+            }
+        }
+    }
+    return sum / 9.0;
+}
+#endif
+
 float vsmFilterVisibility(float3 position, float3 normal, uint receiverLevel, uint2 pixel,
     StructuredBuffer<ShadowProjection> projections, ShadowPush push, inout uint3 filterCounts, bool useGroupCache = false)
 {
     ShadowProjection receiverProj = vsmGetCachedProjection(projections, receiverLevel, useGroupCache);
-#if VSM_PROJECTION_FILTER_MODE != 2
-    if (VSM_PROJECTION_FILTER_MODE == 1 || push.filterMode == 1u) {
+#if VSM_PROJECTION_FILTER_MODE != 2 && !(VSM_ONE_PASS_PROJECTION && VSM_ONE_PASS_LOCAL_FILTER_MODE == 2)
+    if (VSM_PROJECTION_FILTER_MODE == 1 || (VSM_ONE_PASS_PROJECTION && VSM_ONE_PASS_LOCAL_FILTER_MODE == 1) || push.filterMode == 1u) {
         float sum = 0.0;
         for (int y = -1; y <= 1; ++y) {
             for (int x = -1; x <= 1; ++x) {
@@ -431,7 +707,7 @@ float vsmFilterVisibility(float3 position, float3 normal, uint receiverLevel, ui
         return sum / 9.0;
     }
 #endif
-#if VSM_PROJECTION_FILTER_MODE == 1
+#if VSM_PROJECTION_FILTER_MODE == 1 || (VSM_ONE_PASS_PROJECTION && VSM_ONE_PASS_LOCAL_FILTER_MODE == 1)
     return 1.0;
 #else
     float visibility = 0.0;

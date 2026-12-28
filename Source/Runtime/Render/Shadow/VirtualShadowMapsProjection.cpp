@@ -260,6 +260,7 @@ Result<> VirtualShadowMaps::projectOnePassPrepared(CommandBuffer& commands,
     const uint32_t variant = lightGrid ? 1u : 0u;
     const int pageShift = std::has_single_bit(first.push.pageSize) ? int(std::countr_zero(first.push.pageSize)) : -1;
     bool anyLocalFiltered = false;
+    int localFilterMode = -2;
     int dirFilterMode = -2;
     uint32_t celestialDirectionalCount = 0u, localGroupCount = 0u;
     for (const auto& group : groups) {
@@ -272,23 +273,36 @@ Result<> VirtualShadowMaps::projectOnePassPrepared(CommandBuffer& commands,
             if (p.lightType == 0u) {
                 if (dirFilterMode == -2) { dirFilterMode = int(p.filterMode); }
                 else if (dirFilterMode != int(p.filterMode)) { dirFilterMode = -1; }
-            } else if (p.filterMode != 0u) {
-                anyLocalFiltered = true;
+            } else {
+                if (p.filterMode != 0u) { anyLocalFiltered = true; }
+                if (localFilterMode == -2) { localFilterMode = int(p.filterMode); }
+                else if (localFilterMode != int(p.filterMode)) {
+                    // Preserve PCF-without-SMRT (mode 1) when mixing Hard and PCF locals.
+                    if ((localFilterMode == 0 || localFilterMode == 1) && (p.filterMode == 0u || p.filterMode == 1u)) {
+                        localFilterMode = 1;
+                    } else {
+                        localFilterMode = -1;
+                    }
+                }
             }
         }
     }
+    const bool hasAnyDirectional = dirFilterMode != -2;
     if (dirFilterMode == -2) { dirFilterMode = 0; }
+    if (localFilterMode == -2) { localFilterMode = 0; }
     // When celestial directional lights use SMRT/PCF and local lights are Hard,
     // split them into two overlapped dispatches (dedicated directional vsmProjectMain
     // + local-only vsmProjectOnePassMain) with zero barrier between them. Each kernel
     // keeps its register footprint minimal and writes disjoint shadow layers/stats.
     const bool splitCelestialLocal = !programs.collectGPUWork && lightGrid && !anyLocalFiltered &&
         dirFilterMode > 0 && celestialDirectionalCount > 0u && localGroupCount > 0u;
-    const int effectiveOnePassDirMode = splitCelestialLocal ? -3 : dirFilterMode;
+    const int effectiveOnePassDirMode = (splitCelestialLocal || (!hasAnyDirectional && lightGrid)) ? -3 : dirFilterMode;
     if (programs.onePassPageShift != pageShift || programs.onePassLocalFiltered != anyLocalFiltered ||
+        programs.onePassLocalFilterMode != localFilterMode ||
         programs.onePassDirFilterMode != effectiveOnePassDirMode) {
         programs.onePassPageShift = pageShift;
         programs.onePassLocalFiltered = anyLocalFiltered;
+        programs.onePassLocalFilterMode = localFilterMode;
         programs.onePassDirFilterMode = effectiveOnePassDirMode;
         programs.onePassShaders = {};
         programs.onePassComputes = {};
@@ -324,12 +338,14 @@ Result<> VirtualShadowMaps::projectOnePassPrepared(CommandBuffer& commands,
     CPUProfileScope phase(profiler, "Prepare VSM one-pass pipeline");
     if (!programs.onePassComputes[variant]) {
         const std::string pageShiftDefine = std::to_string(pageShift);
+        const std::string localFilterModeDefine = std::to_string(localFilterMode);
         const std::string dirFilterModeDefine = std::to_string(effectiveOnePassDirMode);
         const std::array macros{SlangMacroDefine{"VSM_ONE_PASS_PROJECTION", "1"},
             SlangMacroDefine{"VSM_SHARED_PHYSICAL_POOL", programs.sharedPhysicalPool ? "1" : "0"},
             SlangMacroDefine{"VSM_LIGHT_GRID_PROJECTION", lightGrid ? "1" : "0"},
             SlangMacroDefine{"VSM_PROJECTION_PAGE_SHIFT", pageShiftDefine.c_str()},
             SlangMacroDefine{"VSM_ONE_PASS_LOCAL_FILTERED", anyLocalFiltered ? "1" : "0"},
+            SlangMacroDefine{"VSM_ONE_PASS_LOCAL_FILTER_MODE", localFilterModeDefine.c_str()},
             SlangMacroDefine{"VSM_ONE_PASS_DIR_FILTER_MODE", dirFilterModeDefine.c_str()},
             SlangMacroDefine{"VSM_ADAPTIVE_RAY_COUNT", programs.adaptiveRayCount ? "1" : "0"},
             SlangMacroDefine{"VSM_LOCAL_SMRT_STATE_REUSE", programs.localSMRTStateReuse ? "1" : "0"},
