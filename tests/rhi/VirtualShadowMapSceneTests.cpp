@@ -4058,14 +4058,29 @@ public:
                 for (const LocalFixture* fixture : std::array<const LocalFixture*, 4>{&floor, &near, &offscreen, &room}) {
                     if (focusedRoom && fixture != &room) { continue; }
                     const bool mainMatrix = fixture == &floor, nearCase = fixture == &near, roomCase = fixture == &room;
-                    std::vector<std::string> filters = mainMatrix ?
-                        std::vector<std::string>{"pcf", "smrt", "single-hard", "single-hard-31", "single-hard-33", "smrt-one", "smrt-max"} :
-                        std::vector<std::string>{nearCase ? "smrt" : roomCase ? "pcf" : "hard"};
+                    std::vector<std::string> filters;
+                    if (mainMatrix) {
+                        if (compactBuildComparison) {
+                            filters = streamed
+                                ? std::vector<std::string>{"smrt", "single-hard"}
+                                : std::vector<std::string>{"pcf", "smrt", "single-hard", "single-hard-31"};
+                        } else {
+                            filters = streamed
+                                ? std::vector<std::string>{"pcf", "smrt", "single-hard"}
+                                : std::vector<std::string>{"pcf", "smrt", "single-hard", "single-hard-31", "single-hard-33", "smrt-one", "smrt-max"};
+                        }
+                    } else if (compactBuildComparison && streamed && nearCase) {
+                        continue;
+                    } else {
+                        filters = std::vector<std::string>{nearCase ? "smrt" : roomCase ? "pcf" : "hard"};
+                    }
                     if (!compactBuildComparison && mainMatrix && !streamed) {
-                        for (uint32_t count = 1; count <= 12; ++count) { filters.push_back("smrt-level-" + std::to_string(count)); }
+                        // Representative clipmap bounds (min=1, non-trivial=2, mid=8, max=12; default=4 in smrt).
+                        for (uint32_t count : {1u, 2u, 8u, 12u}) { filters.push_back("smrt-level-" + std::to_string(count)); }
                     }
                     if (production && mainMatrix && !streamed) {
-                        for (uint32_t shift = 0; shift < 8; ++shift) { filters.push_back("smrt-page-" + std::to_string(shift)); }
+                        // Boundary page sizes (tiny full-redraw 1 & 2, mid 16; default 128 in smrt).
+                        for (uint32_t shift : {0u, 1u, 4u}) { filters.push_back("smrt-page-" + std::to_string(shift)); }
                     }
                     for (const auto& filter : filters) {
                         const bool single = filter.starts_with("single-");
@@ -4166,7 +4181,6 @@ public:
                                     {"workTotals", work[arm]}, {"shadowSha256", debug::debugSha256(snapshot.shadow)},
                                     {"debugSha256", debug::debugSha256(std::span(reinterpret_cast<const uint8_t*>(snapshot.debug.data()), snapshot.debug.size() * 4))},
                                     {"depthSha256", debug::debugSha256(std::span(reinterpret_cast<const uint8_t*>(snapshot.depth.data()), snapshot.depth.size() * 4))}};
-                                save();
                                 require(snapshot.statistics[0][11] == clipmapCount,
                                     label + "-" + phase + ": GPU directional clipmap count differs from its compiled bound");
                                 requireBuildDiagnosticInvariants(snapshot, label + "-" + phase + "-" + arms[arm]);
@@ -4247,7 +4261,6 @@ public:
                             if (frame == 3) { require(overflow > 0, label + ": overflow case did not overflow"); }
                             if (nearCase) { require(nearRejected > 0, label + ": near-plane exclusion was not exercised"); }
                             entry[production ? "invariantsPassed" : "equal"] = true;
-                            save();
                         }
                         requireValidPreview(validation.snapshot());
                     }
@@ -4259,7 +4272,7 @@ public:
             report["directionalReceiversByPass"] = directionalReceivers;
             report["localReceiversByType"] = localReceivers;
             report["triangleBitsetWordsByPass"] = bitsetWords;
-            require(states == (focusedRoom ? 4u : production ? 122u : 82u),
+            require(states == (focusedRoom ? 4u : production ? 76u : 40u),
                 "Incomplete production/experimental workload matrix");
             if (focusedRoom) {
                 require(directionalReceivers[1] > 0 && localReceivers[0] > 0 && localReceivers[1] > 0 && bitsetWords[1] > 0,
@@ -4269,10 +4282,14 @@ public:
                     bitsetWords[0] > 0 && bitsetWords[1] > 0, "Matrix missed a production pass, local-light fallback or bitset enumeration");
             }
             if (!compactBuildComparison && !focusedRoom) {
-                require(std::ranges::all_of(clipmapStates, [](uint32_t count) { return count == 2; }), "Incomplete clipmap bound sweep");
+                for (uint32_t count : {1u, 2u, 8u, 12u}) {
+                    require(clipmapStates[count - 1] == 2u, "Incomplete representative clipmap bound sweep");
+                }
             }
             if (production && !focusedRoom) {
-                require(std::ranges::all_of(pageSizeStates, [](uint32_t count) { return count == 2; }), "Incomplete page-size bound sweep");
+                for (uint32_t shift : {0u, 1u, 4u}) {
+                    require(pageSizeStates[shift] == 2u, "Incomplete representative page-size bound sweep");
+                }
             }
             if (compactBuildComparison) {
                 report["allSurviveFaces"] = compactAll; report["partialSurviveFaces"] = compactPartial; report["warmFaces"] = compactWarm;

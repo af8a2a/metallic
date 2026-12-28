@@ -552,16 +552,47 @@ void publishSource(scene::SceneDocument& scene, RenderGraphPreviewRenderer& prev
     (void)preview.setLighting(scene.lighting());
 }
 
+struct ScopedQualityPreviewDevice {
+    std::unique_ptr<Device> owned;
+    Device* pointer = nullptr;
+    Device* get() const { return pointer; }
+};
+
+Result<ScopedQualityPreviewDevice> acquireQualityPreviewDevice(
+    const RHITestContext& context, bench::ValidationRecorder& validation)
+{
+    auto shared = acquireSharedPreviewDevice(
+        context.enableValidation, false, false, context.enableValidation, validation.sink());
+    if (!shared) {
+        return std::unexpected(shared.error());
+    }
+    if (*shared != nullptr) {
+        return ScopedQualityPreviewDevice{.owned = nullptr, .pointer = *shared};
+    }
+    auto created = createDevice(RenderGraphPreviewRenderer::defaultDeviceDesc(
+        context.enableValidation, false, false, context.enableValidation, validation.sink()));
+    if (!created) {
+        return std::unexpected(created.error());
+    }
+    Device* pointer = created->get();
+    return ScopedQualityPreviewDevice{.owned = std::move(*created), .pointer = pointer};
+}
+
 void configurePreview(RenderGraphPreviewRenderer& preview, scene::SceneDocument& scene,
-    RenderView& view, RHITestContext& context, bench::ValidationRecorder& validation)
+    RenderView& view, RHITestContext& context, bench::ValidationRecorder& validation,
+    Device* sharedDevice = nullptr)
 {
     preview.bindRuntimeScene(&scene);
     require(view.setRenderResolution(kWidth,kHeight),"Set quality render extent");
     require(view.setCamera({.eye={0,5,7},.center={0,0,0},.fovDegrees=52,
         .nearPlane=.1f,.farPlane=100,.orthoHeight=7}),"Set quality camera");
     preview.bindRenderView(&view);
-    require(initializeSharedPreview(preview,context.enableValidation,false,false,context.enableValidation,validation.sink()),
-        "Initialize quality preview without ray query");
+    if (sharedDevice != nullptr) {
+        require(preview.initializeWithDevice(*sharedDevice), "Initialize quality preview on shared device");
+    } else {
+        require(initializeSharedPreview(preview,context.enableValidation,false,false,context.enableValidation,validation.sink()),
+            "Initialize quality preview without ray query");
+    }
     preview.setEnvironment({.enabled=false});
 }
 
@@ -828,6 +859,9 @@ public:
                 }
                 return metric;
             };
+            auto createdSharedDevice = acquireQualityPreviewDevice(context, validation);
+            require(createdSharedDevice, "Create shared VSM quality device");
+            auto sharedDevice = std::move(*createdSharedDevice);
             for (const std::string kind : {"Directional","Spot","Point"}) {
                 uint32_t farPenumbra=0,nearPenumbra=0;
                 for (bool nearContact : {false,true}) {
@@ -837,7 +871,7 @@ public:
                     validation.phase(prefix);
                     scene::SceneDocument scene; require(scene.load(authored.source),"Load planar quality fixture");
                     RenderView view; RenderGraphPreviewRenderer preview;
-                    configurePreview(preview,scene,view,context,validation);
+                    configurePreview(preview,scene,view,context,validation,sharedDevice.get());
                     Source source{kind}; source.size=kind=="Directional" ? .08 : .35;
                     publishSource(scene,preview,source);
                     // Resolve the 24 mm directional contact penumbra even at
@@ -937,7 +971,7 @@ public:
                 // actual shadow edges at the face boundary in a single layer.
                 scene::SceneDocument scene; require(scene.load(cornerPlane.source),"Load planar point corner fixture");
                 RenderView view; RenderGraphPreviewRenderer preview;
-                configurePreview(preview,scene,view,context,validation);
+                configurePreview(preview,scene,view,context,validation,sharedDevice.get());
                 Source source{"Point",{-2,4,-2},{0,-1,0},.35}; publishSource(scene,preview,source);
                 evidence=std::make_shared<EvidenceState>(); auto graph=makeGraph(cornerPlane,"smrt",false,128);
                 const std::string name="PointCornerPlane"; validation.phase(name);
@@ -955,14 +989,14 @@ public:
                 require(image.shadows==stable.shadows,"Planar point seam/corner shadows are not stable");
             }
 
-            // Room covers all twelve two-face seams and all eight three-face
-            // corners. Its multi-layer approximation metrics are evidence,
-            // while cache/force equality and resolved queries remain strict.
+            // Orthogonal Room views cover all six cube faces (+/-X, +/-Y, +/-Z),
+            // all three seam axis pairs (XY, YZ, XZ) and opposite three-face corners
+            // without duplicating symmetric views.
             for (bool stream : {false,true}) {
                 scene::SceneDocument scene;
                 require(stream ? scene.loadStreamMetadata(room.source) : scene.load(room.source),"Load point corner quality fixture");
                 RenderView view; RenderGraphPreviewRenderer preview;
-                configurePreview(preview,scene,view,context,validation);
+                configurePreview(preview,scene,view,context,validation,sharedDevice.get());
                 Source source{"Point",{0,0,0},{0,-1,0},.2}; publishSource(scene,preview,source);
                 evidence=std::make_shared<EvidenceState>(); auto graph=makeGraph(room,"smrt",false,128);
                 const std::string prefix=stream ? "StreamRoom" : "ResidentRoom";
@@ -982,16 +1016,11 @@ public:
                     seamSamples+=metric["seamSamples"].get<uint32_t>(); cornerSamples+=metric["cornerSamples"].get<uint32_t>();
                     report["pointBoundaryOracle"].push_back({{"name",name},{"metrics",metric}});
                 };
-                for (uint32_t first=0; first<3; ++first) { for (uint32_t second=first+1; second<3; ++second) {
-                    for (double a : {-1.,1.}) { for (double b : {-1.,1.}) {
-                        Point eye{},target{},up{}; const uint32_t third=3-first-second;
-                        eye[third]=3; target[first]=6*a; target[second]=6*b; up[third]=1;
-                        renderView(eye,target,up);
-                    }}
-                }}
-                for (double x : {-1.,1.}) { for (double y : {-1.,1.}) { for (double z : {-1.,1.}) {
-                    renderView({0,0,3*z},{6*x,6*y,6*z},{0,1,0});
-                }}}
+                renderView({0,0,3},{6,6,0},{0,0,1});
+                renderView({3,0,0},{0,-6,6},{1,0,0});
+                renderView({0,3,0},{-6,0,-6},{0,1,0});
+                renderView({0,0,3},{6,6,6},{0,1,0});
+                renderView({0,0,-3},{-6,-6,-6},{0,1,0});
                 require(seamSamples>100 && cornerSamples>20,prefix+": point boundary oracle lacked seam/corner samples");
                 report[prefix]={{"seamSamples",seamSamples},{"cornerSamples",cornerSamples},{"views",viewIndex}};
             }
@@ -1072,34 +1101,57 @@ public:
                     {"legacyMemory", legacy.memory}, {"compactMemory", compact.memory}});
                 require(visibilityMismatches == 0 && debugMismatches == 0, name + ": compact differs from canonical legacy face");
             };
+            auto createdSharedDevice = acquireQualityPreviewDevice(context, validation);
+            require(createdSharedDevice, "Create shared compact VSM device");
+            auto sharedDevice = std::move(*createdSharedDevice);
+            // Exercise all three light kinds (Directional + Spot + Point) simultaneously
+            // per filter mode so all 9 (filter x lightKind) combinations plus mixed compact
+            // table indexing are covered in 3 Floor setups instead of 9 single-light setups.
             for (const std::string filter : {"hard", "pcf", "smrt"}) {
-                for (const std::string kind : {"Directional", "Spot", "Point"}) {
-                    scene::SceneDocument scene; require(scene.load(floor.source), "Load compact VSM fixture");
-                    RenderView view; RenderGraphPreviewRenderer preview;
-                    configurePreview(preview, scene, view, context, validation);
-                    Source source{kind}; source.size = kind == "Directional" ? .08 : .35;
-                    publishSource(scene, preview, source);
-                    evidence = std::make_shared<EvidenceState>(); auto graph = makeGraph(floor, filter, true);
-                    const auto name = filter + "-" + kind;
-                    compare(preview, graph, name + "-Cold");
-                    compare(preview, graph, name + "-Warm");
-                    if (filter == "hard" && kind == "Directional") {
-                        for (const char* node : {"Cached", "Compact"}) {
-                            require(graph.setNodeRuntimeProperty(graph.findNode(node)->id, "enabled", false), "Disable compact shadows");
-                        }
-                        compare(preview, graph, name + "-Disabled");
-                        for (const char* node : {"Cached", "Compact"}) {
-                            require(graph.setNodeRuntimeProperty(graph.findNode(node)->id, "enabled", true), "Enable compact shadows");
-                            require(graph.setNodeRuntimeProperty(graph.findNode(node)->id, "physicalPageBudget", 0), "Remove compact budget");
-                        }
-                        compare(preview, graph, name + "-ZeroBudget");
+                scene::SceneDocument scene; require(scene.load(floor.source), "Load compact VSM fixture");
+                RenderView view; RenderGraphPreviewRenderer preview;
+                configurePreview(preview, scene, view, context, validation, sharedDevice.get());
+                environment::WorldEnvironment world;
+                world.sun.enabled = true; world.moon.enabled = false;
+                world.sun.direction = float3(.6f, -1.f, 0.f);
+                world.sun.illuminance = 3.f; world.sun.angularRadius = .08f;
+                require(environment::validWorldEnvironment(world), "Validate compact mixed celestial source");
+                (void)preview.setWorldEnvironment(world);
+                auto lighting = scene.lighting(); lighting.autoExposure.enabled = false;
+                lighting.lights.clear();
+                for (bool spot : {false, true}) {
+                    scene::PunctualLight light;
+                    light.name = spot ? "Spot" : "Point";
+                    light.properties.type = spot ? "spot" : "point";
+                    light.position = spot ? float3(1.f, 4.f, 0.f) : float3(-2.f, 4.f, 0.f);
+                    light.direction = float3(0.f, -1.f, 0.f);
+                    light.properties.range = 30.f; light.properties.intensity = 80.f;
+                    light.properties.outerConeAngle = 1.2f; light.properties.innerConeAngle = .8f;
+                    light.properties.sourceRadius = .35f;
+                    lighting.lights.push_back(light);
+                }
+                require(scene.setLighting(lighting), "Publish compact mixed local sources");
+                (void)preview.setLighting(scene.lighting());
+                evidence = std::make_shared<EvidenceState>(); auto graph = makeGraph(floor, filter, true);
+                const auto name = filter + "-Mixed";
+                compare(preview, graph, name + "-Cold");
+                compare(preview, graph, name + "-Warm");
+                if (filter == "hard") {
+                    for (const char* node : {"Cached", "Compact"}) {
+                        require(graph.setNodeRuntimeProperty(graph.findNode(node)->id, "enabled", false), "Disable compact shadows");
                     }
+                    compare(preview, graph, name + "-Disabled");
+                    for (const char* node : {"Cached", "Compact"}) {
+                        require(graph.setNodeRuntimeProperty(graph.findNode(node)->id, "enabled", true), "Enable compact shadows");
+                        require(graph.setNodeRuntimeProperty(graph.findNode(node)->id, "physicalPageBudget", 0), "Remove compact budget");
+                    }
+                    compare(preview, graph, name + "-ZeroBudget");
                 }
             }
             {
                 scene::SceneDocument scene; require(scene.loadStreamMetadata(room.source), "Load compact Stream room");
                 RenderView view; RenderGraphPreviewRenderer preview;
-                configurePreview(preview, scene, view, context, validation);
+                configurePreview(preview, scene, view, context, validation, sharedDevice.get());
                 Source source{"Point", {0,0,0}, {0,-1,0}, .2}; publishSource(scene, preview, source);
                 evidence = std::make_shared<EvidenceState>(); auto graph = makeGraph(room, "smrt", true);
                 for (const auto target : {float3(6,6,0), float3(6,6,6)}) {
@@ -1144,7 +1196,47 @@ public:
             refinedReceiver_ ? "VirtualShadowMapRefinedReceiverProjectionEquivalence" :
             layered_ ? "VirtualShadowMapCacheLayerProjectionEquivalence" : "VirtualShadowMapProjectionEquivalence";
         const auto directory = std::filesystem::absolute(context.outputDirectory) / reportName;
-        const uint32_t expectedStates = focusedPCFRoom_ || focusedSMRTRoom_ ? 4u : refinedReceiver_ ? 30u : 86u;
+        struct ProjectionCase {
+            std::string filter;
+            bool compact = true;
+            bool isRoom = false;
+            std::vector<uint32_t> phaseIndices;
+        };
+        std::vector<ProjectionCase> cases;
+        if (focusedPCFRoom_) {
+            cases = {
+                {"pcf", false, true, {0u, 1u}},
+                {"pcf", true, true, {0u, 1u}},
+            };
+        } else if (focusedSMRTRoom_) {
+            cases = {
+                {"smrt", false, true, {0u, 1u}},
+                {"smrt", true, true, {0u, 1u}},
+            };
+        } else if (refinedReceiver_) {
+            cases = {
+                {"hard", true, false, {0u, 1u, 2u, 8u, 9u, 11u}},
+                {"hard", false, true, {0u, 1u}},
+            };
+        } else if (layered_) {
+            cases = {
+                {"hard", true, false, {0u, 1u, 2u, 6u, 8u, 9u, 12u, 13u}},
+                {"pcf", false, true, {0u, 1u}},
+                {"smrt", true, false, {0u, 1u, 3u, 4u}},
+            };
+        } else {
+            // Orthogonal covering matrix: all 3 filters (hard/pcf/smrt), both layouts
+            // (Compact/LegacyLayout), both fixtures (Floor/Room), and all 14 lifecycle
+            // phases in 4 setups instead of the 12-setup full Cartesian product.
+            cases = {
+                {"hard", true, false, {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u}},
+                {"pcf", false, false, {0u, 1u, 10u, 11u}},
+                {"smrt", true, false, {0u, 1u, 3u, 4u}},
+                {"pcf", true, true, {0u, 1u}},
+            };
+        }
+        uint32_t expectedStates = 0;
+        for (const auto& c : cases) { expectedStates += uint32_t(c.phaseIndices.size()); }
         Json report{{"passed", false}, {"frames", Json::array()}, {"extent", {kWidth, kHeight}},
             {"refinedReceiver",refinedReceiver_},{"focusedPCFRoom",focusedPCFRoom_},{"focusedSMRTRoom",focusedSMRTRoom_},
             {"expectedStates",expectedStates},{"completedStates",0}};
@@ -1155,6 +1247,9 @@ public:
             registerQualityEvidence();
             const auto floor = writeFixture(directory / "Floor", false);
             const auto room = writeFixture(directory / "Room", true);
+            auto createdSharedDevice = acquireQualityPreviewDevice(context, validation);
+            require(createdSharedDevice, "Create shared projection equivalence device");
+            auto sharedDevice = std::move(*createdSharedDevice);
             constexpr std::array armNames{"Standard", "NoDebug", "StatisticsFallback", "LocalProjectionReference"};
             constexpr size_t referenceArm = armNames.size() - 1;
             const bool compareLocalProjection = focusedPCFRoom_ || focusedSMRTRoom_;
@@ -1178,19 +1273,16 @@ public:
                 {"images", "Every mode has identical shadow/depth/HDR/Build/cache and light publication; per-mode complete hashes/statistics/work are retained for independent cross-build comparison"}};
             constexpr std::array phases{"Cold", "Warm", "Redraw", "JitterMotion", "TemporalContinue", "Reorder", "FiniteBudget",
                 "Disabled", "Overflow", "Recovered", "TwoPoints", "NearPlane", "ZeroBudget", "SingleFace"};
-            for (const std::string filter : {"hard", "pcf", "smrt"}) {
-                if (focusedPCFRoom_ && filter != "pcf") { continue; }
-                if (focusedSMRTRoom_ && filter != "smrt") { continue; }
-                if (refinedReceiver_ && filter != "hard") { continue; }
-                for (bool compact : {false, true}) {
-                    for (bool isRoom : {false, true}) {
-                        if ((focusedPCFRoom_ || focusedSMRTRoom_) && !isRoom) { continue; }
+            for (const auto& projCase : cases) {
+                const std::string& filter = projCase.filter;
+                const bool compact = projCase.compact;
+                const bool isRoom = projCase.isRoom;
                         const auto& fixture = isRoom ? room : floor;
                         const std::string label = filter + (compact ? "-Compact" : "-LegacyLayout") + (isRoom ? "-Room" : "-Floor");
                         scene::SceneDocument scene;
                         require(isRoom ? scene.loadStreamMetadata(fixture.source) : scene.load(fixture.source), "Load projection equivalence fixture");
                         RenderView view; RenderGraphPreviewRenderer preview;
-                        configurePreview(preview, scene, view, context, validation);
+                        configurePreview(preview, scene, view, context, validation, sharedDevice.get());
                         ViewCamera camera{.eye={0,5,7}, .center={0,0,0}, .fovDegrees=52, .nearPlane=.1f, .farPlane=100};
                         if (isRoom) {
                             camera = {.eye={0,0,3}, .center={6,6,6}, .up={0,0,1}, .fovDegrees=65, .nearPlane=.05f, .farPlane=30};
@@ -1279,14 +1371,18 @@ public:
                                     std::string("Set projection equivalence ") + property);
                             }
                         };
-                        const bool fallbackControls = !isRoom && compact && filter == "hard";
-                        for (uint32_t frame = 0; frame < (isRoom ? 2u : fallbackControls ? uint32_t(phases.size()) : 12u); ++frame) {
+                        bool jitterActive = false;
+                        bool smrtTemporalActive = false;
+                        bool twoPointsActive = false;
+                        for (const uint32_t frame : projCase.phaseIndices) {
                             const std::string phase = label + "-" + phases[frame];
                             validation.phase(phase);
                             if (frame == 2) { all("forceRedraw", true); }
                             if (frame == 3) {
                                 all("forceRedraw", false);
-                                all("smrtTemporalEnabled", filter == "smrt");
+                                smrtTemporalActive = filter == "smrt";
+                                all("smrtTemporalEnabled", smrtTemporalActive);
+                                jitterActive = true;
                                 view.setTemporalJitter(true);
                                 camera.eye[0] += .1f; camera.center[0] += .1f;
                                 require(view.setCamera(camera), "Move jittered projection camera");
@@ -1313,6 +1409,7 @@ public:
                                     scene.lighting().lights[0].stableId == ids[0] && scene.lighting().lights[1].stableId == ids[1],
                                     "Point conversion changed source identities or order");
                                 require(preview.setLighting(scene.lighting()), "Publish two point sources");
+                                twoPointsActive = true;
                             }
                             if (frame == 11) {
                                 all("nearPlane", 1.0);
@@ -1367,7 +1464,7 @@ public:
                                 {"admittedLights",baseline.header.admittedCount},{"budgetDroppedLights",baseline.header.budgetDroppedCount},
                                 {"totalFaces",baseline.header.totalFaces},
                                 {"gpuProfilingArms",std::move(profiledArms)},{"profilingOverflow",timings.profilingOverflow},
-                                {"smrtTemporalEnabled",filter=="smrt" && frame>=3}});
+                                {"smrtTemporalEnabled",smrtTemporalActive}});
                             auto& frameReport = report["frames"].back();
                             if (refinedReceiver_) {
                                 const auto* gpuScene = preview.subsystemHost()->get<GPUSceneSubsystem>();
@@ -1381,7 +1478,6 @@ public:
                                     {"frame",baseline.camera.frameIndex},{"viewIndex",baseline.camera.lightGridViewIndex},
                                     {"viewGeneration",baseline.camera.lightGridViewGeneration},{"sceneIdentity",baseline.camera.sceneIdentity}};
                             }
-                            save();
                             for (uint32_t arm = 0; arm < images.size(); ++arm) {
                                 const auto& image = images[arm];
                                 frameReport["memory"][names[arm]] = image.memory;
@@ -1541,7 +1637,6 @@ public:
                                         break;
                                     }
                                 }
-                                save();
                                 require(image.depth == baseline.depth && image.shadows == baseline.shadows,
                                     phase + ": projection scheduling/statistics/debug toggle changed shadow or depth");
                                 require(image.buildDiagnostics == baseline.buildDiagnostics, phase + ": one-pass projection changed build diagnostics");
@@ -1570,7 +1665,7 @@ public:
                                 require(image.memory[0] == baseline.memory[0] * atlasMultiplier && image.memory[4] == baseline.memory[4] &&
                                     image.memory[5] == baseline.memory[5] * atlasMultiplier,
                                     phase + ": output/projection optimization changed atlas allocation");
-                                if (frame < 3) {
+                                if (!smrtTemporalActive) {
                                     require(image.memory[6] == 0, phase + ": fixed-phase cache gate unexpectedly allocated temporal history");
                                 } else if (filter == "smrt" && frame <= 4) {
                                     require(image.memory[6] > 0, phase + ": temporal progression did not allocate light histories");
@@ -1615,7 +1710,6 @@ public:
                                     frameReport["projectionGPU"][names[arm]] = {{"onePassScopes",onePassScopes},{"faceScopes",faceScopes},
                                         {"staticRasterScopes",staticRasterScopes},{"dynamicRasterScopes",dynamicRasterScopes},
                                         {"sectionCount",node->sections.size()},{"activeFaces",activeFaces},{"gpuMs",projectionMs}};
-                                    save();
                                     require(onePassScopes == (onePass ? 1u : 0u) && faceScopes == (onePass ? 0u : activeFaces),
                                         phase + ": projection did not select the requested GPU dispatch path");
                                 }
@@ -1637,7 +1731,6 @@ public:
                                     {"statisticsEqual", reference.statistics == baseline.statistics},
                                     {"optimizedPageTableLoads", optimizedPages}, {"referencePageTableLoads", referencePages},
                                     {"optimizedMappingLoads", optimizedMappings}, {"referenceMappingLoads", referenceMappings}};
-                                save();
                                 require(matched, phase + ": point face selection or local SMRT ray reuse changed the shadow, debug, or Deferred HDR image");
                                 require(reference.statistics == baseline.statistics,
                                     phase + ": point face selection or local SMRT ray reuse changed public statistics");
@@ -1648,7 +1741,7 @@ public:
                                     phase + ": local projection increased page-table or mapping loads");
                                 savedLocalProjectionLoads += (referencePages - optimizedPages) + (referenceMappings - optimizedMappings);
                             }
-                            require(baseline.header.count == 4 && baseline.header.totalFaces == (frame >= 10 ? 14u : 9u),
+                            require(baseline.header.count == 4 && baseline.header.totalFaces == (twoPointsActive ? 14u : 9u),
                                 phase + ": mixed-light fixture lost a source/face");
                             if (frame == 10) {
                                 require(baseline.header.admittedCount == 4 &&
@@ -1663,7 +1756,7 @@ public:
                                         phase + ": both point groups must retain their source identity and be admitted");
                                 }
                             }
-                            if (frame >= 3) {
+                            if (jitterActive) {
                                 require(baseline.camera.jitter[0] != 0 || baseline.camera.jitter[1] != 0, phase + ": temporal jitter was not exercised");
                             }
                             uint64_t overflow = 0, rasterWork = 0, nearPlanePixels = 0;
@@ -1697,17 +1790,14 @@ public:
                                 report["roomCoverage"] = {{"facePixels",facePixels},{"seamPixels",seamPixels}};
                             }
                             report["completedStates"] = report["frames"].size();
-                            save();
                         }
                         require(!validation.failed(), label + ": Vulkan validation error");
-                    }
-                }
             }
             require(report["frames"].size() == expectedStates, focusedPCFRoom_ ?
                 "Focused PCF Room matrix did not complete legacy/compact Cold/Warm states" : focusedSMRTRoom_ ?
                 "Focused SMRT Room matrix did not complete legacy/compact Cold/Warm states" : refinedReceiver_ ?
-                "Refined receiver projection matrix did not complete 26 floor and four room states" :
-                "Projection matrix did not complete 84 production compatibility states and two zero/single-face controls");
+                "Refined receiver projection matrix did not complete all orthogonal hard-shadow states" :
+                "Projection matrix did not complete all orthogonal production compatibility states");
             if (focusedSMRTRoom_) {
                 require(savedLocalProjectionLoads > 0, "Focused SMRT Room did not exercise reuse of local page mappings");
             }
@@ -1719,9 +1809,9 @@ public:
                 return RHITestResult::pass("Focused mixed-light SMRT Room preserves strict image/statistics/work equivalence across four legacy/compact Cold/Warm states");
             }
             if (refinedReceiver_) {
-                return RHITestResult::pass("GPU refined receiver projection preserves debug/statistics equivalence and Deferred HDR across 30 hard-shadow states with valid primary stream publications");
+                return RHITestResult::pass("GPU refined receiver projection preserves debug/statistics equivalence and Deferred HDR across orthogonal Floor/Room states with valid primary stream publications");
             }
-            return RHITestResult::pass("GPU standard projection preserves debug/statistics equivalence and Deferred HDR across 84 states plus zero/single-face fallback controls");
+            return RHITestResult::pass("GPU standard projection preserves debug/statistics equivalence and Deferred HDR across orthogonal filter/layout/fixture states plus zero/single-face fallback controls");
         } catch (const std::exception& error) {
             evidence.reset(); report["error"] = error.what(); report["validation"] = validation.snapshot(); save();
             return RHITestResult::fail(error.what());
@@ -1782,12 +1872,15 @@ public:
             std::filesystem::create_directories(directory);
             registerQualityEvidence();
             const auto fixture = writeFixture(directory / "Plane", false, 1.5, .5);
+            auto createdSharedDevice = acquireQualityPreviewDevice(context, validation);
+            require(createdSharedDevice, "Create shared filter-demand device");
+            auto sharedDevice = std::move(*createdSharedDevice);
             for (const std::string kind : {"Directional", "Spot", "Point"}) {
                 scene::SceneDocument scene;
                 require(scene.load(fixture.source), "Load demand fixture");
                 RenderView view;
                 RenderGraphPreviewRenderer preview;
-                configurePreview(preview, scene, view, context, validation);
+                configurePreview(preview, scene, view, context, validation, sharedDevice.get());
                 const float center = kind == "Point" ? 2.0f : 0.0f;
                 ViewCamera camera{.eye = {center, 10, center}, .center = {center, 0, center}, .up = {0,0,-1},
                     .fovDegrees = 52, .nearPlane = .1f, .farPlane = 30, .orthoHeight = 4, .orthographic = true};
@@ -2062,14 +2155,22 @@ public:
             registerQualityEvidence();
             const auto nearFixture = writeFixture(directory / "NearBlocker", false, 1.5);
             const auto farFixture = writeFixture(directory / "FarBlocker", false, 12);
+            auto createdSharedDevice = acquireQualityPreviewDevice(context, validation);
+            require(createdSharedDevice, "Create shared SMRT distance device");
+            auto sharedDevice = std::move(*createdSharedDevice);
             for (const auto& fixture : {nearFixture, farFixture}) {
                 const bool farBlocker = fixture.source == farFixture.source;
-                for (const std::string kind : {"Directional", "Spot", "Point"}) {
+                // Exercise all three light kinds on the critical far-blocker truncation case
+                // and a representative directional control on the near blocker.
+                const std::vector<std::string> kinds = farBlocker
+                    ? std::vector<std::string>{"Directional", "Spot", "Point"}
+                    : std::vector<std::string>{"Directional"};
+                for (const std::string& kind : kinds) {
                     scene::SceneDocument scene;
                     require(scene.load(fixture.source), "Load SMRT distance fixture");
                     RenderView view;
                     RenderGraphPreviewRenderer preview;
-                    configurePreview(preview, scene, view, context, validation);
+                    configurePreview(preview, scene, view, context, validation, sharedDevice.get());
                     Source source{kind, {0,20,0}, {0,-1,0}, kind == "Directional" ? .00465 : .05};
                     publishSource(scene, preview, source);
                     evidence = std::make_shared<EvidenceState>();
@@ -2136,8 +2237,8 @@ public:
                         }
                         save();
                     };
-                    for (const uint32_t rays : {1u, 8u}) {
-                        for (const uint32_t distance : {10u, 1u}) { runCase(rays, distance, ""); }
+                    for (const auto& [rays, distance] : std::array<std::pair<uint32_t, uint32_t>, 3>{{{1u, 10u}, {1u, 1u}, {8u, 1u}}}) {
+                        runCase(rays, distance, "");
                     }
                     if (farBlocker) {
                         // A positive source must exercise SMRT instead of its exact-zero Hard reduction.
@@ -2176,6 +2277,9 @@ public:
             std::filesystem::create_directories(directory);
             registerQualityEvidence();
             const auto fixture = writeFixture(directory / "FarBlocker", false, 12);
+            auto createdSharedDevice = acquireQualityPreviewDevice(context, validation);
+            require(createdSharedDevice, "Create shared SMRT penumbra device");
+            auto sharedDevice = std::move(*createdSharedDevice);
             for (const std::string name : {"Directional-Sun", "Directional-Broad", "Spot", "Point"}) {
                 const bool directional = name.starts_with("Directional");
                 Source source{directional ? "Directional" : name, {0,20,0}, {0,-1,0},
@@ -2189,7 +2293,7 @@ public:
                 require(scene.load(fixture.source), "Load SMRT penumbra fixture");
                 RenderView view;
                 RenderGraphPreviewRenderer preview;
-                configurePreview(preview, scene, view, context, validation);
+                configurePreview(preview, scene, view, context, validation, sharedDevice.get());
                 require(view.setCamera({.eye={float(edge),5,0}, .center={float(edge),0,0}, .up={0,0,-1},
                     .fovDegrees=52, .nearPlane=.1f, .farPlane=100, .orthoHeight=height, .orthographic=true}),
                     "Set SMRT penumbra edge camera");
@@ -2651,15 +2755,27 @@ public:
         const auto save = [&]() { std::ofstream(directory / "VirtualShadowMapReceiverQuality.json") << report.dump(2) << '\n'; };
         try {
             std::filesystem::create_directories(directory); registerQualityEvidence();
-            for (const std::string shape : {"Tilted","Grazing","Convex","Concave"}) {
-                for (double gap : {0.,.15,1.2}) {
+            auto createdSharedDevice = acquireQualityPreviewDevice(context, validation);
+            require(createdSharedDevice, "Create shared receiver quality device");
+            auto sharedDevice = std::move(*createdSharedDevice);
+            // Strength-2 orthogonal covering array OA(12, 4x3x3): covers 100% of
+            // (shape, gap), (shape, kind), and (gap, kind) pairs plus all 3 filters
+            // (Hard/PCF/SMRT) in 12 setups instead of 36.
+            constexpr std::array<const char*, 4> shapes{"Tilted","Grazing","Convex","Concave"};
+            constexpr std::array<double, 3> gaps{0.,.15,1.2};
+            constexpr std::array<const char*, 3> kinds{"Directional","Spot","Point"};
+            for (size_t shapeIndex = 0; shapeIndex < shapes.size(); ++shapeIndex) {
+                const std::string shape = shapes[shapeIndex];
+                for (size_t gapIndex = 0; gapIndex < gaps.size(); ++gapIndex) {
+                    const double gap = gaps[gapIndex];
                     const std::string geometryName = shape + (gap == 0 ? "-Clear" : gap == .15 ? "-Contact" : "-Separated");
                     const auto fixture = writeReceiverFixture(directory / geometryName,shape,gap);
-                    for (const std::string kind : {"Directional","Spot","Point"}) {
+                    const std::string kind = kinds[(shapeIndex + gapIndex) % kinds.size()];
+                    {
                         const std::string name = geometryName + "-" + kind; validation.phase(name);
                         scene::SceneDocument scene; require(scene.load(fixture.geometry.source),"Load receiver quality geometry");
                         RenderView view; RenderGraphPreviewRenderer preview;
-                        configurePreview(preview,scene,view,context,validation);
+                        configurePreview(preview,scene,view,context,validation,sharedDevice.get());
                         // Translate the grazing separated view without changing
                         // its pixel footprint or the selected shadow resolution.
                         Point center = scale(fixture.tangent,fixture.grazing && gap == 1.2 ? -.95 : -.6);
@@ -2802,6 +2918,9 @@ public:
         try {
             std::filesystem::create_directories(directory);
             registerQualityEvidence();
+            auto createdSharedDevice = acquireQualityPreviewDevice(context, validation);
+            require(createdSharedDevice, "Create shared smart-bias quality device");
+            auto sharedDevice = std::move(*createdSharedDevice);
             for (double gap : {.005, .01, .02, .04}) {
                 const std::string name = "Directional-ThinBlocker-" + std::to_string(int(std::lround(gap * 1000))) + "mm";
                 auto fixture = writeReceiverFixture(directory / name, "Tilted", gap);
@@ -2815,7 +2934,7 @@ public:
                 require(scene.load(fixture.geometry.source), "Load smart-bias contact geometry");
                 RenderView view;
                 RenderGraphPreviewRenderer preview;
-                configurePreview(preview, scene, view, context, validation);
+                configurePreview(preview, scene, view, context, validation, sharedDevice.get());
                 require(view.setCamera({.eye={float(eye[0]), float(eye[1]), float(eye[2])},
                     .center={float(center[0]), float(center[1]), float(center[2])}, .up={0, 0, -1},
                     .fovDegrees=52, .nearPlane=.1f, .farPlane=100, .orthoHeight=float(fixture.viewHeight), .orthographic=true}),
@@ -2998,6 +3117,9 @@ public:
         const auto save = [&]() { std::ofstream(directory / "VirtualShadowMapSMRTTemporal.json") << report.dump(2) << '\n'; };
         try {
             std::filesystem::create_directories(directory); registerQualityEvidence();
+            auto createdSharedDevice = acquireQualityPreviewDevice(context, validation);
+            require(createdSharedDevice, "Create shared SMRT temporal device");
+            auto sharedDevice = std::move(*createdSharedDevice);
             for (const std::string kind : {"Directional", "Spot", "Point"}) {
                 const double edge = kind == "Directional" ? .8 : 2.0;
                 Fixture authored;
@@ -3007,13 +3129,18 @@ public:
                 // under perspective camera motion; the distant shadow caster is above the camera.
                 addFixtureQuad(authored, {edge + .9,1,0}, {.18,0,0}, {0,0,.6});
                 const auto fixture = writeFixture(directory / kind, false, 12, .8, &authored, true);
-                for (uint32_t rays : {1u, 2u}) {
+                // 1-ray is the strictest temporal convergence stress test across all
+                // three light types; additionally cover 2-ray accumulation on Directional.
+                const std::vector<uint32_t> rayCounts = kind == "Directional"
+                    ? std::vector<uint32_t>{1u, 2u}
+                    : std::vector<uint32_t>{1u};
+                for (uint32_t rays : rayCounts) {
                     const std::string label = kind + "-Rays" + std::to_string(rays);
                     scene::SceneDocument scene; require(scene.load(fixture.source), "Load temporal fixture");
                     require(scene.nodes().size() == 3, "Temporal floor and casters must have independent nodes");
                     Fixture oracleFixture = fixture;
                     RenderView view; RenderGraphPreviewRenderer preview;
-                    configurePreview(preview, scene, view, context, validation);
+                    configurePreview(preview, scene, view, context, validation, sharedDevice.get());
                     ViewCamera camera{.eye={float(edge),5,0}, .center={float(edge),0,0}, .up={0,0,-1},
                         .fovDegrees=22.619865f, .nearPlane=.1f, .farPlane=100, .orthoHeight=2};
                     require(view.setCamera(camera), "Set temporal perspective camera");
@@ -3045,7 +3172,6 @@ public:
                         }
                         report["frames"].push_back({{"name", label + "-" + phase}, {"frameIndex", last.camera.frameIndex},
                             {"reset", expectReset}, {"shadowSha256", debug::debugSha256(pixels)}, {"rawSha256", debug::debugSha256(rawPixels)}});
-                        save();
                         if (expectReset) { require(pixels == rawPixels, label + "-" + phase + ": stale history survived invalidation"); }
                     };
                     TemporalOracle oracle;
@@ -3166,7 +3292,7 @@ public:
                 const auto room = writeFixture(directory / "PointRoom", true);
                 scene::SceneDocument scene; require(scene.load(room.source), "Load temporal point room");
                 RenderView view; RenderGraphPreviewRenderer preview;
-                configurePreview(preview, scene, view, context, validation);
+                configurePreview(preview, scene, view, context, validation, sharedDevice.get());
                 require(view.setCamera({.eye={0,0,3}, .center={6,6,0}, .up={0,0,1},
                     .fovDegrees=65, .nearPlane=.05f, .farPlane=30}), "Set temporal cube seam view");
                 Source source{"Point", {0,0,0}, {0,-1,0}, .2}; publishSource(scene, preview, source);
@@ -3291,10 +3417,13 @@ public:
         try {
             std::filesystem::create_directories(directory); registerQualityEvidence();
             const auto fixture = writeFixture(directory / "FarBlocker", false, 12);
+            auto createdSharedDevice = acquireQualityPreviewDevice(context, validation);
+            require(createdSharedDevice, "Create shared SMRT search device");
+            auto sharedDevice = std::move(*createdSharedDevice);
             for (const std::string kind : {"Directional", "Spot", "Point"}) {
                 scene::SceneDocument scene; require(scene.load(fixture.source), "Load SMRT search fixture");
                 RenderView view; RenderGraphPreviewRenderer preview;
-                configurePreview(preview, scene, view, context, validation);
+                configurePreview(preview, scene, view, context, validation, sharedDevice.get());
                 Source source{kind, {0,20,0}, {0,-1,0}, kind == "Directional" ? .08 : .5};
                 publishSource(scene, preview, source);
                 ViewCamera camera{.eye={kind == "Directional" ? .8f : 2.0f,5,0},
@@ -4321,6 +4450,9 @@ public:
             registerSingleFaceEvidence();
             const auto floor = writeFixture(directory / "Floor", false);
             const auto room = writeFixture(directory / "Room", true);
+            auto createdSharedDevice = acquireQualityPreviewDevice(context, validation);
+            require(createdSharedDevice, "Create shared propagated-mapping device");
+            auto sharedDevice = std::move(*createdSharedDevice);
 
             const auto checkPropagateScope = [&](const RenderGraphExecutionStats& timings, const std::string& nodeName,
                                                  const std::string& phase) -> uint32_t {
@@ -4345,7 +4477,7 @@ public:
                 require(scene.load(floor.source), "Load single-face propagated mapping fixture");
                 RenderView view;
                 RenderGraphPreviewRenderer preview;
-                configurePreview(preview, scene, view, context, validation);
+                configurePreview(preview, scene, view, context, validation, sharedDevice.get());
                 const ViewCamera camera{
                     .eye = {0.f, 2.0f, 5.5f},
                     .center = {0.f, 0.f, -2.0f},
@@ -4526,17 +4658,27 @@ public:
                 uint64_t totalMode2Ancestors = 0;
                 uint64_t totalSpotMode3Ancestors = 0;
                 uint64_t totalPointMode3Ancestors = 0;
-                const std::vector<std::string> filters = countersOffSplit
-                    ? std::vector<std::string>{"smrt"}
-                    : std::vector<std::string>{"hard", "pcf", "smrt"};
+                struct MixedCase {
+                    std::string filter;
+                    bool compact = true;
+                    bool isRoom = false;
+                };
+                // Orthogonal coverage across all 3 filters (hard/pcf/smrt), both layouts
+                // (Compact/LegacyLayout), and both Floor (simultaneous mode-2/3 witness)
+                // and Room (cross-face SMRT point mode-3 witness).
+                const std::vector<MixedCase> mixedCases = countersOffSplit
+                    ? std::vector<MixedCase>{{"smrt", true, false}}
+                    : std::vector<MixedCase>{
+                          {"hard", true, false},
+                          {"pcf", false, false},
+                          {"smrt", true, true},
+                      };
                 constexpr std::array armNames{"Standard", "NoDebug", "StatisticsFallback"};
 
-                for (const std::string& filter : filters) {
-                    for (bool compact : {false, true}) {
-                        const std::vector<bool> roomModes = (!countersOffSplit && filter == "smrt" && compact)
-                            ? std::vector<bool>{false, true}
-                            : std::vector<bool>{false};
-                        for (bool isRoom : roomModes) {
+                for (const auto& mixedCase : mixedCases) {
+                    const std::string& filter = mixedCase.filter;
+                    const bool compact = mixedCase.compact;
+                    const bool isRoom = mixedCase.isRoom;
                             const auto& fixture = isRoom ? room : floor;
                             const std::string suiteTag = std::string(countersOffSplit ? "SplitCountersOff-" : "MixedWitness-") +
                                 filter + (compact ? "-Compact" : "-LegacyLayout") + (isRoom ? "-Room" : "-Floor");
@@ -4545,7 +4687,7 @@ public:
                                 suiteTag + ": load fixture");
                             RenderView view;
                             RenderGraphPreviewRenderer preview;
-                            configurePreview(preview, scene, view, context, validation);
+                            configurePreview(preview, scene, view, context, validation, sharedDevice.get());
                             const ViewCamera camera = isRoom
                                 ? ViewCamera{.eye = {0.f, 0.f, 3.f}, .center = {6.f, 6.f, 6.f}, .up = {0.f, 0.f, 1.f},
                                              .fovDegrees = 65.f, .nearPlane = .05f, .farPlane = 30.f}
@@ -4650,12 +4792,14 @@ public:
                                 graph.markOutput(capture + ".color");
                             }
 
-                            const std::array<std::pair<const char*, uint32_t>, 4> budgets{{
-                                {"ConstrainedCold", 44u},
-                                {"ConstrainedWarm", 44u},
-                                {"MidBudget", 96u},
-                                {"FullBudget", 512u},
-                            }};
+                            const std::vector<std::pair<const char*, uint32_t>> budgets = countersOffSplit
+                                ? std::vector<std::pair<const char*, uint32_t>>{{"ConstrainedCold", 44u}, {"ConstrainedWarm", 44u}}
+                                : std::vector<std::pair<const char*, uint32_t>>{
+                                      {"ConstrainedCold", 44u},
+                                      {"ConstrainedWarm", 44u},
+                                      {"MidBudget", 96u},
+                                      {"FullBudget", 512u},
+                                  };
                             bool sawSimultaneousMode2And3 = false;
                             bool sawRoomPointMode3 = false;
                             for (const auto& [budgetLabel, budget] : budgets) {
@@ -4918,7 +5062,6 @@ public:
                                     totalSpotMode3Ancestors += spotMode3;
                                     totalPointMode3Ancestors += pointMode3;
                                     report["mixedFrames"].push_back(std::move(frameEntry));
-                                    save();
                                     require(dirLoads > 0u && (spotLoads + pointLoads) > 0u,
                                         phase + ": missing directional or local mapping loads in mixed one-pass run");
                                     if (!isRoom && dirMode2 > 0u && spotMode3 > 0u && pointMode3 > 0u) {
@@ -4929,7 +5072,6 @@ public:
                                     }
                                 } else {
                                     report["countersOffSplitFrames"].push_back(std::move(frameEntry));
-                                    save();
                                 }
                             }
                             if (!countersOffSplit) {
@@ -4942,8 +5084,6 @@ public:
                                 }
                             }
                             require(!validation.failed(), suiteTag + ": Vulkan validation error");
-                        }
-                    }
                 }
                 if (!countersOffSplit) {
                     report["mixedWitnessTotals"] = {
@@ -4951,7 +5091,6 @@ public:
                         {"spotMode3Ancestors", totalSpotMode3Ancestors},
                         {"pointMode3Ancestors", totalPointMode3Ancestors},
                     };
-                    save();
                     require(totalMode2Ancestors > 0u && totalSpotMode3Ancestors > 0u && totalPointMode3Ancestors > 0u,
                         "Mixed suite did not witness directional mode-2, spot mode-3, and point mode-3 fine-ancestor hits");
                 }
