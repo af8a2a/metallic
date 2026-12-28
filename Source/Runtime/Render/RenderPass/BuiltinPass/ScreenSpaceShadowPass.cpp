@@ -24,7 +24,10 @@ public:
             .textureFeedback = true};
     }
 
-    bool supportsFrameOverlap() const override { return !METALLIC_HAS_NRD; }
+    bool supportsFrameOverlap() const override
+    {
+        return !METALLIC_HAS_NRD || !boolProperty(&properties(), "sigmaDenoise", true);
+    }
     std::vector<std::string> debugCheckpoints() const override { return {"ShadowRayCapture", "AfterPass"}; }
 
     std::span<const RenderSubsystemId> requiredSubsystems() const override

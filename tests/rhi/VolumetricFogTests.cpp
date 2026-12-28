@@ -4,6 +4,8 @@
 #include "harness/ValidationRecorder.h"
 #include "Runtime/Render/Core/ColorSpace.h"
 #include "Runtime/Render/Core/ComputeKernel.h"
+#include "Runtime/Render/Core/HistoryResources.h"
+#include "Runtime/Render/Core/RenderFrameContext.h"
 #include "Runtime/Render/Core/ResourceSynchronization.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/Environment/VolumetricFogParameters.h"
@@ -12,6 +14,9 @@
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenHeightFog.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/RenderGraph/RenderGraphExecutor.h"
+#include "Runtime/Render/ClusterLightGrid.h"
+#include "Runtime/Render/GPUDrivenRaster.h"
+#include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Scene/MeshCards.h"
 #include "Runtime/Scene/MeshDistanceField.h"
@@ -513,6 +518,683 @@ public:
 };
 
 METALLIC_REGISTER_RHI_TEST(VolumetricFogToggleTest);
+
+std::filesystem::path writeDirectionalShadowStabilityScene(const std::filesystem::path& directory)
+{
+    std::filesystem::create_directories(directory);
+    // Two opaque double-sided quads:
+    // 1) Back sunlit wall at z = -13.93 m (sits at depthSlice ~24.25 for near=0.05m, far=60m, slices=64,
+    //    so without depth clamping 3 of 4 stratified taps in slice 24 start behind the wall and self-shadow).
+    // 2) Overhead shadow caster at y = 5.5 m (strictly above the 40-deg perspective frustum up to z=-13.93 m),
+    //    spanning x in [-25, 0.72] and z in [-13.5, 2.0], casting a sharp directional shadow across the left
+    //    half and splitting froxel column x=4 to produce fractional 4-tap stratified shadow visibility.
+    constexpr std::array<float, 36> vertices{
+        // Back wall (z = -13.93)
+        -30.0f, -20.0f, -13.93f,   30.0f, -20.0f, -13.93f,   30.0f,  20.0f, -13.93f,
+        -30.0f, -20.0f, -13.93f,   30.0f,  20.0f, -13.93f,  -30.0f,  20.0f, -13.93f,
+        // Overhead ridge blocker (y = 5.5, x in [-25.0, 0.72], z in [-13.5, 2.0])
+        -25.0f,   5.5f, -13.5f,     0.72f,  5.5f, -13.5f,     0.72f,  5.5f,   2.0f,
+        -25.0f,   5.5f, -13.5f,     0.72f,  5.5f,   2.0f,   -25.0f,   5.5f,   2.0f,
+    };
+    std::ofstream binary(directory / "fog_shadow_scene.bin", std::ios::binary);
+    binary.write(reinterpret_cast<const char*>(vertices.data()), sizeof(vertices));
+    std::ofstream gltf(directory / "fog_shadow_scene.gltf");
+    gltf << R"json({
+        "asset":{"version":"2.0"},
+        "scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0}]}],
+        "materials":[{"doubleSided":true,"pbrMetallicRoughness":{"baseColorFactor":[0.8,0.8,0.8,1],"roughnessFactor":0.9,"metallicFactor":0.0}}],
+        "buffers":[{"uri":"fog_shadow_scene.bin","byteLength":144}],
+        "bufferViews":[{"buffer":0,"byteLength":144}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":12,"type":"VEC3",
+            "min":[-30.0,-20.0,-13.93],"max":[30.0,20.0,2.0]}]
+    })json";
+    const auto path = directory / "fog_shadow_scene.metallic_scene.json";
+    std::ofstream document(path);
+    document << R"json({"version":4,"nodes":[],"sources":[{"id":"fog_shadow_scene","path":"fog_shadow_scene.gltf"}],
+        "world":{"environment":{"enabled":false,"visible":false,"sun":{"enabled":false},"moon":{"enabled":false}},
+            "lighting":{"autoExposure":{"enabled":false},"exposureEV100":0,"lights":[]}}})json";
+    if (!binary || !gltf || !document) { throw std::runtime_error("Could not write directional fog shadow test scene"); }
+    return path;
+}
+
+class VolumetricFogDirectionalShadowStabilityTest final : public RHITest
+{
+public:
+    VolumetricFogDirectionalShadowStabilityTest()
+    {
+        name = "volumetric_fog_directional_shadow_stability";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            bench::ValidationRecorder validation;
+            auto created = createDevice(RenderGraphPreviewRenderer::defaultDeviceDesc(
+                context.enableValidation, true, false, context.enableValidation, validation.sink()));
+            if (hasError(created, Error::Unsupported)) {
+                return RHITestResult::skip("Ray-query Vulkan device is unavailable");
+            }
+            if (!created) {
+                return RHITestResult::fail("Failed to create ray-query device for VolumetricFogDirectionalShadowStabilityTest");
+            }
+            std::unique_ptr<Device> device = std::move(*created);
+            const auto& caps = device->capabilities();
+            if (!caps.meshShader || !caps.taskShader || !caps.geometryShader || !caps.bindlessDescriptorHeap ||
+                !caps.rayQuery || !caps.rayTracingAccelerationStructure) {
+                return RHITestResult::skip("Volumetric fog ray-traced shadow test requires mesh/task/bindless, rayQuery, and RTAS");
+            }
+            Queue* graphicsQueue = device->getQueue(QueueType::Graphics);
+            if (!graphicsQueue) {
+                return RHITestResult::fail("Missing graphics queue on ray-query device");
+            }
+
+            const auto directory = context.outputDirectory / "fog-directional-shadow-stability";
+            scene::SceneDocument document;
+            if (!document.load(writeDirectionalShadowStabilityScene(directory))) {
+                return RHITestResult::fail(document.documentWarning() + document.lastLoadResult().error);
+            }
+
+            RenderWorld world;
+            world.setScene(&document);
+            auto env = document.worldEnvironment();
+            env.source = environment::EnvironmentSource::PhysicalAtmosphere;
+            env.sun.enabled = true;
+            // Light travels down and toward -Z, so shadow rays shoot toward (0, +0.5, +0.8660254).
+            env.sun.direction = {0.0f, -0.5f, -0.8660254f};
+            env.moon.enabled = false;
+            env.volumetricFog.enabled = true;
+            env.volumetricFog.density = 0.45f;
+            env.volumetricFog.heightFalloff = 0.0f;
+            env.volumetricFog.scatteringDistribution = 0.25f;
+            env.volumetricFog.directionalScatteringIntensity = 1.0f;
+            env.volumetricFog.skyLightVolumetricScatteringIntensity = 0.0f;
+            env.volumetricFog.startDistanceMeters = 0.0f;
+            env.volumetricFog.distanceMeters = 60.0f;
+            if (!world.setWorldEnvironment(env)) {
+                return RHITestResult::fail("Failed to configure volumetric fog shadow test environment");
+            }
+
+            constexpr uint32_t width = kWidth, height = kHeight;
+            RenderView view;
+            view.setRenderResolution(width, height);
+            view.setTemporalJitter(false);
+            if (!view.setCamera({.eye = {0.0f, 0.0f, 0.0f}, .center = {0.0f, 0.0f, -1.0f}, .up = {0.0f, 1.0f, 0.0f},
+                    .fovDegrees = 40.0f, .nearPlane = 0.05f, .farPlane = 100.0f, .orthographic = false})) {
+                return RHITestResult::fail("Failed to configure volumetric fog shadow test camera");
+            }
+
+            RenderGraph graph;
+            graph.addNode("VisibilityBufferPass", "VBuffer", {
+                {"initialLoad", true}, {"enableClusterRtx", true}, {"autoLod", false},
+                {"instanceFrustumCull", false}, {"instanceHzbCull", false},
+                {"meshletFrustumCull", false}, {"meshletNormalConeCull", false},
+                {"visualization", "none"}});
+            graph.addNode("VolumetricFogPass", "Fog", {
+                {"gridPixelSize", 16}, {"gridSizeZ", 64},
+                {"rayTracedShadows", true}, {"conservativeDepth", true},
+                {"temporalReprojection", true}, {"jitter", true}, {"localFogVolumes", false}});
+            graph.addEdge("VBuffer.depth", "Fog.depth");
+            graph.addEdge("VBuffer.rasterInfo", "Fog.rasterInfo");
+            graph.addEdge("VBuffer.accelerationStructure", "Fog.accelerationStructure");
+            graph.markOutput("Fog.shadow");
+            graph.markOutput("Fog.integrated");
+
+            RenderGraphExecutor executor;
+            executor.bindRenderWorld(&world);
+            executor.bindRenderView(&view);
+            std::string log;
+            if (!executor.compile(*device, graph, width, height, log)) {
+                return RHITestResult::fail("Compile directional fog shadow graph: " + log);
+            }
+
+            const auto& shadowDesc = executor.outputResource("Fog.shadow")->desc;
+            const auto& integratedDesc = executor.outputResource("Fog.integrated")->desc;
+            if (shadowDesc.width != kX || shadowDesc.height != kY || shadowDesc.depth != kZ ||
+                integratedDesc.width != kX || integratedDesc.height != kY || integratedDesc.depth != kZ) {
+                return RHITestResult::fail("Unexpected directional fog shadow volume extents");
+            }
+            constexpr uint32_t voxelCount = kX * kY * kZ;
+            constexpr uint64_t shadowBytes = uint64_t(voxelCount) * sizeof(uint16_t);
+            constexpr uint64_t integratedBytes = uint64_t(voxelCount) * 4u * sizeof(uint16_t);
+            auto readback = checked(device->createBuffer({.size = shadowBytes + integratedBytes,
+                .usage = BufferUsageBits::TransferDestination, .memoryLocation = MemoryLocation::HostReadback}),
+                "directional fog shadow readback");
+
+            std::vector<uint16_t> firstShadowBits;
+            std::vector<float> prevIntegrated;
+            double maxShadowFrameDelta = 0.0;
+            uint32_t differingShadowVoxels = 0u;
+            double maxSteadyIntegratedRelDelta = 0.0;
+            uint32_t shadowedCount = 0u;
+            uint32_t fractionalCount = 0u;
+            float minSunlitWallSliceShadow = 1.0f;
+            uint32_t sunlitWallSliceCount = 0u;
+            double shadowedIntegratedLuma = 0.0;
+            double sunlitIntegratedLuma = 0.0;
+            uint32_t shadowedIntegratedCount = 0u;
+            uint32_t sunlitIntegratedCount = 0u;
+
+            constexpr int kFrames = 6;
+            for (int frame = 0; frame < kFrames; ++frame) {
+                checked(executor.execute({.graphicsQueue = graphicsQueue}), "execute directional fog shadow frame");
+                const auto& blockers = executor.executionStats().overlapBlockingPasses;
+                if (std::ranges::find(blockers, "Fog") != blockers.end()) {
+                    return RHITestResult::fail("VolumetricFogPass unexpectedly blocked frame overlap");
+                }
+                checked(executor.waitForSubmittedWork(), "wait directional fog shadow frame");
+
+                bench::GPUCommands copy(*graphicsQueue);
+                checked(copy.initialize(*device), "begin directional fog shadow copy");
+                const auto copyVolume = [&](const char* name, uint64_t offset, uint64_t bytes) {
+                    const auto& res = *executor.outputResource(name);
+                    checked(executor.transitionOutput(*copy.commands, name, ResourceState::TransferSource), "transition fog volume");
+                    checked(copy.commands->copyTextureToBuffer({.texture = res.texture,
+                        .buffer = checked(readback->slice({offset, bytes}), "fog volume slice"),
+                        .width = res.desc.width, .height = res.desc.height, .depth = res.desc.depth}), "copy fog volume");
+                };
+                copyVolume("Fog.shadow", 0, shadowBytes);
+                copyVolume("Fog.integrated", shadowBytes, integratedBytes);
+                const BufferBarrierDesc host{.buffer = readback.get(),
+                    .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                    .after = {PipelineStageBits::Host, AccessBits::HostRead}};
+                checked(copy.commands->synchronize({.buffers = {&host, 1}}), "publish fog shadow readback");
+                checked(copy.submitAndWait(), "submit fog shadow readback");
+                readback->invalidate();
+
+                const auto* bytes = static_cast<const std::byte*>(readback->map());
+                if (!bytes) { return RHITestResult::fail("Cannot map directional fog shadow readback"); }
+                const auto* shadowBits = reinterpret_cast<const uint16_t*>(bytes);
+                const auto* integratedBits = reinterpret_cast<const uint16_t*>(bytes + shadowBytes);
+
+                if (frame == 0) {
+                    firstShadowBits.assign(shadowBits, shadowBits + voxelCount);
+                    for (uint32_t z = 0; z < kZ; ++z) {
+                        for (uint32_t y = 0; y < kY; ++y) {
+                            for (uint32_t x = 0; x < kX; ++x) {
+                                const float s = decodeHalf(shadowBits[(z * kY + y) * kX + x]);
+                                if (!std::isfinite(s) || s < 0.0f || s > 1.0f) {
+                                    readback->unmap();
+                                    return RHITestResult::fail("Non-finite or out-of-range Fog.shadow value: " + std::to_string(s));
+                                }
+                                if (z >= 16u && z <= 24u) {
+                                    if (s <= 0.01f) { ++shadowedCount; }
+                                    else if (s >= 0.1f && s <= 0.9f) { ++fractionalCount; }
+                                }
+                                // Surface-intersecting slice z=24 on the sunlit right half (x >= 6, center rows):
+                                // must stay fully lit (1.0) via depth constraint with zero underground self-shadowing.
+                                if (z == 24u && x >= 6u && y >= 1u && y <= 4u) {
+                                    minSunlitWallSliceShadow = std::min(minSunlitWallSliceShadow, s);
+                                    ++sunlitWallSliceCount;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (uint32_t i = 0; i < voxelCount; ++i) {
+                        if (shadowBits[i] != firstShadowBits[i]) {
+                            ++differingShadowVoxels;
+                            maxShadowFrameDelta = std::max(maxShadowFrameDelta,
+                                std::abs(double(decodeHalf(shadowBits[i])) - double(decodeHalf(firstShadowBits[i]))));
+                        }
+                    }
+                }
+
+                std::vector<float> curIntegrated(size_t(voxelCount) * 4u);
+                for (size_t i = 0; i < curIntegrated.size(); ++i) {
+                    const float v = decodeHalf(integratedBits[i]);
+                    if (!std::isfinite(v)) {
+                        readback->unmap();
+                        return RHITestResult::fail("Non-finite Fog.integrated value on frame " + std::to_string(frame));
+                    }
+                    curIntegrated[i] = v;
+                }
+                if (frame >= 2) {
+                    // Check interior froxels (excluding the volumeUVMax 1-texel right/bottom border clamp)
+                    // against relative FP16 precision tolerance.
+                    for (uint32_t z = 0; z < kZ; ++z) {
+                        for (uint32_t y = 0; y + 1u < kY; ++y) {
+                            for (uint32_t x = 0; x + 1u < kX; ++x) {
+                                const size_t base = size_t((z * kY + y) * kX + x) * 4u;
+                                for (size_t c = 0; c < 4u; ++c) {
+                                    const double cur = curIntegrated[base + c];
+                                    const double prev = prevIntegrated[base + c];
+                                    const double rel = std::abs(cur - prev) / std::max(1.0, std::abs(cur));
+                                    maxSteadyIntegratedRelDelta = std::max(maxSteadyIntegratedRelDelta, rel);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (frame == kFrames - 1) {
+                    for (uint32_t y = 1u; y <= 4u; ++y) {
+                        for (uint32_t x = 1u; x <= 2u; ++x) {
+                            const size_t base = size_t((24u * kY + y) * kX + x) * 4u;
+                            shadowedIntegratedLuma += curIntegrated[base] + curIntegrated[base + 1] + curIntegrated[base + 2];
+                            ++shadowedIntegratedCount;
+                        }
+                        for (uint32_t x = 5u; x <= 6u; ++x) {
+                            const size_t base = size_t((24u * kY + y) * kX + x) * 4u;
+                            sunlitIntegratedLuma += curIntegrated[base] + curIntegrated[base + 1] + curIntegrated[base + 2];
+                            ++sunlitIntegratedCount;
+                        }
+                    }
+                }
+                prevIntegrated = std::move(curIntegrated);
+                readback->unmap();
+            }
+
+            if (validation.failed()) {
+                return RHITestResult::fail("Directional fog shadow Vulkan validation failed: " + validation.snapshot().dump());
+            }
+            if (differingShadowVoxels != 0u || maxShadowFrameDelta != 0.0) {
+                return RHITestResult::fail("Static camera Fog.shadow drifted across frames: differingVoxels=" +
+                    std::to_string(differingShadowVoxels) + " maxDelta=" + std::to_string(maxShadowFrameDelta));
+            }
+            if (shadowedCount < 16u) {
+                return RHITestResult::fail("Directional blocker failed to shadow fog froxels: shadowedCount=" +
+                    std::to_string(shadowedCount));
+            }
+            if (fractionalCount == 0u) {
+                return RHITestResult::fail("4-tap stratified directionalShadow produced no fractional boundary visibility");
+            }
+            if (sunlitWallSliceCount == 0u || minSunlitWallSliceShadow < 0.999f) {
+                return RHITestResult::fail("Depth constraint failed on sunlit wall-intersecting slice z=24 (underground self-shadowing): minShadow=" +
+                    std::to_string(minSunlitWallSliceShadow) + " samples=" + std::to_string(sunlitWallSliceCount));
+            }
+            if (maxSteadyIntegratedRelDelta > 2.5e-3) {
+                return RHITestResult::fail("Static camera Fog.integrated oscillated across steady-state frames: maxRelDelta=" +
+                    std::to_string(maxSteadyIntegratedRelDelta));
+            }
+            const double meanShadowedLuma = shadowedIntegratedLuma / std::max(1u, shadowedIntegratedCount);
+            const double meanSunlitLuma = sunlitIntegratedLuma / std::max(1u, sunlitIntegratedCount);
+            if (!(meanSunlitLuma > meanShadowedLuma * 1.15 && meanSunlitLuma > 1.0)) {
+                return RHITestResult::fail("Integrated fog failed to separate sunlit vs shadowed halves: sunlit=" +
+                    std::to_string(meanSunlitLuma) + " shadowed=" + std::to_string(meanShadowedLuma));
+            }
+
+            return RHITestResult::pass("Static 6-frame Fog.shadow bit-exact zero jitter (0/" +
+                std::to_string(voxelCount * (kFrames - 1)) + " diffs), shadowed=" + std::to_string(shadowedCount) +
+                ", fractionalEdge=" + std::to_string(fractionalCount) + ", sunlitWallSliceMin=" +
+                std::to_string(minSunlitWallSliceShadow) + ", steadyIntegratedMaxRelDelta=" +
+                std::to_string(maxSteadyIntegratedRelDelta) + ", integratedSunlit/Shadowed=" +
+                std::to_string(meanSunlitLuma) + "/" + std::to_string(meanShadowedLuma));
+        } catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(VolumetricFogDirectionalShadowStabilityTest);
+
+class FogOverlapDepthProducerPass final : public UnsafePass
+{
+public:
+    bool supportsFrameOverlap() const override { return true; }
+    RenderGraphSceneDependency sceneDependency() const override
+    {
+        return {.source = RenderGraphSceneSource::World, .recompileOnTransform = false,
+            .materialParameters = MaterialParameterUpdate::PerFrame};
+    }
+    std::span<const RenderSubsystemId> requiredSubsystems() const override
+    {
+        static constexpr std::array required{GPUSceneSubsystem::kSubsystemId};
+        return required;
+    }
+
+    ~FogOverlapDepthProducerPass() override
+    {
+        if (gpuScene_ != nullptr && view_.valid()) {
+            gpuScene_->destroyView(view_);
+        }
+    }
+
+    RenderPassReflection reflect(const RenderGraphCompileContext&) const override
+    {
+        RenderPassReflection reflection;
+        auto& depth = reflection.addTextureOutput("depth", "Synthetic reversed-Z depth")
+            .depthStencilWrite().transient(RenderGraphInitialization::Clear);
+        depth.format = Format::D32Sfloat;
+        auto& color = reflection.addTextureOutput("color", "Synthetic linear HDR scene color")
+            .transferWrite().transient(RenderGraphInitialization::FullOverwrite);
+        color.format = Format::RGBA32Sfloat;
+        auto& rasterInfo = reflection.addBufferOutput("rasterInfo", "Synthetic raster camera metadata")
+            .buffer(sizeof(VisibilityBufferFrameInfo), sizeof(VisibilityBufferFrameInfo)).shaderRead();
+        rasterInfo.memoryLocation = MemoryLocation::HostUpload;
+        return reflection;
+    }
+
+    Result<> compile(const RenderGraphCompileContext& context, std::string& log) override
+    {
+        auto* gpuScene = context.subsystem<GPUSceneSubsystem>();
+        if (gpuScene == nullptr) {
+            log = "FogOverlapDepthProducerPass requires GPUSceneSubsystem";
+            return makeError(Error::InvalidArgument);
+        }
+        if (gpuScene_ != nullptr && view_.valid()) {
+            gpuScene_->destroyView(view_);
+            view_ = {};
+        }
+        gpuScene_ = gpuScene;
+        const uint32_t requestedFrameSlotCount = std::max(gpuScene_->frameSlotCount(), 1u);
+        auto created = gpuScene_->createView(GPUSceneViewDesc{
+            .frameSlotCount = requestedFrameSlotCount,
+        }, log);
+        if (!created) { return makeError(created.error()); }
+        view_ = *created;
+        return {};
+    }
+
+    Result<> execute(RenderGraphExecutionContext& context) override
+    {
+        auto* gpuScene = context.subsystem<GPUSceneSubsystem>();
+        const auto* view = context.viewConstants();
+        const auto* scene = context.runtimeScene();
+        if (gpuScene == nullptr || !view_.valid() || view == nullptr || scene == nullptr) {
+            return makeError(Error::InvalidArgument);
+        }
+        auto& commands = context.commandBuffer();
+        const auto depth = context.outputTexture("depth");
+        const auto color = context.outputTexture("color");
+        const auto rasterInfo = context.outputBuffer("rasterInfo");
+        const float nearZ = view->current.clipOrtho[0];
+        const float farZ = view->current.clipOrtho[1];
+        constexpr float kPlaneMeters = 40.0f;
+        const float deviceZ = nearZ * (farZ - kPlaneMeters) / (kPlaneMeters * (farZ - nearZ));
+        RenderingAttachmentDesc depthAttachment{
+            .view = depth.view(),
+            .layout = TextureLayout::DepthStencilAttachment,
+            .loadOp = LoadOp::Clear,
+            .storeOp = StoreOp::Store,
+            .clearDepth = deviceZ,
+        };
+        if (auto r = commands.beginRendering({
+                .renderArea = {.x = 0, .y = 0, .width = context.width(), .height = context.height()},
+                .depthStencilAttachment = &depthAttachment,
+            }); !r) {
+            return r;
+        }
+        commands.endRendering();
+        if (auto r = commands.clearColorTexture(*color.texture(), TextureLayout::TransferDestination, {1.0f, 1.0f, 1.0f, 1.0f}); !r) {
+            return r;
+        }
+        const uint32_t frameSlot = gpuScene->currentFrameSlot();
+        if (!gpuScene->prepareView(view_, frameSlot)) {
+            spdlog::error("[FogOverlapDepthProducerPass] prepareView failed for frameSlot={}", frameSlot);
+            return makeError(Error::InvalidArgument);
+        }
+        ClusterLightGridDesc gridDesc{
+            .width = context.width(),
+            .height = context.height(),
+            .eye = float3(view->current.eye[0], view->current.eye[1], view->current.eye[2]),
+            .center = float3(view->current.center[0], view->current.center[1], view->current.center[2]),
+            .up = float3(view->current.upProjection[0], view->current.upProjection[1], view->current.upProjection[2]),
+            .aspect = view->current.viewport[0],
+            .fovRadians = view->current.viewport[3],
+            .zNear = nearZ,
+            .zFar = farZ,
+            .orthoHeight = view->current.upProjection[3] > 0.5f ? view->current.clipOrtho[2] : 0.0f,
+        };
+        std::string log;
+        if (auto r = gpuScene->recordLightGrid(commands, view_, frameSlot, gridDesc, log); !r) {
+            spdlog::error("[FogOverlapDepthProducerPass] recordLightGrid failed: {}", log);
+            return r;
+        }
+        VisibilityBufferFrameInfo info{};
+        std::copy_n(view->current.eye, 4, info.eye);
+        std::copy_n(view->current.center, 4, info.center);
+        std::copy_n(view->current.upProjection, 4, info.upProjection);
+        std::copy_n(view->current.viewport, 4, info.viewport);
+        std::copy_n(view->current.clipOrtho, 4, info.clipOrtho);
+        info.width = context.width();
+        info.height = context.height();
+        info.frameIndex = context.frameIndex();
+        info.sceneIdentity = scene->resourceIdentity();
+        info.lightGridViewIndex = view_.index;
+        info.lightGridViewGeneration = view_.generation;
+        info.lightGridFrameSlot = frameSlot;
+        void* mapped = rasterInfo.buffer()->map();
+        if (mapped == nullptr) { return makeError(Error::Failure); }
+        std::memcpy(mapped, &info, sizeof(info));
+        rasterInfo.buffer()->flush({0, sizeof(info)});
+        rasterInfo.buffer()->unmap();
+        return {};
+    }
+
+private:
+    GPUSceneSubsystem* gpuScene_ = nullptr;
+    GPUSceneViewId view_{};
+};
+
+class VolumetricFogFrameOverlapTest final : public RHITest
+{
+public:
+    VolumetricFogFrameOverlapTest()
+    {
+        name = "volumetric_fog_frame_overlap";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            // 1. Direct pass contract checks for VolumetricFogPass, VolumetricFogCompositePass, and RayTracedShadowPass.
+            {
+                auto fogPass = builtin_pass::createVolumetricFogPass();
+                auto compPass = builtin_pass::createVolumetricFogCompositePass();
+                auto shadowPass = builtin_pass::createScreenSpaceShadowPass();
+                if (!fogPass || !fogPass->supportsFrameOverlap() || fogPass->supportsExternalFrameOverlap()) {
+                    return RHITestResult::fail("VolumetricFogPass must support self-submitting frame overlap and reject external overlap");
+                }
+                if (!compPass || !compPass->supportsFrameOverlap() || !compPass->supportsExternalFrameOverlap()) {
+                    return RHITestResult::fail("VolumetricFogCompositePass must support frame overlap");
+                }
+                if (!shadowPass) {
+                    return RHITestResult::fail("Failed to create RayTracedShadowPass");
+                }
+                shadowPass->setProperties({{"sigmaDenoise", false}});
+                if (!shadowPass->supportsFrameOverlap()) {
+                    return RHITestResult::fail("RayTracedShadowPass with sigmaDenoise=false must support frame overlap");
+                }
+                shadowPass->setProperties({{"sigmaDenoise", true}});
+                const bool expectedDenoiseOverlap = !METALLIC_HAS_NRD;
+                if (shadowPass->supportsFrameOverlap() != expectedDenoiseOverlap) {
+                    return RHITestResult::fail("RayTracedShadowPass with sigmaDenoise=true returned unexpected supportsFrameOverlap()");
+                }
+            }
+
+            // 2. Self-submitting multi-frame overlap execution with Vulkan synchronization validation.
+            bench::ValidationRecorder validation;
+            auto created = bench::createTestDevice(context, {
+                .applicationName = "Volumetric fog multi-frame overlap",
+                .enableValidation = context.enableValidation,
+                .enableSynchronizationValidation = context.enableValidation,
+                .enableBindlessDescriptorHeap = true,
+                .validationSink = validation.sink(),
+            });
+            if (hasError(created, Error::Unsupported)) {
+                return RHITestResult::skip("Requires bindless Vulkan compute for fog overlap test");
+            }
+            auto device = checked(std::move(created), "create fog overlap device");
+            Queue* graphicsQueue = device->getQueue(QueueType::Graphics);
+            if (!graphicsQueue) { return RHITestResult::fail("Missing graphics queue"); }
+
+            static const bool registered = registerRenderGraphPassType(
+                "FogOverlapDepthProducerPass", "Synthetic depth/color/light-grid producer for fog overlap test",
+                [] { return std::make_unique<FogOverlapDepthProducerPass>(); });
+            if (!registered) { return RHITestResult::fail("Failed to register FogOverlapDepthProducerPass"); }
+
+            const auto directory = context.outputDirectory / "fog-frame-overlap";
+            scene::SceneDocument document;
+            if (!document.load(writeDirectionalShadowStabilityScene(directory))) {
+                return RHITestResult::fail(document.documentWarning() + document.lastLoadResult().error);
+            }
+
+            RenderWorld world;
+            world.setScene(&document);
+            auto env = document.worldEnvironment();
+            env.source = environment::EnvironmentSource::PhysicalAtmosphere;
+            env.sun.enabled = true;
+            env.sun.direction = {0.2f, -0.7f, -0.685565f};
+            env.moon.enabled = false;
+            env.volumetricFog.enabled = true;
+            env.volumetricFog.density = 0.45f;
+            env.volumetricFog.heightFalloff = 0.0f;
+            env.volumetricFog.scatteringDistribution = 0.25f;
+            env.volumetricFog.directionalScatteringIntensity = 1.0f;
+            env.volumetricFog.skyLightVolumetricScatteringIntensity = 0.0f;
+            env.volumetricFog.distanceMeters = 60.0f;
+            env.volumetricFog.localVolumes.push_back({
+                .centerMeters = {0.5f, 0.0f, -20.0f}, .radiusMeters = 8.0f,
+                .heightFalloff = 1.0f, .albedo = {0.9f, 0.7f, 0.5f}, .emissive = {0.5f, 0.25f, 0.1f},
+            });
+            if (!world.setWorldEnvironment(env)) {
+                return RHITestResult::fail("Failed to configure fog overlap environment");
+            }
+
+            const auto runSequence = [&](bool overlapFrames, std::vector<float>& outColor,
+                std::vector<uint16_t>& outIntegrated, std::string& failure) -> bool {
+                RenderView view;
+                view.setRenderResolution(kWidth, kHeight);
+                view.setTemporalJitter(false);
+                if (!view.setCamera({.eye = {0.0f, 0.0f, 0.0f}, .center = {0.0f, 0.0f, -1.0f}, .up = {0.0f, 1.0f, 0.0f},
+                        .fovDegrees = 55.0f, .nearPlane = 0.05f, .farPlane = 100.0f, .orthographic = false})) {
+                    failure = "Failed to initialize fog overlap camera";
+                    return false;
+                }
+
+                RenderGraph graph;
+                graph.addNode("FogOverlapDepthProducerPass", "Producer");
+                graph.addNode("VolumetricFogPass", "Fog", {
+                    {"gridPixelSize", 16}, {"gridSizeZ", 64},
+                    {"rayTracedShadows", false}, {"conservativeDepth", true},
+                    {"temporalReprojection", true}, {"jitter", true}, {"localFogVolumes", true}});
+                graph.addNode("VolumetricFogCompositePass", "FogComposite");
+                graph.addEdge("Producer.depth", "Fog.depth");
+                graph.addEdge("Producer.rasterInfo", "Fog.rasterInfo");
+                graph.addEdge("Producer.color", "FogComposite.sceneColor");
+                graph.addEdge("Producer.depth", "FogComposite.depth");
+                graph.addEdge("Fog.integrated", "FogComposite.integrated");
+                graph.addEdge("Fog.view", "FogComposite.view");
+                graph.markOutput("FogComposite.color");
+                graph.markOutput("Fog.integrated");
+
+                RenderGraphExecutor executor;
+                executor.bindRenderWorld(&world);
+                executor.bindRenderView(&view);
+                std::string log;
+                if (!executor.compile(*device, graph, kWidth, kHeight, log)) {
+                    failure = "Compile fog overlap graph: " + log;
+                    return false;
+                }
+
+                HistoryResourceManager sharedHistory;
+                if (!sharedHistory.initialize(*device)) {
+                    failure = "Failed to initialize shared history for fog overlap test";
+                    return false;
+                }
+
+                constexpr int kFrames = 6;
+                for (int frame = 0; frame < kFrames; ++frame) {
+                    const float shiftX = 0.35f * float(frame);
+                    if (!view.setCamera({.eye = {shiftX, 0.0f, 0.0f}, .center = {shiftX, 0.0f, -1.0f},
+                            .up = {0.0f, 1.0f, 0.0f}, .fovDegrees = 55.0f, .nearPlane = 0.05f, .farPlane = 100.0f,
+                            .orthographic = false})) {
+                        failure = "Failed to update moving camera for fog overlap test";
+                        return false;
+                    }
+                    checked(executor.execute({.graphicsQueue = graphicsQueue, .historyResources = &sharedHistory}),
+                        "execute fog overlap frame");
+                    const auto& stats = executor.executionStats();
+                    if (!stats.overlapBlockingPasses.empty()) {
+                        failure = "Fog graph reported overlapBlockingPasses on frame " + std::to_string(frame) +
+                            ": first=" + stats.overlapBlockingPasses.front();
+                        return false;
+                    }
+                    if (frame >= 1 && stats.drainReasonMask != 0u) {
+                        failure = "Fog graph drained prior frame on frame " + std::to_string(frame) +
+                            " with drainReasonMask=" + std::to_string(stats.drainReasonMask);
+                        return false;
+                    }
+                    if (frame >= 1 && std::any_of(stats.preparation.begin(), stats.preparation.end(),
+                            [](const auto& sec) { return sec.name == "Prior frame drain"; })) {
+                        failure = "Fog graph emitted Prior frame drain preparation section on frame " + std::to_string(frame);
+                        return false;
+                    }
+                    if (!overlapFrames) {
+                        checked(executor.waitForSubmittedWork(), "serial wait fog frame");
+                    }
+                }
+                checked(executor.waitForSubmittedWork(), "final wait fog overlap frames");
+
+                constexpr uint64_t colorBytes = uint64_t(kWidth) * kHeight * 4u * sizeof(float);
+                constexpr uint64_t volumeBytes = uint64_t(kX) * kY * kZ * 4u * sizeof(uint16_t);
+                auto readback = checked(device->createBuffer({.size = colorBytes + volumeBytes,
+                    .usage = BufferUsageBits::TransferDestination, .memoryLocation = MemoryLocation::HostReadback}),
+                    "fog overlap readback");
+                bench::GPUCommands copy(*graphicsQueue);
+                checked(copy.initialize(*device), "init fog overlap copy");
+                const auto copyRes = [&](const char* name, uint64_t offset, uint64_t bytes) {
+                    const auto& res = *executor.outputResource(name);
+                    checked(executor.transitionOutput(*copy.commands, name, ResourceState::TransferSource), "transition fog overlap output");
+                    checked(copy.commands->copyTextureToBuffer({.texture = res.texture,
+                        .buffer = checked(readback->slice({offset, bytes}), "fog overlap slice"),
+                        .width = res.desc.width, .height = res.desc.height, .depth = res.desc.depth}), "copy fog overlap output");
+                };
+                copyRes("FogComposite.color", 0, colorBytes);
+                copyRes("Fog.integrated", colorBytes, volumeBytes);
+                const BufferBarrierDesc host{.buffer = readback.get(),
+                    .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                    .after = {PipelineStageBits::Host, AccessBits::HostRead}};
+                checked(copy.commands->synchronize({.buffers = {&host, 1}}), "publish fog overlap readback");
+                checked(copy.submitAndWait(), "submit fog overlap readback");
+                readback->invalidate();
+                const auto* bytes = static_cast<const std::byte*>(readback->map());
+                if (!bytes) { failure = "Failed to map fog overlap readback"; return false; }
+                const auto* colorPtr = reinterpret_cast<const float*>(bytes);
+                const auto* volPtr = reinterpret_cast<const uint16_t*>(bytes + colorBytes);
+                outColor.assign(colorPtr, colorPtr + size_t(kWidth) * kHeight * 4u);
+                outIntegrated.assign(volPtr, volPtr + size_t(kX) * kY * kZ * 4u);
+                readback->unmap();
+                return true;
+            };
+
+            std::vector<float> serialColor, overlapColor;
+            std::vector<uint16_t> serialIntegrated, overlapIntegrated;
+            std::string failure;
+            if (!runSequence(false, serialColor, serialIntegrated, failure) ||
+                !runSequence(true, overlapColor, overlapIntegrated, failure)) {
+                return RHITestResult::fail(failure);
+            }
+            if (serialIntegrated != overlapIntegrated) {
+                return RHITestResult::fail("Overlapped Fog.integrated diverged from serial reference");
+            }
+            double maxColorDiff = 0.0;
+            for (size_t i = 0; i < serialColor.size(); ++i) {
+                if (!std::isfinite(overlapColor[i])) {
+                    return RHITestResult::fail("Non-finite overlapped FogComposite.color sample");
+                }
+                maxColorDiff = std::max(maxColorDiff, std::abs(double(overlapColor[i]) - double(serialColor[i])));
+            }
+            if (maxColorDiff > 1.0e-5) {
+                return RHITestResult::fail("Overlapped FogComposite.color diverged from serial reference: maxDiff=" +
+                    std::to_string(maxColorDiff));
+            }
+            if (validation.failed()) {
+                return RHITestResult::fail("Fog overlap Vulkan/sync validation failed: " + validation.snapshot().dump());
+            }
+
+            return RHITestResult::pass("6 back-to-back moving frames overlapped with drainReasonMask=0, overlapBlockingPasses=[], "
+                "bit-exact Fog.integrated, FogComposite.color maxDiff=" + std::to_string(maxColorDiff) +
+                ", and zero Vulkan sync validation errors");
+        } catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(VolumetricFogFrameOverlapTest);
 
 std::array<float, 4> evaluateLumenHeightFogReference(
     const builtin_pass::ShaderLumenHeightFogParams& fog,

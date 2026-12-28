@@ -100,6 +100,10 @@ Result<> readMetadata(BufferHandle buffer, T& value)
 
 class VolumetricFogPass final : public ComputePass {
 public:
+    // The self-submitting graph orders private fog history through the previous
+    // graph's GPU completion. Caller-owned recording does not guarantee that ordering.
+    bool supportsFrameOverlap() const override { return true; }
+    bool supportsExternalFrameOverlap() const override { return false; }
     RenderGraphSceneDependency sceneDependency() const override
     {
         return {.source = RenderGraphSceneSource::Input, .inputs = {"depth", "rasterInfo", "accelerationStructure"},
@@ -580,6 +584,7 @@ Result<> VolumetricFogPass::execute(RenderGraphExecutionContext& context)
 
 class VolumetricFogCompositePass final : public ComputePass {
 public:
+    bool supportsFrameOverlap() const override { return true; }
     RenderGraphSceneDependency sceneDependency() const override
     {
         return {.source = RenderGraphSceneSource::Input, .inputs = {"integrated", "view"},
