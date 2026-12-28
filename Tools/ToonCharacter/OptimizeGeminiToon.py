@@ -1,34 +1,10 @@
 #!/usr/bin/env python3
-"""Reproducible Metallic / GF2-spec optimization pipeline for GeminiToon.
+"""Rebuild the GeminiToon hero GLBs, external skins, rig and scene from the authored sources.
 
-Optimizes Asset/LookDev/GroomShowcase/LocalCharacters/GeminiToon.metallic_scene.json
-(and its companion GeminiToon.mcrig.json) to pass ValidateToonCharacter.py with
-0 ERROR and clean warnings while preserving 100% compatibility with GeminiFullBody
-and GeminiToonFit_25B..52 (original shared base GLBs and .mcskin.bin files are
-never overwritten):
-
-  1. Textures & Materials:
-     - Generates dedicated ToonBodySkin_ORM.png (R=AO, G=Roughness, B=0 Metallic)
-       and rebinds ToonBodySkin.material without touching BodySkin_ORM.png used by
-       realistic BisquePortraitSkin.
-     - Resamples non-power-of-two ToonStarGold_Albedo.png (256x352 -> 256x512).
-  2. Headless Blender 4.5 Geometry Optimization:
-     - Cleans non-manifold geometry on Gemini_Ivory.
-     - Smoothly compresses protruding front crest of Gemini_ToonBangs above
-       z = 0.128m so HairBangs -> EyeLiner/Iris gap stays <= 40mm
-       (VisibilityBufferToonOverlayShade limit) with zero brow/forehead clipping.
-     - Runs UV-delimited & skin-weight-preserving Collapse Decimate on over-budget
-       meshes to converge active triangles from 594k -> ~122k (within GF2 Hero
-       <= 130k and Metallic Toon <= 150k targets).
-     - Generates clean UV0 on untextured meshes and computes Mikktspace VEC4 TANGENT
-       on all 37 meshes.
-     - Emits synchronized GeminiToonOptimized_{Main,Face,Hair}.glb and matching
-       GeminiToonOptimized_{Main,Face,Hair}.mcskin.bin (max-4 normalized weights).
-  3. Scene & Rig Updates:
-     - Updates GeminiToon.metallic_scene.json source paths and missing
-       toonSurfaceMask stylized entries (Lacrimal=8, StarLace=8, NightRibbon=72,
-       Onyx=120).
-     - Updates GeminiToon.mcrig.json with exact optimized skin offsets.
+GeminiToonGeometry preserves the profile rings of hair, ear shells, eyes,
+fabric and metalwork. Blender decimates the freeform surfaces, transfers skin
+weights and writes MikkTSpace tangents. Only the dedicated Toon assets are
+updated. The shared GeminiFullBody and GeminiToonFit sources stay intact.
 """
 
 from __future__ import annotations
@@ -44,32 +20,12 @@ from typing import Any
 
 import numpy as np
 
-# Target triangle budgets per mesh (only meshes exceeding target * 1.05 are decimated).
-# Designed to bring active GeminiToon triangles from 594,482 -> ~122,000 while keeping
-# facial geometry, bangs, eye assembly, lace, and silhouette details crisp.
+# Freeform surfaces only. Grid, profile and jewelry budgets are set in GeminiToonGeometry.
 TRI_TARGETS: dict[str, int] = {
-    # toonHair
-    "Gemini_ToonBackHair": 18500,
-    "Gemini_ToonEyes": 2200,
-    "Gemini_ToonBangs": 7200,
-    "Gemini_ToonEars": 2400,
-    "Gemini_ToonEarFluff": 2200,
     # toonFace
     "GeminiToon_Head": 8000,
     # main (active outfit & body)
-    "Gemini_Gilt": 12500,
-    "Gemini_Velour": 11500,
-    "Gemini_Satin": 7200,
     "Gemini_Gloves": 5200,
-    "Gemini_Tail": 4000,
-    "Gemini_Lilac": 4000,
-    "Gemini_Body": 5800,
-    "Gemini_CorsetInset": 3200,
-    "Gemini_Train": 3000,
-    "Gemini_IrisSilk": 3200,
-    "Gemini_Boot": 3000,
-    "Gemini_Lace": 3400,
-    "Gemini_Pearl": 2800,
     "Gemini_Ivory": 2400,
     "Gemini_HairCap": 1200,
     # main (masked-out legacy proxies kept for rig eye pivots / index compatibility)
@@ -82,25 +38,20 @@ TRI_TARGETS: dict[str, int] = {
 }
 
 # Meshes whose open boundary edges (e.g. head/body neck seam) stay pinned during collapse decimation.
-PIN_BOUNDARY_MESHES: frozenset[str] = frozenset({"GeminiToon_Head", "Gemini_Body"})
+PIN_BOUNDARY_MESHES = frozenset({"GeminiToon_Head"})
+
+# These shells were split only for atlas seams. Collapse their shared edges
+# as a unit while leaving both UV corners on the original chart.
+WELD_SEAMS = frozenset({
+    "Gemini_Gloves", "Gemini_Boot", "Gemini_Onyx", "Gemini_Gilt",
+})
 
 # Continuous smooth shells that transfer authored high-poly normals after decimation
-# (multi-component beaded/metallic trims like Gilt/Ivory/Pearl keep clean geometric normals).
+# (multi-component trims like Gilt and Ivory keep geometric normals).
 TRANSFER_NORMAL_MESHES: frozenset[str] = frozenset(
     {
         "GeminiToon_Head",
-        "Gemini_Body",
-        "Gemini_ToonBangs",
-        "Gemini_ToonBackHair",
-        "Gemini_ToonEars",
-        "Gemini_Velour",
-        "Gemini_Satin",
         "Gemini_Gloves",
-        "Gemini_Lilac",
-        "Gemini_Train",
-        "Gemini_CorsetInset",
-        "Gemini_IrisSilk",
-        "Gemini_Boot",
     }
 )
 
@@ -183,6 +134,25 @@ def _clean_non_manifold_bmesh(bm: Any, bmesh_mod: Any) -> int:
     return removed
 
 
+def _split_fold_normals(mesh) -> None:
+    """Break shading at sharp reversals before MikkTSpace sees the corner normals.
+
+    On a tightly folded hem, a high-poly normal or a smoothed corner can end
+    up on the opposite side of the simplified triangle. Keep the actual facet
+    normal at that crease, without flattening adjacent panels or skin seams.
+    """
+    corners = np.empty((len(mesh.loops), 3), dtype=np.float32)
+    facets = np.empty((len(mesh.polygons), 3), dtype=np.float32)
+    mesh.corner_normals.foreach_get("vector", corners.ravel())
+    mesh.polygons.foreach_get("normal", facets.ravel())
+    triangles = corners.reshape(-1, 3, 3)
+    folded = np.sum(triangles.mean(1) * facets, axis=1) <= 0
+    if folded.any():
+        triangles[folded] = facets[folded, None]
+        mesh.normals_split_custom_set(corners.tolist())
+        mesh.update()
+
+
 def run_blender_worker(work_dir: Path) -> None:
     import bmesh  # type: ignore[import-not-found]
     import bpy  # type: ignore[import-not-found]
@@ -197,12 +167,23 @@ def run_blender_worker(work_dir: Path) -> None:
             pos = in_npz["pos"].astype(np.float32)
             orig_nor = in_npz["nor"].astype(np.float32) if "nor" in in_npz.files else None
             uv0 = in_npz["uv0"].astype(np.float32) if "uv0" in in_npz.files else None
+            uv1 = in_npz["uv1"] if "uv1" in in_npz.files else None
+            flat = in_npz["flat"] if "flat" in in_npz.files else None
             tris = in_npz["tris"].astype(np.int32)
             joints = in_npz["joints"].astype(np.uint16)
             weights = in_npz["weights"].astype(np.float32)
         target_tris = int(item.get("targetTris", 0))
         clean_nm = bool(item.get("cleanNonManifold", False))
         pull_bangs = bool(item.get("pullBangs", False))
+
+        loop_uv = uv0[tris.ravel()] if uv0 is not None else None
+        if mesh_name in WELD_SEAMS:
+            identity = np.column_stack((pos, joints, weights))
+            _, keep, shared = np.unique(identity, axis=0, return_index=True, return_inverse=True)
+            pos, joints, weights = pos[keep], joints[keep], weights[keep]
+            if orig_nor is not None:
+                orig_nor = orig_nor[keep]
+            tris = shared.ravel()[tris]
 
         # Clear scene cleanly between meshes
         bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -224,12 +205,10 @@ def run_blender_worker(work_dir: Path) -> None:
         obj.select_set(True)
 
         # Attach UV0 on loops (if authored)
-        has_input_uv0 = uv0 is not None and len(uv0) == len(pos)
+        has_input_uv0 = uv0 is not None
         if has_input_uv0:
             uv_layer = mesh.uv_layers.new(name="UVMap")
-            loop_vi = np.empty(len(mesh.loops), dtype=np.int32)
-            mesh.loops.foreach_get("vertex_index", loop_vi)
-            uv_layer.data.foreach_set("uv", uv0[loop_vi].astype(np.float32).ravel())
+            uv_layer.data.foreach_set("uv", loop_uv.ravel())
 
         # Attach exact skin weights as vertex groups b<idx>
         used_bones = sorted(set(int(b) for b in joints[weights > 1e-5].tolist()))
@@ -248,7 +227,7 @@ def run_blender_worker(work_dir: Path) -> None:
 
         # Snapshot high-poly reference with original authored normals before topology edits
         ref_obj = None
-        if orig_nor is not None and len(orig_nor) == len(mesh.vertices):
+        if mesh_name in TRANSFER_NORMAL_MESHES:
             ref_mesh = mesh.copy()
             ref_mesh.polygons.foreach_set("use_smooth", [True] * len(ref_mesh.polygons))
             ref_mesh.normals_split_custom_set_from_vertices(orig_nor.tolist())
@@ -325,7 +304,7 @@ def run_blender_worker(work_dir: Path) -> None:
             bm.free()
             mesh.polygons.foreach_set("use_smooth", [True] * len(mesh.polygons))
             mesh.update()
-            if ref_obj is not None and mesh_name in TRANSFER_NORMAL_MESHES:
+            if ref_obj is not None:
                 dt = obj.modifiers.new(name="TransferNormals", type="DATA_TRANSFER")
                 dt.object = ref_obj
                 dt.use_loop_data = True
@@ -338,12 +317,18 @@ def run_blender_worker(work_dir: Path) -> None:
             mesh.normals_split_custom_set_from_vertices(orig_nor.tolist())
             mesh.update()
         else:
-            mesh.polygons.foreach_set("use_smooth", [True] * len(mesh.polygons))
+            if flat is not None:
+                mesh.polygons.foreach_set("use_smooth", ~flat)
+            elif uv1 is not None:
+                # Flat end cuts have constant length. Keep their normals out
+                # of the smooth sides of the lenses at the crown and tips.
+                mesh.polygons.foreach_set("use_smooth", np.ptp(uv1[tris, 1], axis=1) > 0)
+            else:
+                mesh.polygons.foreach_set("use_smooth", [True] * len(mesh.polygons))
             mesh.update()
 
         # Re-read vertex group table (group index -> bone index)
         group_to_bone = {vg.index: int(vg.name[1:]) for vg in obj.vertex_groups if vg.name.startswith("b") and vg.name[1:].isdigit()}
-        default_bone = used_bones[0] if used_bones else 0
 
         # Precompute per-mesh-vertex top-4 normalized (joints, weights)
         n_mverts = len(mesh.vertices)
@@ -355,15 +340,14 @@ def run_blender_worker(work_dir: Path) -> None:
                 reverse=True,
             )[:4]
             if not pairs:
-                mv_j[vi, 0] = default_bone
-                mv_w[vi, 0] = 1.0
-            else:
-                sw = sum(w for w, _ in pairs)
-                for s_idx, (w, b) in enumerate(pairs):
-                    mv_j[vi, s_idx] = b
-                    mv_w[vi, s_idx] = w / sw
+                raise ValueError(f"Blender lost all influences for {mesh_name}, vertex {vi}")
+            sw = sum(w for w, _ in pairs)
+            for s_idx, (w, b) in enumerate(pairs):
+                mv_j[vi, s_idx] = b
+                mv_w[vi, s_idx] = w / sw
 
         # Compute Mikktspace tangents on UVMap
+        _split_fold_normals(mesh)
         uv_name = mesh.uv_layers[0].name
         mesh.calc_tangents(uvmap=uv_name)
         uv_data = mesh.uv_layers[0].data
@@ -380,29 +364,32 @@ def run_blender_worker(work_dir: Path) -> None:
 
         for poly in mesh.polygons:
             if poly.loop_total != 3:
-                continue
+                raise ValueError(f"Unexpected non-triangle in {mesh_name}")
             tri_idx = []
             for li in poly.loop_indices:
                 lp = mesh.loops[li]
                 vi = lp.vertex_index
                 co = mesh.vertices[vi].co
                 no = lp.normal
+                # A constant-V end cut has no UV derivative. Mikk then emits
+                # the X axis, which need not be tangent to the shaded surface.
+                # Keep Mikk's handedness and orthogonalize in the split frame.
                 ta = lp.tangent
-                bs = float(lp.bitangent_sign)
-                if not np.isfinite(ta.x) or not np.isfinite(ta.y) or not np.isfinite(ta.z) or ta.length < 1e-6:
-                    # Fallback orthogonal tangent if degenerate UV corner
-                    nv = np.array([no.x, no.y, no.z], dtype=np.float64)
-                    ref = np.array([0.0, 1.0, 0.0]) if abs(nv[1]) < 0.9 else np.array([1.0, 0.0, 0.0])
-                    tv = np.cross(ref, nv)
-                    tv /= max(float(np.linalg.norm(tv)), 1e-8)
-                    tx, ty, tz, tw = float(tv[0]), float(tv[1]), float(tv[2]), 1.0
-                else:
-                    tx, ty, tz = float(ta.x), float(ta.y), float(ta.z)
-                    tw = -1.0 if bs < 0.0 else 1.0
+                ta = ta - no * ta.dot(no)
+                if ta.length < 1e-6:
+                    # Only the direction in the tangent plane is undefined.
+                    # Use the longest projected edge of this actual end cut.
+                    edges = [mesh.vertices[i].co - co for i in poly.vertices if i != vi]
+                    ta = max((edge - no * edge.dot(no) for edge in edges), key=lambda edge: edge.length_squared)
+                if not np.isfinite(ta.length) or ta.length < 1e-9:
+                    raise ValueError(f"Invalid tangent on {mesh_name}, corner {li}")
+                ta.normalize()
+                tx, ty, tz = ta
+                tw = -1.0 if lp.bitangent_sign < 0.0 else 1.0
                 uv = uv_data[li].uv
                 u, v_coord = float(uv.x), float(uv.y)
                 if not (np.isfinite(u) and np.isfinite(v_coord)):
-                    u, v_coord = 0.0, 0.0
+                    raise ValueError(f"Non-finite UV on {mesh_name}, corner {li}")
                 key = (
                     vi,
                     int(round(no.x * 2000)),
@@ -429,6 +416,11 @@ def run_blender_worker(work_dir: Path) -> None:
             out_tris.append((tri_idx[0], tri_idx[1], tri_idx[2]))
 
         mesh.free_tangents()
+        extra = {}
+        if uv1 is not None:
+            # Profiled hair bypasses decimation. Each split tangent corner
+            # inherits the exact root-to-tip coordinate of its source point.
+            extra["uv1"] = uv1[np.fromiter((key[0] for key in vmap), dtype=np.intp)]
         np.savez(
             work_dir / f"out_{mesh_id}.npz",
             pos=np.array(out_pos, dtype=np.float32),
@@ -438,6 +430,7 @@ def run_blender_worker(work_dir: Path) -> None:
             joints=np.array(out_j, dtype=np.uint16),
             weights=np.array(out_w, dtype=np.float32),
             tris=np.array(out_tris, dtype=np.uint32),
+            **extra,
         )
         results.append(
             {
@@ -509,7 +502,7 @@ def _write_optimized_glb_and_skin(
     keep_tex_mat_indices: set[int],
     generator_name: str,
 ) -> list[dict[str, Any]]:
-    """Write a native Metallic GLB (POSITION, NORMAL, TANGENT, TEXCOORD_0) and 1-to-1 .mcskin.bin."""
+    """Pack positions, tangent frames, UV sets and the corresponding external skin."""
     bin_buf = bytearray()
     skin_buf = bytearray()
     buffer_views: list[dict[str, Any]] = []
@@ -604,6 +597,14 @@ def _write_optimized_glb_and_skin(
             "TANGENT": add_acc(tan, 5126, "VEC4", 34962),
             "TEXCOORD_0": add_acc(uv0, 5126, "VEC2", 34962),
         }
+        if "uv1" in data:
+            attrs["TEXCOORD_1"] = add_acc(data["uv1"], 5126, "VEC2", 34962)
+        elif mname == "GeminiToon_Head":
+            # Planar, symmetric face-paint space. Keep the shipped SDF on its UV0.
+            chart = np.empty_like(uv0)
+            chart[:, 0] = 0.5 + 0.48 * pos[:, 0] / np.abs(pos[:, 0]).max()
+            chart[:, 1] = 0.02 + 0.96 * (pos[:, 1].max() - pos[:, 1]) / np.ptp(pos[:, 1])
+            attrs["TEXCOORD_1"] = add_acc(chart, 5126, "VEC2", 34962)
         idx_acc = add_acc(tris, 5125, "SCALAR", 34963)
         meshes.append({"name": mname, "primitives": [{"attributes": attrs, "indices": idx_acc, "material": mat_idx}]})
         nodes.append({"name": mname, "mesh": idx})
@@ -667,7 +668,9 @@ def _write_optimized_glb_and_skin(
 
 
 def _find_blender(explicit: Path | None) -> Path:
-    if explicit is not None and explicit.is_file():
+    if explicit is not None:
+        if not explicit.is_file():
+            raise FileNotFoundError(f"Blender executable not found: {explicit}")
         return explicit
     for cand in DEFAULT_BLENDER_CANDIDATES:
         if cand.is_file():
@@ -675,8 +678,23 @@ def _find_blender(explicit: Path | None) -> Path:
     raise FileNotFoundError("Blender executable not found; pass --blender <path/to/blender.exe>.")
 
 
+def _source_bindings(scene_dir: Path) -> dict[str, dict[str, Any]]:
+    """Read the bindings for the full-resolution inputs, never the optimized output."""
+    sources = {}
+    for name, ids in (("GeminiFullBody", ("main",)), ("GeminiToonFit", ("toonFace", "toonHair"))):
+        rig = json.loads((scene_dir / f"{name}.mcrig.json").read_text(encoding="utf-8-sig"))
+        for sid in ids:
+            source, = (s for s in rig["sources"] if s["sourceId"] == sid)
+            sources[sid] = source
+    return sources
+
+
 def optimize_gemini_toon(repo_root: Path, blender_exe: Path) -> None:
     from PIL import Image
+    if __package__:
+        from . import GeminiToonGeometry as geometry
+    else:
+        import GeminiToonGeometry as geometry
 
     char_dir = repo_root / "Asset/Characters/Gemini"
     toon_dir = char_dir / "Toon"
@@ -713,7 +731,7 @@ def optimize_gemini_toon(repo_root: Path, blender_exe: Path) -> None:
     # -----------------------------------------------------------------------
     # 2. Extract Source Meshes + Exact .mcskin.bin Weights for Blender Worker
     # -----------------------------------------------------------------------
-    print("\n=== 2. Running Blender 4.5 Geometry Optimization ===")
+    print("\n=== 2. Running Blender Geometry Optimization ===")
     src_specs = [
         ("toonFace", toon_dir / "GeminiToonFace.glb", char_dir / "Gemini.mcskin.bin", toon_dir / "GeminiToonOptimized_Face.glb", toon_dir / "GeminiToonOptimized_Face.mcskin.bin"),
         ("main", toon_dir / "GeminiToonBase.gltf", char_dir / "Gemini.mcskin.bin", toon_dir / "GeminiToonOptimized_Main.glb", toon_dir / "GeminiToonOptimized_Main.mcskin.bin"),
@@ -722,19 +740,10 @@ def optimize_gemini_toon(repo_root: Path, blender_exe: Path) -> None:
 
     scene_doc = json.loads(scene_path.read_text(encoding="utf-8-sig"))
     rig_doc = json.loads(rig_path.read_text(encoding="utf-8-sig"))
-    # Idempotency: if GeminiToon.mcrig.json already points to Optimized binaries, read baseline offsets from git HEAD
-    if any("GeminiToonOptimized_" in str(s.get("skinBinary", "")) for s in rig_doc.get("sources", [])):
-        git_rig = subprocess.run(
-            ["git", "show", "HEAD:Asset/LookDev/GroomShowcase/LocalCharacters/GeminiToon.mcrig.json"],
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        base_rig_doc = json.loads(git_rig.stdout)
-    else:
-        base_rig_doc = rig_doc
-    rig_by_src = {s["sourceId"]: {m["meshName"]: m for m in s["meshes"]} for s in base_rig_doc["sources"]}
+    source_bindings = _source_bindings(scene_dir)
+    skeleton = json.loads((char_dir / "Gemini.mcchar.json").read_text(encoding="utf-8-sig"))["skeleton"]
+    bones = skeleton["bones"]
+    bone_ids = {bone["name"]: bone["index"] for bone in bones}
     overrides_with_asset = {
         (m["sourceId"], int(m["materialIndex"]))
         for m in scene_doc.get("materials", [])
@@ -755,42 +764,99 @@ def optimize_gemini_toon(repo_root: Path, blender_exe: Path) -> None:
 
         for sid, src_gltf_path, orig_skin_path, _, _ in src_specs:
             doc, buffers = _load_gltf_raw(src_gltf_path)
+            binding = source_bindings[sid]
+            if (scene_dir / binding["skinBinary"]).resolve() != orig_skin_path.resolve():
+                raise ValueError(f"Unexpected source skin for {sid}: {binding['skinBinary']}")
             skin_raw = orig_skin_path.read_bytes()
-            rig_map = rig_by_src[sid]
+            rig_map = {m["meshName"]: m for m in binding["meshes"]}
             mesh_records: list[tuple[str, int, str]] = []
+
+            panels, charts = {}, {}
+            for mdef in doc["meshes"]:
+                name = mdef["name"]
+                prim, = mdef["primitives"]
+                attrs = prim["attributes"]
+                pos = _read_acc(doc, buffers, attrs["POSITION"])
+                nor = _read_acc(doc, buffers, attrs["NORMAL"])
+                tris = _read_acc(doc, buffers, prim["indices"]).astype(np.int32).reshape(-1, 3)
+                if (prim.get("mode", 4) != 4 or not len(tris) or tris.min() < 0 or tris.max() >= len(pos)
+                        or pos.shape != nor.shape or pos.shape[1:] != (3,)
+                        or not np.isfinite(pos).all() or not np.isfinite(nor).all()):
+                    raise ValueError(f"Invalid triangle mesh for {sid}/{name}")
+                panels[name] = (pos, nor, tris)
+                if "TEXCOORD_0" in attrs:
+                    uv = _read_acc(doc, buffers, attrs["TEXCOORD_0"])
+                    if uv.shape != (len(pos), 2) or not np.isfinite(uv).all():
+                        raise ValueError(f"Invalid UVs for {sid}/{name}")
+                    charts[name] = uv
+
+            if sid == "main":
+                geometry.pair_stockings(panels, charts)
+                flounce = geometry.fit_skirts(panels)
+                guides = geometry.fit_train(*panels["Gemini_Train"][:2])
+                guides.update(geometry.fit_boots(panels))
+                guides.update(geometry.fit_garters(panels))
 
             for mdef in doc["meshes"]:
                 mname = mdef["name"]
-                prim = mdef["primitives"][0]
-                mat_idx = int(prim["material"])
-                attrs = prim["attributes"]
-                pos = _read_acc(doc, buffers, int(attrs["POSITION"])).astype(np.float32)
-                nor = _read_acc(doc, buffers, int(attrs["NORMAL"])).astype(np.float32) if "NORMAL" in attrs else None
-                tris = _read_acc(doc, buffers, int(prim["indices"])).astype(np.int32).reshape(-1, 3)
-                uv0 = _read_acc(doc, buffers, int(attrs["TEXCOORD_0"])).astype(np.float32)[:, :2] if "TEXCOORD_0" in attrs else None
+                mat_idx = int(mdef["primitives"][0]["material"])
+                pos, nor, tris = panels[mname]
+                uv0 = charts.get(mname)
 
                 # Exact rig skin weights from .mcskin.bin (matches original full vertex count)
                 rm = rig_map[mname]
                 nv = int(rm["vertexCount"])
                 if nv != len(pos):
                     raise ValueError(f"Vertex count mismatch {sid}/{mname}: gltf={len(pos)} vs rig={nv}")
+                if rm["jointsByteLength"] != nv * 8 or rm["weightsByteLength"] != nv * 16:
+                    raise ValueError(f"Invalid four-influence skin stream size for {sid}/{mname}")
                 joints = np.frombuffer(skin_raw, "<u2", nv * 4, int(rm["jointsByteOffset"])).reshape(nv, 4).copy()
                 weights = np.frombuffer(skin_raw, "<f4", nv * 4, int(rm["weightsByteOffset"])).reshape(nv, 4).copy()
 
+                if (np.any(joints >= len(bones)) or not np.isfinite(weights).all()
+                        or np.any(weights < 0) or not np.allclose(weights.sum(axis=1), 1.0, atol=1e-6, rtol=0)):
+                    raise ValueError(f"Invalid input skin for {sid}/{mname}")
+
+                geometry.fit_accessories(mname, pos, nor, tris, joints, weights, bone_ids["Tail.08"])
+
                 # Compact unused vertices (e.g. trimmed chest details on GeminiToonBase) before Blender decimate
                 uniq_v, inv = np.unique(tris.reshape(-1), return_inverse=True)
-                pos_c = pos[uniq_v]
-                nor_c = nor[uniq_v] if nor is not None else None
+                uv1_c = pos_c = uv0_c = flat = None
+                if mname in ("Gemini_ToonEars", "Gemini_ToonEarFluff"):
+                    uniq_v, inv = geometry.ear_shells(mname, pos, tris)
+                elif mname == "Gemini_ToonEyes":
+                    uniq_v, inv = geometry.eye_shells(uv0, tris)
+                elif mname == "Gemini_Iolite":
+                    uv0 = geometry.crystal_uv(pos, tris)
+                elif mname == "Gemini_Gilt":
+                    uniq_v, inv, pos_c, uv0_c, flat = geometry.gilt(pos, uv0, tris, guides, panels, flounce)
+                elif mname == "Gemini_Onyx":
+                    uniq_v, inv, flat = geometry.platform(tris)
+                elif mname == "Gemini_Tail":
+                    uniq_v, inv = geometry.tail_plume(pos, nor, uv0, tris)
+                elif mname in geometry.PANEL_SAMPLES:
+                    uniq_v, inv = geometry.fabric_panels(mname, tris)
+                elif mname in ("Gemini_ToonBangs", "Gemini_ToonBackHair"):
+                    uniq_v, inv, uv1_c, pos_c = geometry.hair_locks(mname, pos, uv0, tris)
+                if pos_c is None:
+                    pos_c = pos[uniq_v]
                 tris_c = inv.reshape(-1, 3).astype(np.int32)
                 joints_c = joints[uniq_v]
                 weights_c = weights[uniq_v]
-                uv0_c = uv0[uniq_v] if uv0 is not None else None
+                if sid == "main":
+                    geometry.bind_front_pleats(pos_c, joints_c, weights_c, bone_ids)
+                if uv0_c is None and uv0 is not None:
+                    uv0_c = uv0[uniq_v]
 
                 mid = f"m{seq:02d}"
                 seq += 1
                 save_kwargs: dict[str, Any] = {"pos": pos_c, "tris": tris_c, "joints": joints_c, "weights": weights_c}
-                if nor_c is not None:
-                    save_kwargs["nor"] = nor_c
+                if flat is not None:
+                    save_kwargs["flat"] = flat
+                elif uv1_c is not None:
+                    save_kwargs["uv1"] = uv1_c
+                else:
+                    save_kwargs["nor"] = nor[uniq_v]
                 if uv0_c is not None:
                     save_kwargs["uv0"] = uv0_c
                 np.savez(work_dir / f"in_{mid}.npz", **save_kwargs)
@@ -811,10 +877,14 @@ def optimize_gemini_toon(repo_root: Path, blender_exe: Path) -> None:
 
         (work_dir / "job.json").write_text(json.dumps({"meshes": job_meshes}, indent=2), encoding="utf-8")
 
+        # Keep collapse order and MikkTSpace reductions reproducible across
+        # exports with the same Blender build.
         cmd = [
             str(blender_exe),
             "--background",
             "--factory-startup",
+            "--threads",
+            "1",
             "--python-exit-code",
             "1",
             "--python",
@@ -823,7 +893,7 @@ def optimize_gemini_toon(repo_root: Path, blender_exe: Path) -> None:
             "--blender-worker",
             str(work_dir),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
         for line in proc.stdout.splitlines():
             if "[Blender]" in line:
                 print(line)
@@ -884,6 +954,12 @@ def optimize_gemini_toon(repo_root: Path, blender_exe: Path) -> None:
         ("main", 17, "Gemini_Onyx", 120),            # stylized=1, class=0, outlineGroup=7 (matches Gilt/Ivory)
     ]
     existing_mat_map = {(m["sourceId"], int(m["materialIndex"])): m for m in scene_doc["materials"]}
+    # Keep optical changes local to GeminiToon. The full-body character and Fit
+    # variants still use the original materials.
+    toon_materials = {"Gemini_Iolite": "ToonStarCrystal", "Gemini_Tail": "ToonTail", "Gemini_Boot": "ToonBoot"}
+    main_materials = {m["sourceName"]: m for m in scene_doc["materials"] if m["sourceId"] == "main"}
+    for name, material in toon_materials.items():
+        main_materials[name]["materialAsset"]["uri"] = f"asset://Characters/Gemini/Toon/Materials/{material}.material"
     for sid, midx, sname, mask_val in add_masks:
         if (sid, midx) in existing_mat_map:
             existing_mat_map[(sid, midx)].setdefault("properties", {})["toonSurfaceMask"] = mask_val

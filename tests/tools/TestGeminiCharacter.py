@@ -41,6 +41,31 @@ def read_glb(path):
     return json.loads(glb[20:20 + length]), data
 
 
+def triangles_intersect(left, right):
+    """Test the overlapping bounding boxes on the triangle separating axes."""
+    def bounds(faces):
+        lower, upper = faces.min(axis=1), faces.max(axis=1)
+        return cKDTree((lower + upper) / 2), (upper - lower) / 2
+
+    a, ra = bounds(left)
+    b, rb = bounds(right)
+    candidates = a.sparse_distance_matrix(b, ra.max() + rb.max(), p=np.inf, output_type="ndarray")
+    i, j = candidates["i"], candidates["j"]
+    overlap = (abs(a.data[i] - b.data[j]) <= ra[i] + rb[j]).all(axis=1)
+    if not overlap.any():
+        return False
+    p, q = left[i[overlap]], right[j[overlap]]
+    u, v = p - np.roll(p, 1, axis=1), q - np.roll(q, 1, axis=1)
+    n, m = np.cross(u[:, 0], u[:, 1]), np.cross(v[:, 0], v[:, 1])
+    # Face normals, all edge pairs, and in-plane directions for coplanar pairs.
+    pairs = np.cross(u[:, :, None], v[:, None, :]).reshape(len(p), 9, 3)
+    axes = np.concatenate((n[:, None], m[:, None], pairs,
+                           np.cross(u, n[:, None]), np.cross(v, m[:, None])), axis=1)
+    x = np.einsum("nij,nkj->nik", axes, p)
+    y = np.einsum("nij,nkj->nik", axes, q)
+    return ((x.max(2) >= y.min(2)) & (y.max(2) >= x.min(2))).all(1).any()
+
+
 class GeminiCharacterTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -268,38 +293,20 @@ class GeminiCharacterTests(unittest.TestCase):
 
     def test_toon_ear_shells(self):
         _, _, _, paths = self.toon_assets()
-        # The authored unoptimized ear and fluff meshes must remain strictly watertight.
-        orig_hair = read_glb(GEMINI / "Toon/GeminiToonHair.glb")
-        orig_meshes = {m["name"]: m["primitives"][0] for m in orig_hair[0]["meshes"]}
-        for name in ("Gemini_ToonEars", "Gemini_ToonEarFluff"):
-            primitive = orig_meshes[name]
-            positions = self.array(primitive["attributes"]["POSITION"], orig_hair)
-            faces = self.array(primitive["indices"], orig_hair).reshape(-1, 3)
-            _, weld = np.unique(positions, axis=0, return_inverse=True)
-            vertices = weld.reshape(-1)[faces]
-            edges = np.stack((vertices, np.roll(vertices, -1, axis=1)), axis=-1).reshape(-1, 2)
-            self.assertFalse((edges[:, 0] == edges[:, 1]).any(), name)
-            unique = np.unique(edges, axis=0)
-            self.assertEqual(len(unique), len(edges), name)
-            np.testing.assert_array_equal(unique, np.unique(edges[:, ::-1], axis=0), err_msg=name)
-
-        # On the decimated preview hair, Ears and EarFluff keep manifold orientation with
-        # bounded UV-seam decimation boundary edges until rebuilt with welded seams.
-        hair = read_glb(paths["toonHair"])
-        meshes = {m["name"]: m["primitives"][0] for m in hair[0]["meshes"]}
-        opt_boundary_limits = {"Gemini_ToonEars": 108, "Gemini_ToonEarFluff": 276}
-        for name, max_unmatched in opt_boundary_limits.items():
-            primitive = meshes[name]
-            positions = self.array(primitive["attributes"]["POSITION"], hair)
-            faces = self.array(primitive["indices"], hair).reshape(-1, 3)
-            _, weld = np.unique(positions, axis=0, return_inverse=True)
-            vertices = weld.reshape(-1)[faces]
-            edges = np.stack((vertices, np.roll(vertices, -1, axis=1)), axis=-1).reshape(-1, 2)
-            self.assertFalse((edges[:, 0] == edges[:, 1]).any(), name)
-            unique = np.unique(edges, axis=0)
-            self.assertEqual(len(unique), len(edges), name)
-            unmatched = set(map(tuple, unique.tolist())) - set(map(tuple, edges[:, ::-1].tolist()))
-            self.assertLessEqual(len(unmatched), max_unmatched, name)
+        for glb_path in (GEMINI / "Toon/GeminiToonHair.glb", paths["toonHair"]):
+            hair = read_glb(glb_path)
+            meshes = {m["name"]: m["primitives"][0] for m in hair[0]["meshes"]}
+            for name in ("Gemini_ToonEars", "Gemini_ToonEarFluff"):
+                primitive = meshes[name]
+                positions = self.array(primitive["attributes"]["POSITION"], hair)
+                faces = self.array(primitive["indices"], hair).reshape(-1, 3)
+                _, weld = np.unique(positions, axis=0, return_inverse=True)
+                vertices = weld.ravel()[faces]
+                edges = np.stack((vertices, np.roll(vertices, -1, axis=1)), axis=-1).reshape(-1, 2)
+                self.assertFalse((edges[:, 0] == edges[:, 1]).any(), name)
+                unique = np.unique(edges, axis=0)
+                self.assertEqual(len(unique), len(edges), name)
+                np.testing.assert_array_equal(unique, np.unique(edges[:, ::-1], axis=0), err_msg=name)
 
     def test_toon_hair_materials(self):
         _, scene, _, paths = self.toon_assets()
@@ -406,9 +413,7 @@ class GeminiCharacterTests(unittest.TestCase):
         self.assertTrue(((u >= 0) & (u < 13)).all())
         triangles = self.array(back["indices"], hair).reshape(-1, 3)
         region = np.searchsorted([3.5, 5, 8, 9, 10, 11, 12], u, side="right")
-        # Decimation drifts a small number of tile-9 seam vertices by <0.003 U across 9/10;
-        # bound crossings tightly while keeping bun-strip boundaries strictly disjoint.
-        self.assertLessEqual(int((np.ptp(region[triangles], axis=1) > 0).sum()), 60)
+        self.assertFalse(np.ptp(region[triangles], axis=1).any())
         # The two buns share 13 wraps and one core in five strips per tile.
         # The recessed crown fold uses the low-V area of tile 7.
         knot = (u >= 5) & (u < 8) & (uv[:, 1] >= 0.2)
@@ -423,7 +428,7 @@ class GeminiCharacterTests(unittest.TestCase):
 
     def test_toon_bun_and_lash_winding(self):
         _, _, _, paths = self.toon_assets()
-        for glb_path, strict_bun in ((GEMINI / "Toon/GeminiToonHair.glb", True), (paths["toonHair"], False)):
+        for glb_path in (GEMINI / "Toon/GeminiToonHair.glb", paths["toonHair"]):
             hair = read_glb(glb_path)
             meshes = {m["name"]: m["primitives"][0] for m in hair[0]["meshes"]}
             for name in ("Gemini_ToonBackHair", "Gemini_ToonEyelashes"):
@@ -441,13 +446,66 @@ class GeminiCharacterTests(unittest.TestCase):
                 geometric = np.cross(b - a, c - a)
                 shaded = self.array(attributes["NORMAL"], hair)[triangles].mean(axis=1)
                 aligned = np.sum(geometric * shaded, axis=1) > 0
-                if strict_bun or name == "Gemini_ToonEyelashes":
-                    # Tight turns can fold over locally even with unchanged indices.
-                    self.assertTrue(aligned.all(), f"{glb_path.name}:{name}")
-                else:
-                    areas = 0.5 * np.linalg.norm(geometric, axis=1)
-                    self.assertLessEqual(int((~aligned).sum()), 205, f"{glb_path.name}:{name}")
-                    self.assertGreaterEqual(areas[aligned].sum() / areas.sum(), 0.94, f"{glb_path.name}:{name}")
+                self.assertTrue(aligned.all(), f"{glb_path.name}:{name}")
+
+    def test_toon_exported_frames(self):
+        _, _, _, paths = self.toon_assets()
+        for key in ("main", "toonFace", "toonHair"):
+            glb = read_glb(paths[key])
+            for mesh in glb[0]["meshes"]:
+                name = mesh["name"]
+                prim, = mesh["primitives"]
+                attrs = prim["attributes"]
+                n = self.array(attrs["NORMAL"], glb)
+                t = self.array(attrs["TANGENT"], glb)
+                np.testing.assert_allclose(np.linalg.norm(n, axis=1), 1, atol=1e-5, err_msg=name)
+                np.testing.assert_allclose(np.linalg.norm(t[:, :3], axis=1), 1, atol=1e-5, err_msg=name)
+                np.testing.assert_array_equal(abs(t[:, 3]), np.ones(len(n)), err_msg=name)
+                np.testing.assert_allclose(np.sum(n * t[:, :3], axis=1), 0, atol=1e-5, err_msg=name)
+                f = self.array(prim["indices"], glb).reshape(-1, 3)
+                x, y, z = self.array(attrs["POSITION"], glb)[f].transpose(1, 0, 2)
+                self.assertTrue((np.sum(np.cross(y - x, z - x) * n[f].mean(axis=1), axis=1) > 0).all(), name)
+                if name in ("GeminiToon_Head", "Gemini_ToonBangs", "Gemini_ToonBackHair"):
+                    uv = self.array(attrs["TEXCOORD_1"], glb)
+                    self.assertTrue(((uv >= 0) & (uv <= 1)).all(), name)
+                    self.assertTrue((np.ptp(uv, axis=0) >= .95).all(), name)
+
+    def test_toon_eye_islands_and_metalwork(self):
+        _, _, _, paths = self.toon_assets()
+        for key, name in (("toonHair", "Gemini_ToonEyes"), ("main", "Gemini_Gilt")):
+            glb = read_glb(paths[key])
+            prim = next(m["primitives"][0] for m in glb[0]["meshes"] if m["name"] == name)
+            p = self.array(prim["attributes"]["POSITION"], glb)
+            positions, weld = np.unique(p, axis=0, return_inverse=True)
+            f = weld.ravel()[self.array(prim["indices"], glb).reshape(-1, 3)]
+            e = np.column_stack((f.ravel(), np.roll(f, -1, axis=1).ravel()))
+            if key == "main":
+                # Hard metal facets may share positions, but never an edge with three faces.
+                _, degree = np.unique(np.sort(e, axis=1), axis=0, return_counts=True)
+                self.assertLessEqual(degree.max(), 2)
+            else:
+                links = coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(len(positions), len(positions)))
+                count, labels = connected_components(links, directed=False)
+                self.assertEqual(count, 2)
+                left, right = (np.unique(labels[positions[:, 0] * sign > 0]) for sign in (-1, 1))
+                self.assertEqual((len(left), len(right)), (1, 1))
+                self.assertNotEqual(left[0], right[0])
+
+    def test_toon_local_material_bindings(self):
+        _, scene, _, _ = self.toon_assets()
+        materials = {m["sourceName"]: m for m in scene["materials"] if m["sourceId"] == "main"}
+        for name, asset, mask in (("Iolite", "ToonStarCrystal", 0x68),
+                                  ("Boot", "ToonBoot", 0x68), ("Tail", "ToonTail", 0x88)):
+            binding = materials["Gemini_" + name]
+            path = self.asset_uri(binding["materialAsset"]["uri"])
+            self.assertEqual(path, GEMINI / "Toon/Materials" / (asset + ".material"))
+            self.assertEqual(binding["properties"]["toonSurfaceMask"], mask)
+            material = read_json(path)
+            self.assertEqual(material["definition"], "asset://Materials/StylizedToon.materialdef")
+            if name in ("Boot", "Tail"):
+                source = read_json(GEMINI / "Materials" / (name + ".material"))
+                self.assertEqual(material["resources"], source["resources"])
+                self.assertEqual(material["features"]["doubleSided"], name == "Tail")
 
     def test_toon_back_hair_coverage(self):
         _, _, _, paths = self.toon_assets()
@@ -2571,7 +2629,7 @@ class GeminiCharacterTests(unittest.TestCase):
         self.assertTrue((self.array(attrs["WEIGHTS_0"])[:, 0] == 1).all())
         self.check_walk_contacts(self.array(attrs["POSITION"]), self.array(attrs["JOINTS_0"])[:, 0])
 
-    def check_walk_contacts(self, positions, joints):
+    def walk_skin_matrices(self):
         # Reconstruct world transforms from the exported keys, including three
         # subframes per interval. The duplicate last key is excluded on playback.
         tracks = self.animation()
@@ -2591,11 +2649,122 @@ class GeminiCharacterTests(unittest.TestCase):
                 world[:, i] = world[:, bone["parent"]] @ world[:, i]
 
         ibm = self.array(self.skin["inverseBindMatrices"]).reshape(-1, 4, 4).transpose(0, 2, 1)
+        return world @ ibm
+
+    def toon_main_geometry(self, names):
+        path, _, rig, paths = self.toon_assets()
+        main = read_glb(paths["main"])
+        source, = (s for s in rig["sources"] if s["sourceId"] == "main")
+        binary = (path.parent / source["skinBinary"]).read_bytes()
+        for name in names:
+            prim = next(m["primitives"][0] for m in main[0]["meshes"] if m["name"] == name)
+            xyz = self.array(prim["attributes"]["POSITION"], main)
+            entry = next(m for m in source["meshes"] if m["meshName"] == name)
+            _, joints, weights = self.read_toon_skin(binary, entry["jointsByteOffset"], entry, len(xyz))
+            yield xyz, self.array(prim["indices"], main).reshape(-1, 3), joints, weights
+
+    def test_toon_stocking_follows_skin(self):
+        body, stocking = self.toon_main_geometry(("Gemini_Body", "Gemini_Pearl"))
+        skin, surface, joints, weights = body
+        sheer, fabric, bones, influences = stocking
+        # Both shells use the same triangulation around the knee. Independent
+        # simplification separated the weights enough for skin to break through.
+        distance, ids = cKDTree(skin).query(sheer)
+        np.testing.assert_allclose(distance, .00105, rtol=0, atol=1e-7)
+        np.testing.assert_array_equal(bones, joints[ids])
+        np.testing.assert_array_equal(influences, weights[ids])
+        _, weld = np.unique(skin, axis=0, return_inverse=True)
+        faces = {tuple(row) for row in np.sort(weld.ravel()[surface], axis=1)}
+        for row in np.sort(weld.ravel()[ids[fabric]], axis=1):
+            self.assertIn(tuple(row), faces)
+
+    def test_toon_stockings_clear_garters_and_skirt_on_walk(self):
+        # The stocking bends with the knee while the clasp stays on the
+        # thigh. The pleats and lining must also clear it during a high step.
+        flounces = [self.names.index(name) for name in ("Flounce.l", "Flounce.r")]
+
+        def triangles(name, mesh):
+            p, faces, j, w = mesh
+            y = p[faces, 1]
+            if name == "Gemini_Pearl":
+                faces = faces[y.max(axis=1) > .49]
+            else:
+                # Separate the two bands and the lower skirt from the bodice,
+                # sleeves and shoe details using the same materials.
+                band = (p[:, 1] > .56) & (p[:, 1] < .65) & (abs(p[:, 2]) < .12)
+                skirt = ((w > 0) & np.isin(j, flounces)).any(axis=1)
+                hem = skirt[faces].any(axis=1) & (y.min(axis=1) < .82)
+                faces = faces[band[faces].all(axis=1) | hem]
+            ids, local = np.unique(faces, return_inverse=True)
+            self.assertLess(p[ids, 0].min(), 0)
+            self.assertGreater(p[ids, 0].max(), 0)
+            points = np.column_stack((p[ids], np.ones(len(ids))))
+
+            def sample(frame):
+                xyz = np.einsum("ni,nijk,nk->nj", w[ids], frame[j[ids], :3], points)
+                return xyz[local.reshape(-1, 3)]
+
+            return sample
+
+        names = ("Gemini_Pearl", "Gemini_Velour", "Gemini_Lace", "Gemini_Gilt", "Gemini_Iolite",
+                 "Gemini_Lilac", "Gemini_CorsetInset", "Gemini_IrisSilk", "Gemini_Satin")
+        stocking, *layers = [triangles(name, mesh) for name, mesh in zip(names, self.toon_main_geometry(names))]
+        for i, frame in enumerate(self.walk_skin_matrices()[::4]):
+            trim = np.vstack([sample(frame) for sample in layers])
+            self.assertFalse(triangles_intersect(stocking(frame), trim), f"Stocking contact at walk frame {i}")
+
+    def test_toon_boot_seams_and_walk_contacts(self):
+        boots, soles = self.toon_main_geometry(("Gemini_Boot", "Gemini_Onyx"))
+        p, j, w = (np.vstack((boots[i], soles[i])) for i in (0, 2, 3))
+        # Weld only if both position and skin agree. The only free edges of
+        # the assembled shoe should be the openings above the ankle.
+        points, weld = np.unique(np.column_stack((p, j, w)), axis=0, return_inverse=True)
+        f = weld.ravel()[np.vstack((boots[1], soles[1] + len(boots[0])))]
+        edges = np.column_stack((f.ravel(), np.roll(f, -1, axis=1).ravel()))
+        edge, degree = np.unique(np.sort(edges, axis=1), axis=0, return_counts=True)
+        self.assertLessEqual(degree.max(), 2)
+        openings = points[edge[degree == 1]]
+        self.assertTrue((openings[:, :, 1] > .19).all())
+        for sign in (-1, 1):
+            self.assertTrue((openings[:, :, 0] * sign > 0).any())
+            foot = p[p[:, 0] * sign > 0]
+            arch = foot[(foot[:, 2] > .015) & (foot[:, 2] < .040)]
+            self.assertGreater(arch[:, 1].min(), .018)
+        support = p[:, 1] < .047
+        self.assertTrue((w[support, 0] == 1).all())
+        self.check_walk_contacts(p[support], j[support, 0])
+
+    def test_toon_tail_clears_train_on_walk(self):
+        def skinned(mesh):
+            xyz, faces, joints, weights = mesh
+            p = np.column_stack((xyz, np.ones(len(xyz))))
+
+            def deform(frame):
+                return np.einsum("ni,nijk,nk->nj", weights, frame[joints, :3], p)
+
+            return deform, faces
+
+        plume, skirt = self.toon_main_geometry(("Gemini_Tail", "Gemini_Train"))
+        tail, _ = skinned(plume)
+        train, faces = skinned(skirt)
+        # Sample the cloth and the full plume at each of the clip's native keys.
+        # This guards against pushing the tail through a panel in the bind pose
+        # or leaving too little clearance for the two different chains of bones.
+        for i, frame in enumerate(self.walk_skin_matrices()[::4]):
+            p = train(frame)
+            a, b, c = p[faces].transpose(1, 0, 2)
+            samples = np.vstack((p, (a + b) / 2, (b + c) / 2, (c + a) / 2, (a + b + c) / 3))
+            distance, _ = cKDTree(samples).query(tail(frame), distance_upper_bound=0.003)
+            self.assertFalse(np.isfinite(distance).any(), f"Tail near train at walk frame {i}")
+
+    def check_walk_contacts(self, positions, joints):
+        transforms = self.walk_skin_matrices()
+        count = len(transforms)
         heights = []
         for side in "LR":
             joint = self.names.index(f"NPC {side} Foot [{side}ft ]")
             sole = positions[joints == joint]
-            foot = world[:, joint] @ ibm[joint]
+            foot = transforms[:, joint]
             deformed = sole @ foot[:, :3, :3].transpose(0, 2, 1) + foot[:, None, :3, 3]
             y = deformed[:, :, 1].min(axis=1)
             heights.append(y)

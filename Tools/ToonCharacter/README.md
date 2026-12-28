@@ -46,3 +46,26 @@ python -B Tools/ToonCharacter/ValidateToonCharacter.py path/to/character.glb --f
 ```powershell
 python -B -m unittest Tools/ToonCharacter/TestValidateToonCharacter.py -v
 ```
+
+## 5. 重建 GeminiToon 展示模型
+
+在仓库根目录运行。Python 环境需要 NumPy、Pillow，回归测试还需要 SciPy。`--blender` 指向本机 Blender 可执行文件。
+
+```powershell
+python -B Tools/ToonCharacter/OptimizeGeminiToon.py --blender "C:/path/to/blender.exe"
+if ($LASTEXITCODE) { throw "GeminiToon export failed" }
+foreach ($part in "Face", "Hair", "Main") {
+    python -B Tools/ToonCharacter/ValidateToonCharacter.py "Asset/Characters/Gemini/Toon/GeminiToonOptimized_$part.glb" --profile part
+    if ($LASTEXITCODE) { throw "$part failed" }
+}
+$scene = "Asset/LookDev/GroomShowcase/LocalCharacters/GeminiToon.metallic_scene.json"
+foreach ($profile in "metallic-toon", "gf2-hero") {
+    python -B Tools/ToonCharacter/ValidateToonCharacter.py $scene --profile $profile --fail-on-warn
+    if ($LASTEXITCODE) { throw "$profile failed" }
+}
+python -B tests/tools/TestGeminiCharacter.py
+```
+
+构建器读取 `GeminiToonBase.gltf`、`GeminiToonFace.glb`、`GeminiToonHair.glb`，从 `GeminiFullBody` 和 `GeminiToonFit` 的原始 rig 取得蒙皮区间。它会覆盖 GeminiToon 的三份优化 GLB、配套蒙皮、场景与 rig。调整外观时编辑 `Toon/Materials` 下的专属实例，共用的原始服装资源保持不变。
+
+`GeminiToonGeometry.py` 依赖原始网格的环线、分片顺序和 UV。更换源模型后需要复查这些对应关系，尤其是腿部与丝袜的共享三角形、腿环与裙摆的金边、前褶和尾饰的蒙皮。`Main` 包含素体、整套服装及隐藏的兼容网格，单件检查会提示超出 45,000 面的推荐值。整装预算按场景里实际启用的网格计算。Gemini 回归测试另行核对外置 `.mcskin.bin` 权重、步态接地，以及抬腿时袜面与腿环、裙摆的间隙。

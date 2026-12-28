@@ -134,7 +134,7 @@
       "sourceName": "Gemini_Iolite",
       "materialAsset": {
         "root": "../../..",
-        "uri": "asset://Characters/Gemini/Toon/Materials/ToonPrismGem.material"
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonStarCrystal.material"
       },
       "properties": {
         "toonSurfaceMask": 104
@@ -218,7 +218,7 @@
       "sourceName": "Gemini_Tail",
       "materialAsset": {
         "root": "../../..",
-        "uri": "asset://Characters/Gemini/Materials/Tail.material"
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonTail.material"
       },
       "properties": {
         "toonSurfaceMask": 136
@@ -230,7 +230,7 @@
       "sourceName": "Gemini_Boot",
       "materialAsset": {
         "root": "../../..",
-        "uri": "asset://Characters/Gemini/Materials/Boot.material"
+        "uri": "asset://Characters/Gemini/Toon/Materials/ToonBoot.material"
       },
       "properties": {
         "toonSurfaceMask": 104
