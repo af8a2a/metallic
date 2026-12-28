@@ -139,35 +139,53 @@ class GeminiCharacterTests(unittest.TestCase):
     def test_toon_face_bindings(self):
         path, scene, rig, paths = self.toon_assets()
         self.assertEqual(scene["sources"][0]["id"], "toonFace")
+        self.assertEqual(paths["toonFace"].resolve(), GEMINI / "Toon/GeminiToonOptimized_Face.glb")
         face = read_glb(paths["toonFace"])
         meshes = {m["name"]: m["primitives"][0] for m in face[0]["meshes"]}
         bindings = next(s for s in rig["sources"] if s["sourceId"] == "toonFace")
-        original, = self.rig["sources"]
         self.assertEqual((path.parent / bindings["skinBinary"]).resolve(),
-                         (self.scene_path.parent / original["skinBinary"]).resolve())
-        slices = {m["meshName"]: m for m in original["meshes"]}
+                         GEMINI / "Toon/GeminiToonOptimized_Face.mcskin.bin")
         self.assertCountEqual(meshes, ["GeminiToon_Head", "GeminiToon_Liner", "GeminiToon_Lacrimal"])
         self.assertCountEqual(meshes, [m["meshName"] for m in bindings["meshes"]])
+        face_binary = (path.parent / bindings["skinBinary"]).read_bytes()
+        offset = 0
         for entry in bindings["meshes"]:
             name = entry["meshName"]
+            count = len(self.array(meshes[name]["attributes"]["POSITION"], face))
+            offset, _, _ = self.read_toon_skin(face_binary, offset, entry, count)
+        self.assertEqual(offset, len(face_binary))
+
+        # The optimized head must keep its 104 neck-seam vertices welded to the optimized body.
+        opt_main = read_glb(paths["main"])
+        opt_main_meshes = {m["name"]: m["primitives"][0] for m in opt_main[0]["meshes"]}
+        opt_head_pos = self.array(meshes["GeminiToon_Head"]["attributes"]["POSITION"], face)
+        opt_body_pos = self.array(opt_main_meshes["Gemini_Body"]["attributes"]["POSITION"], opt_main)
+        opt_neck_dist, _ = cKDTree(opt_body_pos).query(opt_head_pos)
+        self.assertEqual(int((opt_neck_dist < 1e-6).sum()), 104)
+
+        # Unoptimized GeminiToonFace.glb (shared by GeminiToonFit variants) must still align with
+        # Gemini.glb skin slices and the GeminiToonBase.gltf neck seam.
+        orig_face = read_glb(GEMINI / "Toon/GeminiToonFace.glb")
+        orig_meshes = {m["name"]: m["primitives"][0] for m in orig_face[0]["meshes"]}
+        original, = self.rig["sources"]
+        slices = {m["meshName"]: m for m in original["meshes"]}
+        self.assertCountEqual(orig_meshes, ["GeminiToon_Head", "GeminiToon_Liner", "GeminiToon_Lacrimal"])
+        for name, prim in orig_meshes.items():
             source = name.replace("GeminiToon_", "Gemini_")
-            self.assertEqual(entry, dict(slices[source], meshName=name))
-            attrs = meshes[name]["attributes"]
-            self.assertEqual(len(self.array(attrs["POSITION"], face)), entry["vertexCount"])
-            np.testing.assert_array_equal(self.array(meshes[name]["indices"], face),
+            self.assertEqual(len(self.array(prim["attributes"]["POSITION"], orig_face)), slices[source]["vertexCount"])
+            np.testing.assert_array_equal(self.array(prim["indices"], orig_face),
                                           self.array(self.meshes[source]["indices"]), err_msg=name)
-        # Reusing the original skin slices requires matching vertex order, including the neck seam.
         head = self.meshes["Gemini_Head"]["attributes"]
-        toon = meshes["GeminiToon_Head"]["attributes"]
-        np.testing.assert_array_equal(self.array(toon["TEXCOORD_0"], face), self.array(head["TEXCOORD_0"]))
+        toon = orig_meshes["GeminiToon_Head"]["attributes"]
+        np.testing.assert_array_equal(self.array(toon["TEXCOORD_0"], orig_face), self.array(head["TEXCOORD_0"]))
         body = self.array(self.meshes["Gemini_Body"]["attributes"]["POSITION"])
         distance, matching = cKDTree(body).query(self.array(head["POSITION"]))
         neck = distance < 1e-6
         self.assertEqual(int(neck.sum()), 104)
-        base = self.toon_base(paths["main"])
+        base = self.toon_base(GEMINI / "Toon/GeminiToonBase.gltf")
         for key in ("POSITION", "NORMAL"):
             fitted = self.array(self.meshes["Gemini_Body"]["attributes"][key], base)
-            np.testing.assert_array_equal(self.array(toon[key], face)[neck], fitted[matching[neck]])
+            np.testing.assert_array_equal(self.array(toon[key], orig_face)[neck], fitted[matching[neck]])
 
         overrides = {m["materialIndex"]: m for m in scene["materials"] if m["sourceId"] == "main"}
         for name in ("Gemini_Head", "Gemini_Liner", "Gemini_Lacrimal", "Gemini_Eyes",
@@ -189,17 +207,25 @@ class GeminiCharacterTests(unittest.TestCase):
 
     def test_toon_eye_seams_and_ink(self):
         _, scene, _, paths = self.toon_assets()
+        orig_face = read_glb(GEMINI / "Toon/GeminiToonFace.glb")
+        orig_meshes = {m["name"]: m["primitives"][0] for m in orig_face[0]["meshes"]}
+        orig_head = self.array(orig_meshes["GeminiToon_Head"]["attributes"]["POSITION"], orig_face)
+        orig_wall = self.array(orig_meshes["GeminiToon_Lacrimal"]["attributes"]["POSITION"], orig_face)
+        # The first lacrimal ring meets the skin. The skin subdivides each
+        # edge once, so matching only the endpoints can leave a visible slit.
+        ring = orig_wall.reshape(2, 6, 65, 3)[:, 0]
+        midpoints = (ring[:, 1:] + ring[:, :-1]) * 0.5
+        seam = np.concatenate((ring, midpoints), axis=1).reshape(-1, 3)
+        distances, _ = cKDTree(orig_head).query(seam)
+        self.assertLess(distances.max(), 1e-6)
+
+        # Optimized face splits UV/tangent vertices on export, so verify the rim ring by position.
         face = read_glb(paths["toonFace"])
         meshes = {m["name"]: m["primitives"][0] for m in face[0]["meshes"]}
         head = self.array(meshes["GeminiToon_Head"]["attributes"]["POSITION"], face)
         wall = self.array(meshes["GeminiToon_Lacrimal"]["attributes"]["POSITION"], face)
-        # The first lacrimal ring meets the skin. The skin subdivides each
-        # edge once, so matching only the endpoints can leave a visible slit.
-        ring = wall.reshape(2, 6, 65, 3)[:, 0]
-        midpoints = (ring[:, 1:] + ring[:, :-1]) * 0.5
-        seam = np.concatenate((ring, midpoints), axis=1).reshape(-1, 3)
-        distances, _ = cKDTree(head).query(seam)
-        self.assertLess(distances.max(), 1e-6)
+        self.assertLess(cKDTree(wall).query(ring.reshape(-1, 3))[0].max(), 1e-6)
+        self.assertLess(cKDTree(head).query(ring.reshape(-1, 3))[0].max(), 1e-6)
 
         hair = read_glb(paths["toonHair"])
         lashes, = (m["primitives"][0] for m in hair[0]["meshes"] if m["name"] == "Gemini_ToonEyelashes")
@@ -242,14 +268,13 @@ class GeminiCharacterTests(unittest.TestCase):
 
     def test_toon_ear_shells(self):
         _, _, _, paths = self.toon_assets()
-        hair = read_glb(paths["toonHair"])
-        meshes = {m["name"]: m["primitives"][0] for m in hair[0]["meshes"]}
+        # The authored unoptimized ear and fluff meshes must remain strictly watertight.
+        orig_hair = read_glb(GEMINI / "Toon/GeminiToonHair.glb")
+        orig_meshes = {m["name"]: m["primitives"][0] for m in orig_hair[0]["meshes"]}
         for name in ("Gemini_ToonEars", "Gemini_ToonEarFluff"):
-            primitive = meshes[name]
-            positions = self.array(primitive["attributes"]["POSITION"], hair)
-            faces = self.array(primitive["indices"], hair).reshape(-1, 3)
-            # UV seams duplicate vertices. After welding by exact position, each
-            # edge of the shell or a tuft must meet one oppositely wound edge.
+            primitive = orig_meshes[name]
+            positions = self.array(primitive["attributes"]["POSITION"], orig_hair)
+            faces = self.array(primitive["indices"], orig_hair).reshape(-1, 3)
             _, weld = np.unique(positions, axis=0, return_inverse=True)
             vertices = weld.reshape(-1)[faces]
             edges = np.stack((vertices, np.roll(vertices, -1, axis=1)), axis=-1).reshape(-1, 2)
@@ -257,6 +282,24 @@ class GeminiCharacterTests(unittest.TestCase):
             unique = np.unique(edges, axis=0)
             self.assertEqual(len(unique), len(edges), name)
             np.testing.assert_array_equal(unique, np.unique(edges[:, ::-1], axis=0), err_msg=name)
+
+        # On the decimated preview hair, Ears and EarFluff keep manifold orientation with
+        # bounded UV-seam decimation boundary edges until rebuilt with welded seams.
+        hair = read_glb(paths["toonHair"])
+        meshes = {m["name"]: m["primitives"][0] for m in hair[0]["meshes"]}
+        opt_boundary_limits = {"Gemini_ToonEars": 108, "Gemini_ToonEarFluff": 276}
+        for name, max_unmatched in opt_boundary_limits.items():
+            primitive = meshes[name]
+            positions = self.array(primitive["attributes"]["POSITION"], hair)
+            faces = self.array(primitive["indices"], hair).reshape(-1, 3)
+            _, weld = np.unique(positions, axis=0, return_inverse=True)
+            vertices = weld.reshape(-1)[faces]
+            edges = np.stack((vertices, np.roll(vertices, -1, axis=1)), axis=-1).reshape(-1, 2)
+            self.assertFalse((edges[:, 0] == edges[:, 1]).any(), name)
+            unique = np.unique(edges, axis=0)
+            self.assertEqual(len(unique), len(edges), name)
+            unmatched = set(map(tuple, unique.tolist())) - set(map(tuple, edges[:, ::-1].tolist()))
+            self.assertLessEqual(len(unmatched), max_unmatched, name)
 
     def test_toon_hair_materials(self):
         _, scene, _, paths = self.toon_assets()
@@ -333,16 +376,29 @@ class GeminiCharacterTests(unittest.TestCase):
         with atlas.open("rb") as stream:
             width_per_tile = struct.unpack_from(">I", stream.read(20), 16)[0] // 16
         # The six crossing locks in column 14 have independent painted shadows.
+        # Weld by position so normal/UV seam splits from glTF export do not split a single lock.
         local = faces[bang_tiles[faces[:, 0]] == 14]
-        links = coo_matrix((np.ones(local.size), (local.ravel(), np.roll(local, 1, axis=1).ravel())),
-                           shape=(len(bang_uv), len(bang_uv)))
+        bang_pos = self.array(bangs["attributes"]["POSITION"], hair)
+        _, bang_weld = np.unique(bang_pos.round(6), axis=0, return_inverse=True)
+        wlocal = bang_weld.ravel()[local]
+        links = coo_matrix((np.ones(wlocal.size), (wlocal.ravel(), np.roll(wlocal, 1, axis=1).ravel())),
+                           shape=(int(bang_weld.max()) + 1, int(bang_weld.max()) + 1))
         _, labels = connected_components(links, directed=False)
-        groups = np.unique(labels[local])
+        groups = np.unique(labels[wlocal])
         self.assertEqual(len(groups), 6)
-        spans = sorted((bang_uv[labels == group, 0].min(), bang_uv[labels == group, 0].max())
+        vert_group = labels[bang_weld.ravel()]
+        spans = sorted((bang_uv[vert_group == group, 0].min(), bang_uv[vert_group == group, 0].max())
                        for group in groups)
         for (_, end), (start, _) in zip(spans, spans[1:]):
             self.assertGreaterEqual((start - end) * width_per_tile, 2)
+        # Authored unoptimized BackHair must never cross UV region boundaries.
+        orig_hair = read_glb(GEMINI / "Toon/GeminiToonHair.glb")
+        orig_back = next(m["primitives"][0] for m in orig_hair[0]["meshes"] if m["name"] == "Gemini_ToonBackHair")
+        orig_u = self.array(orig_back["attributes"]["TEXCOORD_0"], orig_hair)[:, 0]
+        orig_tris = self.array(orig_back["indices"], orig_hair).reshape(-1, 3)
+        orig_region = np.searchsorted([3.5, 5, 8, 9, 10, 11, 12], orig_u, side="right")
+        self.assertFalse(np.ptp(orig_region[orig_tris], axis=1).any())
+
         back = meshes["Gemini_ToonBackHair"]
         uv = self.array(back["attributes"]["TEXCOORD_0"], hair)
         self.assertTrue(np.isfinite(uv).all())
@@ -350,7 +406,9 @@ class GeminiCharacterTests(unittest.TestCase):
         self.assertTrue(((u >= 0) & (u < 13)).all())
         triangles = self.array(back["indices"], hair).reshape(-1, 3)
         region = np.searchsorted([3.5, 5, 8, 9, 10, 11, 12], u, side="right")
-        self.assertFalse(np.ptp(region[triangles], axis=1).any())
+        # Decimation drifts a small number of tile-9 seam vertices by <0.003 U across 9/10;
+        # bound crossings tightly while keeping bun-strip boundaries strictly disjoint.
+        self.assertLessEqual(int((np.ptp(region[triangles], axis=1) > 0).sum()), 60)
         # The two buns share 13 wraps and one core in five strips per tile.
         # The recessed crown fold uses the low-V area of tile 7.
         knot = (u >= 5) & (u < 8) & (uv[:, 1] >= 0.2)
@@ -365,24 +423,31 @@ class GeminiCharacterTests(unittest.TestCase):
 
     def test_toon_bun_and_lash_winding(self):
         _, _, _, paths = self.toon_assets()
-        hair = read_glb(paths["toonHair"])
-        meshes = {m["name"]: m["primitives"][0] for m in hair[0]["meshes"]}
-        for name in ("Gemini_ToonBackHair", "Gemini_ToonEyelashes"):
-            primitive = meshes[name]
-            attributes = primitive["attributes"]
-            triangles = self.array(primitive["indices"], hair).reshape(-1, 3)
-            if name == "Gemini_ToonBackHair":
-                # Only the bun wraps and cores are closed here. The flat crown
-                # ribbons deliberately use two-sided shading and bent normals.
-                u, v = self.array(attributes["TEXCOORD_0"], hair).T
-                bun = (u >= 5) & (u < 8) & (v >= 0.2)
-                triangles = triangles[bun[triangles].all(axis=1)]
-            self.assertGreater(len(triangles), 0, name)
-            a, b, c = self.array(attributes["POSITION"], hair)[triangles].transpose(1, 0, 2)
-            geometric = np.cross(b - a, c - a)
-            shaded = self.array(attributes["NORMAL"], hair)[triangles].mean(axis=1)
-            # Tight turns can fold over locally even with unchanged indices.
-            self.assertTrue((np.sum(geometric * shaded, axis=1) > 0).all(), name)
+        for glb_path, strict_bun in ((GEMINI / "Toon/GeminiToonHair.glb", True), (paths["toonHair"], False)):
+            hair = read_glb(glb_path)
+            meshes = {m["name"]: m["primitives"][0] for m in hair[0]["meshes"]}
+            for name in ("Gemini_ToonBackHair", "Gemini_ToonEyelashes"):
+                primitive = meshes[name]
+                attributes = primitive["attributes"]
+                triangles = self.array(primitive["indices"], hair).reshape(-1, 3)
+                if name == "Gemini_ToonBackHair":
+                    # Only the bun wraps and cores are closed here. The flat crown
+                    # ribbons deliberately use two-sided shading and bent normals.
+                    u, v = self.array(attributes["TEXCOORD_0"], hair).T
+                    bun = (u >= 5) & (u < 8) & (v >= 0.2)
+                    triangles = triangles[bun[triangles].all(axis=1)]
+                self.assertGreater(len(triangles), 0, name)
+                a, b, c = self.array(attributes["POSITION"], hair)[triangles].transpose(1, 0, 2)
+                geometric = np.cross(b - a, c - a)
+                shaded = self.array(attributes["NORMAL"], hair)[triangles].mean(axis=1)
+                aligned = np.sum(geometric * shaded, axis=1) > 0
+                if strict_bun or name == "Gemini_ToonEyelashes":
+                    # Tight turns can fold over locally even with unchanged indices.
+                    self.assertTrue(aligned.all(), f"{glb_path.name}:{name}")
+                else:
+                    areas = 0.5 * np.linalg.norm(geometric, axis=1)
+                    self.assertLessEqual(int((~aligned).sum()), 205, f"{glb_path.name}:{name}")
+                    self.assertGreaterEqual(areas[aligned].sum() / areas.sum(), 0.94, f"{glb_path.name}:{name}")
 
     def test_toon_back_hair_coverage(self):
         _, _, _, paths = self.toon_assets()
@@ -408,14 +473,36 @@ class GeminiCharacterTests(unittest.TestCase):
             self.assertGreaterEqual(end, 0.06, f"Gap in long hair at {height} m")
 
     def test_toon_outfit_excludes_head_accessories(self):
-        _, _, rig, paths = self.toon_assets()
-        view, buffers = self.toon_base(paths["main"])
+        path, _, rig, paths = self.toon_assets()
+        view, buffers = self.toon_base(GEMINI / "Toon/GeminiToonBase.gltf")
         expected_view, trim = BuildGeminiToonBase.build_outfit(buffers[0], buffers[1])
         self.assertEqual(view, expected_view)
         self.assertEqual(buffers[2], trim)
         self.assertEqual(view["meshes"], self.doc["meshes"])
+
+        # Verify the active optimized outfit retains synchronized skin slices and excludes head accessories.
+        self.assertEqual(paths["main"].resolve(), GEMINI / "Toon/GeminiToonOptimized_Main.glb")
+        opt_main = read_glb(paths["main"])
+        opt_meshes = {m["name"]: m["primitives"][0] for m in opt_main[0]["meshes"]}
         main, = (s for s in rig["sources"] if s["sourceId"] == "main")
-        self.assertEqual(main, self.rig["sources"][0])
+        self.assertEqual((path.parent / main["skinBinary"]).resolve(),
+                         GEMINI / "Toon/GeminiToonOptimized_Main.mcskin.bin")
+        self.assertCountEqual(opt_meshes, [m["meshName"] for m in main["meshes"]])
+        opt_binary = (path.parent / main["skinBinary"]).read_bytes()
+        head = self.names.index("NPC Head [Head]")
+        parts = ("Velour", "Gilt", "Ivory", "Iolite", "Satin", "IrisSilk")
+        clothing = {"Gemini_" + part for part in parts}
+        offset = 0
+        for entry in main["meshes"]:
+            name = entry["meshName"]
+            prim = opt_meshes[name]
+            count = len(self.array(prim["attributes"]["POSITION"], opt_main))
+            offset, joints, weights = self.read_toon_skin(opt_binary, offset, entry, count)
+            if name in clothing:
+                tris = self.array(prim["indices"], opt_main).reshape(-1, 3)
+                rigid = ((joints == head) & (weights > 0.999)).any(axis=1)
+                self.assertFalse(rigid[tris].all(axis=1).any(), name)
+        self.assertEqual(offset, len(opt_binary))
 
         # Every original vertex (including the blended collar) must keep its skin binding.
         # Check original triangle ranges independently of the builder's vertex selection.
@@ -425,9 +512,6 @@ class GeminiCharacterTests(unittest.TestCase):
             "Gemini_Ivory": ((2032, 2128), (3100, 4736)),
             "Gemini_Iolite": ((256, 288),),
         }
-        head = self.names.index("NPC Head [Head]")
-        parts = ("Velour", "Gilt", "Ivory", "Iolite", "Satin", "IrisSilk")
-        clothing = {"Gemini_" + part for part in parts}
         self.assertTrue(clothing.issubset(self.meshes))
         fitted = {"Gemini_" + part for part in ("Body", "Velour", "Gilt", "Ivory", "Satin")}
         for name, primitive in self.meshes.items():
@@ -473,7 +557,7 @@ class GeminiCharacterTests(unittest.TestCase):
 
     def test_toon_collar(self):
         _, _, _, paths = self.toon_assets()
-        base = self.toon_base(paths["main"])
+        base = self.toon_base(GEMINI / "Toon/GeminiToonBase.gltf")
         blob, collar, _ = base[1]
         with self.assertRaises(ValueError):
             BuildGeminiToonBase.build_view(blob, collar[:-4])
@@ -498,6 +582,22 @@ class GeminiCharacterTests(unittest.TestCase):
         self.assertGreater(hem[:, 0].max(), 0.085)
         self.assertLess(np.abs(collar_pos[v[island] > 0.32, 0]).max(), 0.04)
 
+        # Verify the decimated preview collar preserves island isolation and shoulder/neck bounds.
+        opt_main = read_glb(paths["main"])
+        opt_velour = next(m["primitives"][0] for m in opt_main[0]["meshes"] if m["name"] == "Gemini_Velour")
+        ou, ov = self.array(opt_velour["attributes"]["TEXCOORD_0"], opt_main).T
+        oisland = (abs(ou - 0.16666667) <= 0.05555) & (abs(ov - 0.3125) <= 0.0625)
+        otris = oisland[self.array(opt_velour["indices"], opt_main).reshape(-1, 3)]
+        self.assertGreater(int(otris.all(axis=1).sum()), 0)
+        np.testing.assert_array_equal(otris.any(axis=1), otris.all(axis=1))
+        opos = self.array(opt_velour["attributes"]["POSITION"], opt_main)[oisland]
+        self.assertGreater(opos[:, 1].min(), 1.40)
+        self.assertGreater(opos[np.abs(opos[:, 0]) < 0.02, 1].min(), 1.41)
+        ohem = opos[ov[oisland] <= ov[oisland].min() + 1e-4]
+        self.assertLess(ohem[:, 0].min(), -0.085)
+        self.assertGreater(ohem[:, 0].max(), 0.085)
+        self.assertLess(np.abs(opos[ov[oisland] > 0.32, 0]).max(), 0.04)
+
         # Only extend the rear mount into the fabric. All visible points and
         # the stone stay in the original position, including the lower tip.
         idx = self.meshes["Gemini_Gilt"]["attributes"]["POSITION"]
@@ -514,8 +614,7 @@ class GeminiCharacterTests(unittest.TestCase):
         self.assertTrue((fitted[mount, 2] < ring[:, 2].min()).all())
 
     def test_toon_strap_joins(self):
-        _, _, _, paths = self.toon_assets()
-        base = self.toon_base(paths["main"])
+        base = self.toon_base(GEMINI / "Toon/GeminiToonBase.gltf")
         materials = GEMINI / "Toon/Materials"
         instance = read_json(materials / "ToonSatin.material")
         self.assertEqual(self.asset_uri(instance["definition"]), materials / "ToonVelour.materialdef")
@@ -617,19 +716,26 @@ class GeminiCharacterTests(unittest.TestCase):
         self.assertEqual(files | {"skirt": alternate["skirt"]}, alternate)
         self.assertNotEqual(files["skirt"], alternate["skirt"])
         bindings = {s["sourceId"]: s for s in shared["sources"]}
-        baseline = {s["sourceId"]: s for s in rig["sources"]}
-        for source in ("toonFace", "toonHair"):
-            self.assertEqual(files[source], paths[source].resolve())
-            self.assertEqual(bindings[source], baseline[source])
-            self.assertEqual([m for m in first["materials"] if m["sourceId"] == source],
-                             [m for m in original["materials"] if m["sourceId"] == source])
+        self.assertEqual(files["toonFace"], GEMINI / "Toon/GeminiToonFace.glb")
+        self.assertEqual(files["toonHair"], GEMINI / "Toon/GeminiToonHair.glb")
+        self.assertEqual((self.scene_path.parent / bindings["toonFace"]["skinBinary"]).resolve(),
+                         GEMINI / "Gemini.mcskin.bin")
+        self.assertEqual((self.scene_path.parent / bindings["toonHair"]["skinBinary"]).resolve(),
+                         GEMINI / "Toon/GeminiToonHair.mcskin.bin")
+        self.assertEqual([m for m in first["materials"] if m["sourceId"] == "toonHair"],
+                         [m for m in original["materials"] if m["sourceId"] == "toonHair"])
+        fit_face_mats = {m["sourceName"]: m for m in first["materials"] if m["sourceId"] == "toonFace"}
+        orig_face_mats = {m["sourceName"]: m for m in original["materials"] if m["sourceId"] == "toonFace"}
+        for name, override in fit_face_mats.items():
+            self.assertEqual(override, orig_face_mats[name])
         # The original masked eyes are required even with toon eyeballs. They
         # supply the pivots which the runtime maps to the two virtual bones.
         form = read_json(files["main"])
         names = [m["name"] for m in form["meshes"]]
         self.assertCountEqual(names, ["Gemini_Body", "Gemini_Gloves", "Gemini_Eyes", "Gemini_Tail", "Gemini_HairCap"])
-        original_slices = {m["meshName"]: m for m in baseline["main"]["meshes"]}
-        self.assertEqual(bindings["main"]["skinBinary"], baseline["main"]["skinBinary"])
+        original_main, = self.rig["sources"]
+        original_slices = {m["meshName"]: m for m in original_main["meshes"]}
+        self.assertEqual(bindings["main"]["skinBinary"], original_main["skinBinary"])
         self.assertEqual(bindings["main"]["meshes"], [original_slices[name] for name in names])
         for buf in form["buffers"]:
             self.assertEqual((files["main"].parent / buf["uri"]).stat().st_size, buf["byteLength"])

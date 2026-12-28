@@ -22,6 +22,7 @@
 
 namespace metallic::render {
 namespace {
+namespace cloud_neural {
 
 constexpr float kMaxFiniteHalf = 65504.0f;
 
@@ -418,6 +419,7 @@ Result<> buildCoopVecBackend(Device& device, ResourceRegistry& registry, Queue& 
 }
 #endif
 
+} // namespace cloud_neural
 } // namespace
 
 std::filesystem::path defaultCloudNeuralMlpPath(CloudNeuralProfile profile)
@@ -477,7 +479,7 @@ Result<CloudNeuralMlpData> loadCloudNeuralMlpFile(const std::filesystem::path& p
             log = "Cloud neural MLP v1 file header must have zero headerExtensionBytes at " + path.string();
             return makeError(Error::InvalidArgument);
         }
-        metadata = makeLegacyV1Metadata();
+        metadata = cloud_neural::makeLegacyV1Metadata();
     } else {
         if (header.headerExtensionBytes != sizeof(CloudNeuralMlpMetadataV2)) {
             log = "Cloud neural MLP v2 headerExtensionBytes mismatch at " + path.string() +
@@ -493,7 +495,7 @@ Result<CloudNeuralMlpData> loadCloudNeuralMlpFile(const std::filesystem::path& p
             log = "Failed to read cloud neural MLP v2 metadata from " + path.string();
             return makeError(Error::Failure);
         }
-        if (!validateMetadataV2(metadata, path, log)) {
+        if (!cloud_neural::validateMetadataV2(metadata, path, log)) {
             return makeError(Error::InvalidArgument);
         }
     }
@@ -507,7 +509,7 @@ Result<CloudNeuralMlpData> loadCloudNeuralMlpFile(const std::filesystem::path& p
         .featureSchemaVersion = metadata.featureSchemaVersion,
     };
 
-    const uint64_t expectedBytes = expectedMlpFileBytes(spec, header.headerExtensionBytes);
+    const uint64_t expectedBytes = cloud_neural::expectedMlpFileBytes(spec, header.headerExtensionBytes);
     if (static_cast<uint64_t>(rawFileSize) != expectedBytes) {
         log = "Cloud neural MLP weights file size mismatch at " + path.string() +
             " (expected " + std::to_string(expectedBytes) + " bytes, got " +
@@ -525,7 +527,7 @@ Result<CloudNeuralMlpData> loadCloudNeuralMlpFile(const std::filesystem::path& p
             log = "Failed to read cloud neural MLP layer header " + std::to_string(i);
             return makeError(Error::Failure);
         }
-        const auto [expectedOut, expectedIn] = expectedLayerDims(spec, i);
+        const auto [expectedOut, expectedIn] = cloud_neural::expectedLayerDims(spec, i);
         const uint32_t expectedWeights = expectedOut * expectedIn;
         if (layerHeader.outDim != expectedOut || layerHeader.inDim != expectedIn ||
             layerHeader.weightCount != expectedWeights || layerHeader.biasCount != expectedOut) {
@@ -546,7 +548,7 @@ Result<CloudNeuralMlpData> loadCloudNeuralMlpFile(const std::filesystem::path& p
         }
         const auto validTensor = [](const std::vector<float>& values) {
             return std::ranges::all_of(values, [](float v) {
-                return std::isfinite(v) && std::abs(v) <= kMaxFiniteHalf;
+                return std::isfinite(v) && std::abs(v) <= cloud_neural::kMaxFiniteHalf;
             });
         };
         if (!validTensor(layer.weights) || !validTensor(layer.biases)) {
@@ -563,10 +565,10 @@ Result<std::shared_ptr<const CloudNeuralResources>> cloudNeuralResourcesFromPath
 {
     static const char kCacheKey = 0;
     auto state = device.sharedState(&kCacheKey, []() -> Result<std::shared_ptr<void>> {
-        return std::make_shared<CloudNeuralDeviceCache>();
+        return std::make_shared<cloud_neural::CloudNeuralDeviceCache>();
     });
     if (!state) { return makeError(state.error()); }
-    auto cache = std::static_pointer_cast<CloudNeuralDeviceCache>(*state);
+    auto cache = std::static_pointer_cast<cloud_neural::CloudNeuralDeviceCache>(*state);
 
     std::error_code ec;
     const std::filesystem::path canonical = std::filesystem::weakly_canonical(path, ec);
@@ -589,19 +591,19 @@ Result<std::shared_ptr<const CloudNeuralResources>> cloudNeuralResourcesFromPath
     auto resources = std::make_shared<CloudNeuralResources>();
     resources->spec = mlp->spec;
     resources->metadata = mlp->metadata;
-    auto portableResult = buildPortableBackend(device, registry, *graphics, compute, *mlp,
+    auto portableResult = cloud_neural::buildPortableBackend(device, registry, *graphics, compute, *mlp,
         resources->portable, log);
     if (!portableResult) { return makeError(portableResult.error()); }
-    auto portableBindingsResult = uploadBindingsBuffer(device, registry, *graphics, compute, *mlp,
+    auto portableBindingsResult = cloud_neural::uploadBindingsBuffer(device, registry, *graphics, compute, *mlp,
         resources->portable, resources->portableBindingsBuffer, resources->portableBindingsLease, log);
     if (!portableBindingsResult) { return makeError(portableBindingsResult.error()); }
 
 #ifdef VK_NV_cooperative_vector
     if (device.capabilities().cooperativeVector) {
-        auto coopResult = buildCoopVecBackend(device, registry, *graphics, compute, *mlp,
+        auto coopResult = cloud_neural::buildCoopVecBackend(device, registry, *graphics, compute, *mlp,
             resources->coopVec, log);
         if (!coopResult) { return makeError(coopResult.error()); }
-        auto coopBindingsResult = uploadBindingsBuffer(device, registry, *graphics, compute, *mlp,
+        auto coopBindingsResult = cloud_neural::uploadBindingsBuffer(device, registry, *graphics, compute, *mlp,
             resources->coopVec, resources->coopVecBindingsBuffer, resources->coopVecBindingsLease, log);
         if (!coopBindingsResult) { return makeError(coopBindingsResult.error()); }
     }
