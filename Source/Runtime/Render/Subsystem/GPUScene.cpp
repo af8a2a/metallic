@@ -592,6 +592,16 @@ uint32_t GPUScene::advanceGeneration(uint32_t generation)
     return generation == 0 ? 1 : generation;
 }
 
+void GPUScene::advanceVisibilityVersion()
+{
+    ++visibilityVersion_;
+    if (visibilityVersion_ == 0) {
+        visibilityVersion_ = 1;
+    }
+    unfilteredCacheGeneration_ = 0;
+    unfilteredCacheVisibilityVersion_ = 0;
+}
+
 void GPUScene::invalidateSourceIds()
 {
     geometryGeneration_ = advanceGeneration(geometryGeneration_);
@@ -599,10 +609,16 @@ void GPUScene::invalidateSourceIds()
     instanceGeneration_ = advanceGeneration(instanceGeneration_);
     lightGeneration_ = advanceGeneration(lightGeneration_);
     drawSetGeneration_ = advanceGeneration(drawSetGeneration_);
+    advanceVisibilityVersion();
     geometries_.clear();
     materials_.clear();
     instances_.clear();
     lights_.clear();
+    pendingHistoryInstances_.clear();
+    unfilteredVisibleInstances_.clear();
+    for (auto& bucket : unfilteredVisibleBuckets_) {
+        bucket.clear();
+    }
     drawSet_.lights.clear();
     drawSet_.lightGeneration = 0;
     drawSet_.lightRevision = 0;
@@ -902,35 +918,91 @@ GPUSceneSyncResult GPUScene::sync(const GPUSceneSourceView& source)
         record.payloadFingerprint = edit.fingerprint;
         materialFingerprints_[edit.index] = edit.fingerprint;
     }
+    const bool transformsChanged = validateContent ||
+        source.transformRevision != sourceTransformRevision_;
+    const bool visibilityChanged = validateContent ||
+        source.visibilityRevision != sourceVisibilityRevision_;
     bool updated = false;
     bool historyUpdated = false;
-    for (uint32_t renderNodeIndex = 0; renderNodeIndex < source.renderNodes.size(); ++renderNodeIndex) {
-        const GPUSceneInstanceId id = instanceForRenderNode_[renderNodeIndex];
-        if (!id) {
-            continue;
+    bool instanceVisibilityChanged = false;
+    if (transformsChanged) {
+        pendingHistoryInstances_.clear();
+        for (uint32_t renderNodeIndex = 0; renderNodeIndex < source.renderNodes.size(); ++renderNodeIndex) {
+            const GPUSceneInstanceId id = instanceForRenderNode_[renderNodeIndex];
+            if (!id) {
+                continue;
+            }
+            GPUSceneInstanceRecord& instance = instances_[id.index];
+            if (instance.hasDynamicTransformOverride) {
+                continue;
+            }
+            const scene::RenderNode& node = source.renderNodes[renderNodeIndex];
+            if (instance.transformRevision != node.transformRevision ||
+                std::memcmp(&instance.worldMatrix, &node.worldMatrix, sizeof(float4x4)) != 0) {
+                instance.previousWorldMatrix = instance.worldMatrix;
+                instance.worldMatrix = node.worldMatrix;
+                instance.transformRevision = node.transformRevision;
+                updated = true;
+                if (std::memcmp(
+                        &instance.previousWorldMatrix,
+                        &instance.worldMatrix,
+                        sizeof(float4x4)) != 0) {
+                    pendingHistoryInstances_.push_back(id.index);
+                }
+            } else if (std::memcmp(
+                           &instance.previousWorldMatrix,
+                           &instance.worldMatrix,
+                           sizeof(float4x4)) != 0) {
+                instance.previousWorldMatrix = instance.worldMatrix;
+                historyUpdated = true;
+            }
+            if (visibilityChanged && instance.visible != node.visible) {
+                instance.visible = node.visible;
+                instanceVisibilityChanged = true;
+                updated = true;
+            }
         }
-        GPUSceneInstanceRecord& instance = instances_[id.index];
-        if (instance.hasDynamicTransformOverride) {
-            continue;
+    } else {
+        if (!pendingHistoryInstances_.empty()) {
+            for (uint32_t instanceIndex : pendingHistoryInstances_) {
+                if (instanceIndex >= instances_.size()) {
+                    continue;
+                }
+                GPUSceneInstanceRecord& instance = instances_[instanceIndex];
+                if (instance.hasDynamicTransformOverride) {
+                    continue;
+                }
+                if (std::memcmp(
+                        &instance.previousWorldMatrix,
+                        &instance.worldMatrix,
+                        sizeof(float4x4)) != 0) {
+                    instance.previousWorldMatrix = instance.worldMatrix;
+                    historyUpdated = true;
+                }
+            }
+            pendingHistoryInstances_.clear();
         }
-        const scene::RenderNode& node = source.renderNodes[renderNodeIndex];
-        if (instance.transformRevision != node.transformRevision ||
-            std::memcmp(&instance.worldMatrix, &node.worldMatrix, sizeof(float4x4)) != 0) {
-            instance.previousWorldMatrix = instance.worldMatrix;
-            instance.worldMatrix = node.worldMatrix;
-            instance.transformRevision = node.transformRevision;
-            updated = true;
-        } else if (std::memcmp(
-                       &instance.previousWorldMatrix,
-                       &instance.worldMatrix,
-                       sizeof(float4x4)) != 0) {
-            instance.previousWorldMatrix = instance.worldMatrix;
-            historyUpdated = true;
+        if (visibilityChanged) {
+            for (uint32_t renderNodeIndex = 0; renderNodeIndex < source.renderNodes.size(); ++renderNodeIndex) {
+                const GPUSceneInstanceId id = instanceForRenderNode_[renderNodeIndex];
+                if (!id) {
+                    continue;
+                }
+                GPUSceneInstanceRecord& instance = instances_[id.index];
+                if (instance.hasDynamicTransformOverride) {
+                    continue;
+                }
+                const scene::RenderNode& node = source.renderNodes[renderNodeIndex];
+                if (instance.visible != node.visible) {
+                    instance.visible = node.visible;
+                    instanceVisibilityChanged = true;
+                    updated = true;
+                }
+            }
         }
-        if (instance.visible != node.visible) {
-            instance.visible = node.visible;
-            updated = true;
-        }
+    }
+    if (instanceVisibilityChanged) {
+        advanceVisibilityVersion();
     }
 
     sourceLifetimeRevision_ = source.lifetimeRevision;
@@ -989,10 +1061,14 @@ bool GPUScene::setDynamicInstanceTransform(
     if (!changed) {
         return false;
     }
+    const bool visibilityChanged = instance.visible != visible;
     instance.worldMatrix = worldMatrix;
     instance.previousWorldMatrix = previousWorldMatrix;
     instance.visible = visible;
     instance.hasDynamicTransformOverride = true;
+    if (visibilityChanged) {
+        advanceVisibilityVersion();
+    }
 
     drawSet_.revision = nextDrawSetRevision_++;
     if (nextDrawSetRevision_ == 0) {
@@ -1028,6 +1104,7 @@ bool GPUScene::clearDynamicInstanceTransforms(const scene::Scene* restoreFromSce
     if (!anyCleared) {
         return false;
     }
+    advanceVisibilityVersion();
     drawSet_.revision = nextDrawSetRevision_++;
     if (nextDrawSetRevision_ == 0) {
         nextDrawSetRevision_ = 1;
@@ -1271,6 +1348,7 @@ GPUSceneViewId GPUScene::createView(const GPUSceneViewDesc& desc)
         : desc.frameSlotCount;
     slot.frameSlots.clear();
     slot.frameSlots.resize(slot.desc.frameSlotCount);
+    slot.slotCaches.assign(slot.desc.frameSlotCount, ViewFrameSlotCache{});
     slot.width = 0;
     slot.height = 0;
     slot.temporalHistoryEpoch = 0;
@@ -1297,6 +1375,7 @@ bool GPUScene::destroyView(GPUSceneViewId view)
     slot.occupied = false;
     slot.desc = {};
     slot.frameSlots.clear();
+    slot.slotCaches.clear();
     slot.width = 0;
     slot.height = 0;
     slot.temporalHistoryEpoch = 0;
@@ -1386,16 +1465,58 @@ bool GPUScene::prepareView(
     }
 
     GPUSceneVisibleDrawSet& visible = viewSlot.frameSlots[frameSlot];
+    ViewFrameSlotCache& slotCache = viewSlot.slotCaches[frameSlot];
     const uint64_t prepareCount = visible.stats.prepareCount + 1;
-    visible = {};
-    visible.instances.reserve(drawSet_.instances.size());
-    for (GPUSceneInstanceId id : drawSet_.instances) {
-        const GPUSceneInstanceRecord& record = instances_[id.index];
-        if (!record.visible || (predicate && !predicate(record))) {
-            continue;
+    visible.gpu = {};
+    visible.lights.localLights.clear();
+    visible.lights.unboundedLocalLights.clear();
+    const bool reuseUnfilteredSlot = !predicate &&
+        slotCache.unfiltered &&
+        slotCache.generation == drawSet_.generation &&
+        slotCache.visibilityVersion == visibilityVersion_;
+    if (!reuseUnfilteredSlot) {
+        visible.instances.clear();
+        for (auto& bucket : visible.buckets) {
+            bucket.clear();
         }
-        visible.instances.push_back(id);
-        visible.buckets[bucketIndex(record.drawKey.bucket)].push_back(id);
+        if (!predicate) {
+            if (unfilteredCacheGeneration_ != drawSet_.generation ||
+                unfilteredCacheVisibilityVersion_ != visibilityVersion_) {
+                unfilteredVisibleInstances_.clear();
+                unfilteredVisibleInstances_.reserve(drawSet_.instances.size());
+                for (auto& bucket : unfilteredVisibleBuckets_) {
+                    bucket.clear();
+                }
+                for (GPUSceneInstanceId id : drawSet_.instances) {
+                    const GPUSceneInstanceRecord& record = instances_[id.index];
+                    if (!record.visible) {
+                        continue;
+                    }
+                    unfilteredVisibleInstances_.push_back(id);
+                    unfilteredVisibleBuckets_[bucketIndex(record.drawKey.bucket)].push_back(id);
+                }
+                unfilteredCacheGeneration_ = drawSet_.generation;
+                unfilteredCacheVisibilityVersion_ = visibilityVersion_;
+            }
+            visible.instances = unfilteredVisibleInstances_;
+            visible.buckets = unfilteredVisibleBuckets_;
+            slotCache = {
+                .generation = drawSet_.generation,
+                .visibilityVersion = visibilityVersion_,
+                .unfiltered = true,
+            };
+        } else {
+            visible.instances.reserve(drawSet_.instances.size());
+            for (GPUSceneInstanceId id : drawSet_.instances) {
+                const GPUSceneInstanceRecord& record = instances_[id.index];
+                if (!record.visible || !predicate(record)) {
+                    continue;
+                }
+                visible.instances.push_back(id);
+                visible.buckets[bucketIndex(record.drawKey.bucket)].push_back(id);
+            }
+            slotCache = {};
+        }
     }
     for (GPUSceneLightId id : drawSet_.lights) {
         const GPUSceneLightRecord& record = lights_[id.index];
@@ -1416,6 +1537,7 @@ bool GPUScene::prepareView(
     }
     visible.stats.sourceDrawSetGeneration = drawSet_.generation;
     visible.stats.sourceDrawSetRevision = drawSet_.revision;
+    visible.stats.visibilityVersion = predicate ? 0u : visibilityVersion_;
     visible.stats.prepareCount = prepareCount;
     visible.stats.hzbHistoryEpoch = viewSlot.hzbHistoryEpoch;
     visible.stats.hzbValid = viewSlot.hzbValid;

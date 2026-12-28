@@ -2524,5 +2524,133 @@ public:
 
 METALLIC_REGISTER_RHI_TEST(RenderWorldScopedSceneChangesTest);
 
+class GPUSceneSteadyStateCachingTest final : public RHITest {
+public:
+    GPUSceneSteadyStateCachingTest()
+    {
+        type = RHITestType::Validation;
+        name = "gpu_scene_steady_state_caching";
+    }
+
+    RHITestResult run(RHITestContext&) override
+    {
+        std::vector<scene::RenderPrimitive> primitives{makeTrianglePrimitive(0.0f)};
+        std::vector<scene::RenderMaterial> materials(1);
+        std::vector<scene::RenderNode> nodes(4);
+        for (uint32_t i = 0; i < nodes.size(); ++i) {
+            nodes[i].object = static_cast<scene::SceneEntity>(i + 1u);
+            nodes[i].nodeIndex = static_cast<int32_t>(i);
+            nodes[i].renderPrimitiveIndex = 0;
+            nodes[i].materialIndex = 0;
+            nodes[i].worldMatrix = translationMatrix(float3(float(i), 0.0f, 0.0f));
+            nodes[i].transformRevision = 1;
+            nodes[i].visible = true;
+        }
+
+        render::GPUScene gpuScene;
+        std::string log;
+        if (!gpuScene.rebuild(makeSourceView(primitives, nodes, materials, 1, 1, 1), log)) {
+            return RHITestResult::fail("rebuild failed: " + log);
+        }
+        const render::GPUSceneViewId view = gpuScene.createView({.frameSlotCount = 2});
+        if (!view.valid() || !gpuScene.prepareView(view, 0)) {
+            return RHITestResult::fail("initial prepareView failed");
+        }
+        const auto* slot0First = gpuScene.visibleDrawSet(view, 0);
+        if (!slot0First || slot0First->instances.size() != 4 || slot0First->stats.visibilityVersion == 0) {
+            return RHITestResult::fail("initial unfiltered visibleDrawSet missing visibilityVersion or instances");
+        }
+        const uint64_t initialVisVersion = slot0First->stats.visibilityVersion;
+        const auto* slot0DataPtr = slot0First->instances.data();
+
+        // Repeated unfiltered prepareView must reuse slot vector storage in-place without reallocating.
+        if (!gpuScene.prepareView(view, 0) || !gpuScene.prepareView(view, 1)) {
+            return RHITestResult::fail("cached prepareView failed");
+        }
+        const auto* slot0Second = gpuScene.visibleDrawSet(view, 0);
+        const auto* slot1 = gpuScene.visibleDrawSet(view, 1);
+        if (!slot0Second || slot0Second->instances.data() != slot0DataPtr ||
+            slot0Second->stats.visibilityVersion != initialVisVersion ||
+            !slot1 || slot1->instances.size() != 4 || slot1->stats.visibilityVersion != initialVisVersion) {
+            return RHITestResult::fail("unfiltered prepareView did not reuse cached visibility state");
+        }
+
+        // Predicate call must filter accurately, emit visibilityVersion=0, and not poison subsequent unfiltered calls.
+        if (!gpuScene.prepareView(view, 0, [](const render::GPUSceneInstanceRecord& rec) {
+                return rec.sourceRenderNodeIndex < 2;
+            })) {
+            return RHITestResult::fail("predicate prepareView failed");
+        }
+        const auto* filtered = gpuScene.visibleDrawSet(view, 0);
+        if (!filtered || filtered->instances.size() != 2 || filtered->stats.visibilityVersion != 0) {
+            return RHITestResult::fail("predicate prepareView returned wrong count or non-zero visibilityVersion");
+        }
+        if (!gpuScene.prepareView(view, 0) ||
+            gpuScene.visibleDrawSet(view, 0)->instances.size() != 4 ||
+            gpuScene.visibleDrawSet(view, 0)->stats.visibilityVersion != initialVisVersion) {
+            return RHITestResult::fail("unfiltered prepareView after predicate did not restore full visible set");
+        }
+
+        // Transform edit followed immediately by visibility-only edit must both converge previousWorldMatrix
+        // and advance visibilityVersion.
+        const float4x4 movedMatrix = translationMatrix(float3(10.0f, 0.0f, 0.0f));
+        nodes[0].worldMatrix = movedMatrix;
+        nodes[0].transformRevision = 2;
+        if (gpuScene.sync(makeSourceView(primitives, nodes, materials, 2, 1, 1)) != render::GPUSceneSyncResult::Updated) {
+            return RHITestResult::fail("transform edit did not return Updated");
+        }
+        nodes[3].visible = false;
+        if (gpuScene.sync(makeSourceView(primitives, nodes, materials, 2, 2, 1)) != render::GPUSceneSyncResult::Updated) {
+            return RHITestResult::fail("visibility-only edit after transform did not return Updated");
+        }
+        const auto id0 = gpuScene.instanceForRenderNode(0);
+        if (!sameMatrix(gpuScene.instance(id0)->previousWorldMatrix, movedMatrix)) {
+            return RHITestResult::fail("visibility-only sync failed to converge pending transform history");
+        }
+        if (gpuScene.sync(makeSourceView(primitives, nodes, materials, 2, 2, 1)) != render::GPUSceneSyncResult::Unchanged) {
+            return RHITestResult::fail("steady sync after transform+visibility convergence did not return Unchanged");
+        }
+        if (!gpuScene.prepareView(view, 0)) {
+            return RHITestResult::fail("prepareView after visibility edit failed");
+        }
+        const auto* afterHide = gpuScene.visibleDrawSet(view, 0);
+        if (!afterHide || afterHide->instances.size() != 3 ||
+            afterHide->stats.visibilityVersion == initialVisVersion) {
+            return RHITestResult::fail("visibility edit did not invalidate prepareView cache");
+        }
+
+        // Transform-only edit followed by steady frame must converge via pendingHistoryInstances_ -> HistoryUpdated -> Unchanged.
+        const float4x4 movedAgain = translationMatrix(float3(20.0f, 0.0f, 0.0f));
+        nodes[1].worldMatrix = movedAgain;
+        nodes[1].transformRevision = 3;
+        if (gpuScene.sync(makeSourceView(primitives, nodes, materials, 3, 2, 1)) != render::GPUSceneSyncResult::Updated ||
+            gpuScene.sync(makeSourceView(primitives, nodes, materials, 3, 2, 1)) != render::GPUSceneSyncResult::HistoryUpdated ||
+            gpuScene.sync(makeSourceView(primitives, nodes, materials, 3, 2, 1)) != render::GPUSceneSyncResult::Unchanged) {
+            return RHITestResult::fail("pendingHistoryInstances_ convergence sequence failed");
+        }
+        const auto id1 = gpuScene.instanceForRenderNode(1);
+        if (!sameMatrix(gpuScene.instance(id1)->previousWorldMatrix, movedAgain)) {
+            return RHITestResult::fail("pendingHistoryInstances_ did not settle previousWorldMatrix");
+        }
+
+        // Dynamic transform override toggling visibility must invalidate prepareView cache.
+        const uint64_t beforeDynVis = afterHide->stats.visibilityVersion;
+        if (!gpuScene.setDynamicInstanceTransform(2, nodes[2].worldMatrix, nodes[2].worldMatrix, false) ||
+            !gpuScene.prepareView(view, 0) ||
+            gpuScene.visibleDrawSet(view, 0)->instances.size() != 2 ||
+            gpuScene.visibleDrawSet(view, 0)->stats.visibilityVersion == beforeDynVis) {
+            return RHITestResult::fail("setDynamicInstanceTransform visibility toggle did not invalidate prepareView cache");
+        }
+        if (!gpuScene.clearDynamicInstanceTransforms() ||
+            !gpuScene.prepareView(view, 0) ||
+            gpuScene.visibleDrawSet(view, 0)->instances.size() != 2) {
+            return RHITestResult::fail("clearDynamicInstanceTransforms without restore behaved unexpectedly");
+        }
+        return RHITestResult::pass("GPUScene sync revision guards, pendingHistoryInstances_ convergence, and prepareView caching verified");
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(GPUSceneSteadyStateCachingTest);
+
 } // namespace
 } // namespace metallic::tests

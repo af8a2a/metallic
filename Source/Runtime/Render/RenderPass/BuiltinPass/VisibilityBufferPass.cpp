@@ -124,6 +124,10 @@ struct GPUDrivenPreviewFrameSlotResources {
     std::shared_ptr<Buffer> candidateInstanceIdsBuffer;
     ResourceLease candidateInstanceIdsHandle;
     uint32_t candidateInstanceCount = 0;
+    uint32_t uploadedCandidateDrawSetGeneration = 0;
+    uint64_t uploadedCandidateVisibilityVersion = 0;
+    uint64_t uploadedCandidateStreamMaskVersion = 0;
+    bool uploadedCandidateStreamEnabled = false;
     std::unique_ptr<Buffer> paramsBuffer;
     Buffer* instanceVisibilityBuffer = nullptr;
     Buffer* visibleInstanceIdsBuffer = nullptr;
@@ -609,6 +613,9 @@ public:
             return makeError(Error::Failure);
         }
         streamOwnerMask_.assign(std::max(instanceCount_, 1u), 0u);
+        ++streamOwnerMaskVersion_;
+        uploadedStreamOwnerMaskVersion_ = 0;
+        cachedCandidateValid_ = false;
         if (streamEnabled_ && !visibilityRecordRangeFitsId(
                 0u,
                 streamRuntime_->visibleClusterCapacity())) {
@@ -812,7 +819,15 @@ public:
         if (streamEnabled_) {
             const auto* prepared = context.preparedScene();
             if (!prepared) { return makeError(Error::InvalidArgument); }
-            streamOwnerMask_ = prepared->geometryOwnerMask;
+            const bool maskChanged = streamOwnerMask_.size() != prepared->geometryOwnerMask.size() ||
+                (!streamOwnerMask_.empty() &&
+                    std::memcmp(streamOwnerMask_.data(), prepared->geometryOwnerMask.data(),
+                        streamOwnerMask_.size() * sizeof(uint32_t)) != 0);
+            if (maskChanged) {
+                streamOwnerMask_ = prepared->geometryOwnerMask;
+                ++streamOwnerMaskVersion_;
+                cachedCandidateValid_ = false;
+            }
             streamMappedInstanceCount_ = prepared->mappedInstanceCount;
             // Both producer families must select the same HZB history index.
             frameIndex_ = streamRuntime_->frameIndex();
@@ -848,24 +863,51 @@ public:
         }
         preparePhase.next("Visibility candidate upload");
         // prepareView filters scene visibility while retaining stable GPUScene IDs.
-        // Each frame slot owns its upload, just like the camera parameters.
-        const auto& candidates = gpuSceneSubsystem->visibleDrawSet(gpuSceneView_, activeFrameSlot_)->instances;
-        std::vector<uint32_t> candidateIds;
-        candidateIds.reserve(candidates.size());
-        for (GPUSceneInstanceId id : candidates) {
-            if (streamEnabled_ && id.index < streamOwnerMask_.size() && streamOwnerMask_[id.index] != 0u) {
-                continue;
+        // Cache the filtered non-streamed list across frames while GPUScene visibility
+        // and stream ownership remain unchanged.
+        const auto* visibleDrawSet = gpuSceneSubsystem->visibleDrawSet(gpuSceneView_, activeFrameSlot_);
+        const auto& candidates = visibleDrawSet->instances;
+        const uint32_t visibleGeneration = visibleDrawSet->stats.sourceDrawSetGeneration;
+        const uint64_t visibleVersion = visibleDrawSet->stats.visibilityVersion;
+        if (!cachedCandidateValid_ ||
+            visibleVersion == 0u ||
+            cachedCandidateDrawSetGeneration_ != visibleGeneration ||
+            cachedCandidateVisibilityVersion_ != visibleVersion ||
+            cachedCandidateStreamMaskVersion_ != streamOwnerMaskVersion_ ||
+            cachedCandidateStreamEnabled_ != streamEnabled_) {
+            cachedCandidateIds_.clear();
+            cachedCandidateIds_.reserve(candidates.size());
+            for (GPUSceneInstanceId id : candidates) {
+                if (streamEnabled_ && id.index < streamOwnerMask_.size() && streamOwnerMask_[id.index] != 0u) {
+                    continue;
+                }
+                cachedCandidateIds_.push_back(id.index);
             }
-            candidateIds.push_back(id.index);
+            cachedCandidateDrawSetGeneration_ = visibleGeneration;
+            cachedCandidateVisibilityVersion_ = visibleVersion;
+            cachedCandidateStreamMaskVersion_ = streamOwnerMaskVersion_;
+            cachedCandidateStreamEnabled_ = streamEnabled_;
+            cachedCandidateValid_ = visibleVersion != 0u;
         }
         auto& candidateSlot = activeFrameResources();
-        candidateSlot.candidateInstanceCount = static_cast<uint32_t>(candidateIds.size());
-        preparePhase.work("candidateInstances", candidateIds.size());
-        preparePhase.work("uploadBytes", candidateIds.size() * sizeof(uint32_t));
-        if (!candidateIds.empty()) {
-            result = updateHostStorageBuffer(*candidateSlot.candidateInstanceIdsBuffer,
-                candidateIds.data(), candidateIds.size() * sizeof(uint32_t));
-            if (!result) { return result; }
+        candidateSlot.candidateInstanceCount = static_cast<uint32_t>(cachedCandidateIds_.size());
+        preparePhase.work("candidateInstances", cachedCandidateIds_.size());
+        preparePhase.work("uploadBytes", cachedCandidateIds_.size() * sizeof(uint32_t));
+        if (!cachedCandidateIds_.empty()) {
+            const bool uploadNeeded = visibleVersion == 0u ||
+                candidateSlot.uploadedCandidateDrawSetGeneration != visibleGeneration ||
+                candidateSlot.uploadedCandidateVisibilityVersion != visibleVersion ||
+                candidateSlot.uploadedCandidateStreamMaskVersion != streamOwnerMaskVersion_ ||
+                candidateSlot.uploadedCandidateStreamEnabled != streamEnabled_;
+            if (uploadNeeded) {
+                result = updateHostStorageBuffer(*candidateSlot.candidateInstanceIdsBuffer,
+                    cachedCandidateIds_.data(), cachedCandidateIds_.size() * sizeof(uint32_t));
+                if (!result) { return result; }
+                candidateSlot.uploadedCandidateDrawSetGeneration = visibleGeneration;
+                candidateSlot.uploadedCandidateVisibilityVersion = visibleVersion;
+                candidateSlot.uploadedCandidateStreamMaskVersion = streamOwnerMaskVersion_;
+                candidateSlot.uploadedCandidateStreamEnabled = streamEnabled_;
+            }
         }
         preparePhase.next("Visibility raster input bindings");
         // Streaming can render geometry before its material snapshot is ready.
@@ -1611,6 +1653,10 @@ private:
         compiledStreamAssetPath_.clear();
         compiledStreamSourcePath_.clear();
         streamOwnerMask_.clear();
+        ++streamOwnerMaskVersion_;
+        uploadedStreamOwnerMaskVersion_ = 0;
+        cachedCandidateValid_ = false;
+        cachedCandidateIds_.clear();
         streamMappedInstanceCount_ = 0;
     }
 
@@ -2385,6 +2431,9 @@ private:
         instanceCount_ = static_cast<uint32_t>(subsystem.instances().size());
         if (streamOwnerMask_.size() != std::max(instanceCount_, 1u)) {
             streamOwnerMask_.assign(std::max(instanceCount_, 1u), 0u);
+            ++streamOwnerMaskVersion_;
+            uploadedStreamOwnerMaskVersion_ = 0;
+            cachedCandidateValid_ = false;
         }
         materialCount_ = static_cast<uint32_t>(subsystem.materials().size());
         materialTextureCount_ = materialCount_ * kGPUSceneMaterialTextureSlotCount;
@@ -3146,10 +3195,15 @@ private:
         if (!result || streamOwnerMaskBuffer_ == nullptr) {
             return result ? makeError(Error::InvalidArgument) : result;
         }
-        result = updateHostStorageBuffer(
-            *streamOwnerMaskBuffer_,
-            streamOwnerMask_.data(),
-            static_cast<uint64_t>(streamOwnerMask_.size()) * sizeof(uint32_t));
+        if (uploadedStreamOwnerMaskVersion_ != streamOwnerMaskVersion_) {
+            result = updateHostStorageBuffer(
+                *streamOwnerMaskBuffer_,
+                streamOwnerMask_.data(),
+                static_cast<uint64_t>(streamOwnerMask_.size()) * sizeof(uint32_t));
+            if (result) {
+                uploadedStreamOwnerMaskVersion_ = streamOwnerMaskVersion_;
+            }
+        }
         return result;
     }
 
@@ -4121,6 +4175,7 @@ private:
         tessellationBuffer_ = std::move(bundle.tessellationBuffer);
         tessellationHandle_ = bundle.tessellationHandle;
         streamOwnerMaskBuffer_ = std::move(bundle.streamOwnerMaskBuffer);
+        uploadedStreamOwnerMaskVersion_ = streamOwnerMaskBuffer_ != nullptr ? streamOwnerMaskVersion_ : 0;
         hzbSpdCounterBuffer_ = std::move(bundle.hzbSpdCounterBuffer);
         hzbSpdResetBuffer_ = std::move(bundle.hzbSpdResetBuffer);
         hzbSpdCounterHandle_ = bundle.hzbSpdCounterHandle;
@@ -4140,6 +4195,10 @@ private:
             const GPUDrivenPreviewFrameSlotBindings& bindings = bundle.frameSlots[frameSlot];
             resources.candidateInstanceIdsBuffer = bindings.candidateInstanceIdsBuffer;
             resources.candidateInstanceIdsHandle = bindings.candidateInstanceIdsHandle;
+            resources.uploadedCandidateDrawSetGeneration = 0;
+            resources.uploadedCandidateVisibilityVersion = 0;
+            resources.uploadedCandidateStreamMaskVersion = 0;
+            resources.uploadedCandidateStreamEnabled = false;
             resources.paramsHandle = bindings.paramsHandle;
             resources.instanceVisibilityHandle = bindings.instanceVisibilityHandle;
             resources.visibleInstanceIdsHandle = bindings.visibleInstanceIdsHandle;
@@ -4750,6 +4809,14 @@ private:
     uint32_t gpuSceneDrawSetGeneration_ = 0;
     std::vector<uint32_t> logicalTextureToMaterialTexture_;
     std::vector<uint32_t> streamOwnerMask_;
+    uint64_t streamOwnerMaskVersion_ = 1;
+    uint64_t uploadedStreamOwnerMaskVersion_ = 0;
+    std::vector<uint32_t> cachedCandidateIds_;
+    uint32_t cachedCandidateDrawSetGeneration_ = 0;
+    uint64_t cachedCandidateVisibilityVersion_ = 0;
+    uint64_t cachedCandidateStreamMaskVersion_ = 0;
+    bool cachedCandidateStreamEnabled_ = false;
+    bool cachedCandidateValid_ = false;
     std::filesystem::path compiledStreamAssetPath_;
     std::filesystem::path compiledStreamSourcePath_;
     GPUDrivenPreviewGPUParams previousParams_;

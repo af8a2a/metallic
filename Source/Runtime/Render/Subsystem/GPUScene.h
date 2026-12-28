@@ -399,6 +399,7 @@ struct GPUSceneVisibleDrawSetStats {
     std::array<uint32_t, kGPUSceneDrawBucketCount> bucketInstanceCounts{};
     uint32_t sourceDrawSetGeneration = 0;
     uint64_t sourceDrawSetRevision = 0;
+    uint64_t visibilityVersion = 0;
     uint64_t prepareCount = 0;
     uint64_t hzbHistoryEpoch = 0;
     bool hzbValid = false;
@@ -573,9 +574,16 @@ public:
     void invalidateGpuResources();
 
 private:
+    struct ViewFrameSlotCache {
+        uint32_t generation = 0;
+        uint64_t visibilityVersion = 0;
+        bool unfiltered = false;
+    };
+
     struct ViewSlot {
         GPUSceneViewDesc desc;
         std::vector<GPUSceneVisibleDrawSet> frameSlots;
+        std::vector<ViewFrameSlotCache> slotCaches;
         uint32_t generation = 1;
         bool occupied = false;
         uint32_t width = 0;
@@ -588,6 +596,7 @@ private:
     };
 
     static uint32_t advanceGeneration(uint32_t generation);
+    void advanceVisibilityVersion();
     void invalidateSourceIds();
     void rebuildDrawSet();
     void invalidateVisibleDrawSets();
@@ -603,10 +612,18 @@ private:
     uint64_t nextDrawSetRevision_ = 1;
     uint64_t nextLightRevision_ = 1;
     uint64_t temporalHistoryEpoch_ = 1;
+    uint64_t visibilityVersion_ = 1;
     std::vector<GPUSceneGeometryRecord> geometries_;
     std::vector<GPUSceneMaterialRecord> materials_;
     std::vector<GPUSceneInstanceRecord> instances_;
     std::vector<GPUSceneLightRecord> lights_;
+    // Instance indices whose previousWorldMatrix != worldMatrix and therefore need
+    // one-frame history convergence even when transformRevision does not advance.
+    std::vector<uint32_t> pendingHistoryInstances_;
+    std::vector<GPUSceneInstanceId> unfilteredVisibleInstances_;
+    std::array<std::vector<GPUSceneInstanceId>, kGPUSceneDrawBucketCount> unfilteredVisibleBuckets_;
+    uint32_t unfilteredCacheGeneration_ = 0;
+    uint64_t unfilteredCacheVisibilityVersion_ = 0;
     GPUSceneDrawSet drawSet_;
     std::vector<GPUSceneGeometryId> geometryForRenderPrimitive_;
     std::vector<GPUSceneMaterialId> materialForSourceMaterial_;
