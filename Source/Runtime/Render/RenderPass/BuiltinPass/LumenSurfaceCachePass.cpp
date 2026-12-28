@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <unordered_map>
@@ -439,9 +440,10 @@ public:
     {
         if (usesHardwareRayQuery()) {
             return {.source = RenderGraphSceneSource::Input, .inputs = {"accelerationStructure"},
-                .recompileOnTransform = false};
+                .recompileOnTransform = false, .requireCpuGeometry = autoGenerateCards()};
         }
-        return {.source = RenderGraphSceneSource::World, .recompileOnTransform = false};
+        return {.source = RenderGraphSceneSource::World, .recompileOnTransform = false,
+            .requireCpuGeometry = autoGenerateCards()};
     }
     RenderPassReflection reflect(const RenderGraphCompileContext&) const override;
     Result<> compile(const RenderGraphCompileContext& context, std::string& log) override;
@@ -450,6 +452,7 @@ public:
     Result<> execute(RenderGraphExecutionContext& context) override;
 
 private:
+    bool autoGenerateCards() const;
     bool shadowedLighting() const;
     bool hardwareSunShadows() const;
     bool hardwarePunctualShadows() const;
@@ -495,6 +498,12 @@ private:
     ComputeKernel buildLightTiles_;
     ComputeKernel composeLighting_;
 };
+
+bool LumenSurfaceCachePass::autoGenerateCards() const
+{
+    const auto property = properties().find("autoGenerateCards");
+    return property != properties().end() && property->is_boolean() && property->get<bool>();
+}
 
 bool LumenSurfaceCachePass::shadowedLighting() const
 {
@@ -677,6 +686,240 @@ RenderPassReflection LumenSurfaceCachePass::reflect(const RenderGraphCompileCont
     return reflection;
 }
 
+struct AutoCardBasis {
+    float3 x, y, z;
+};
+
+const std::array<AutoCardBasis, 6> kAutoCardBases{{
+    // Matches UE 5.7.4 MeshCardRepresentationUtilities 6-axis basis with x = cross(z, y).
+    {{ 0.0f,  1.0f,  0.0f}, {0.0f, 0.0f, 1.0f}, {-1.0f,  0.0f,  0.0f}}, // 0: -X
+    {{ 0.0f, -1.0f,  0.0f}, {0.0f, 0.0f, 1.0f}, { 1.0f,  0.0f,  0.0f}}, // 1: +X
+    {{-1.0f,  0.0f,  0.0f}, {0.0f, 0.0f, 1.0f}, { 0.0f, -1.0f,  0.0f}}, // 2: -Y
+    {{ 1.0f,  0.0f,  0.0f}, {0.0f, 0.0f, 1.0f}, { 0.0f,  1.0f,  0.0f}}, // 3: +Y
+    {{ 1.0f,  0.0f,  0.0f}, {0.0f, 1.0f, 0.0f}, { 0.0f,  0.0f, -1.0f}}, // 4: -Z
+    {{-1.0f,  0.0f,  0.0f}, {0.0f, 1.0f, 0.0f}, { 0.0f,  0.0f,  1.0f}}, // 5: +Z
+}};
+
+struct AutoCardSlab {
+    uint32_t dir = 0u;
+    float uMin = std::numeric_limits<float>::infinity();
+    float uMax = -std::numeric_limits<float>::infinity();
+    float vMin = std::numeric_limits<float>::infinity();
+    float vMax = -std::numeric_limits<float>::infinity();
+    float wMin = std::numeric_limits<float>::infinity();
+    float wMax = -std::numeric_limits<float>::infinity();
+    float areaWeight = 0.0f;
+
+    void merge(const AutoCardSlab& other)
+    {
+        uMin = std::min(uMin, other.uMin);
+        uMax = std::max(uMax, other.uMax);
+        vMin = std::min(vMin, other.vMin);
+        vMax = std::max(vMax, other.vMax);
+        wMin = std::min(wMin, other.wMin);
+        wMax = std::max(wMax, other.wMax);
+        areaWeight += other.areaWeight;
+    }
+};
+
+std::vector<scene::MeshCardBuildRecord> generateAutoMeshCards(
+    const scene::Scene& scene, int32_t meshIndex, uint32_t maxCards)
+{
+    std::vector<scene::MeshCardBuildRecord> result;
+    if (meshIndex < 0 || maxCards == 0u) { return result; }
+
+    std::map<int32_t, const scene::RenderPrimitive*> sections;
+    for (const auto& primitive : scene.renderPrimitives()) {
+        if (primitive.meshIndex == meshIndex) {
+            sections.try_emplace(primitive.primitiveIndex, &primitive);
+        }
+    }
+    if (sections.empty()) { return result; }
+
+    struct BucketTri {
+        float uMin, uMax, vMin, vMax, wMin, wMax, wCenter, areaWeight;
+    };
+    std::array<std::vector<BucketTri>, 6> buckets;
+
+    const auto& materials = scene.materials();
+    for (const auto& [sectionIndex, primitive] : sections) {
+        (void)sectionIndex;
+        if (primitive->mode != 4 || primitive->positions.empty()) { continue; }
+        bool doubleSided = false;
+        if (primitive->materialIndex >= 0 && size_t(primitive->materialIndex) < materials.size()) {
+            const auto& mat = materials[size_t(primitive->materialIndex)];
+            if (mat.alphaMode == "BLEND" || mat.transmissionFactor > 0.25f) { continue; }
+            doubleSided = mat.doubleSided;
+        }
+        const size_t posCount = primitive->positions.size();
+        const size_t idxCount = primitive->indices.empty() ? posCount : primitive->indices.size();
+        if (idxCount < 3u) { continue; }
+
+        const auto addTriToDir = [&](uint32_t dir, float3 a, float3 b, float3 c, float weight) {
+            const auto& basis = kAutoCardBases[dir];
+            const float ua = dot(a, basis.x), ub = dot(b, basis.x), uc = dot(c, basis.x);
+            const float va = dot(a, basis.y), vb = dot(b, basis.y), vc = dot(c, basis.y);
+            const float wa = dot(a, basis.z), wb = dot(b, basis.z), wc = dot(c, basis.z);
+            buckets[dir].push_back({
+                std::min({ua, ub, uc}), std::max({ua, ub, uc}),
+                std::min({va, vb, vc}), std::max({va, vb, vc}),
+                std::min({wa, wb, wc}), std::max({wa, wb, wc}),
+                (wa + wb + wc) * (1.0f / 3.0f),
+                weight,
+            });
+        };
+
+        for (size_t tri = 0; tri + 2u < idxCount; tri += 3u) {
+            const uint32_t i0 = primitive->indices.empty() ? uint32_t(tri) : primitive->indices[tri];
+            const uint32_t i1 = primitive->indices.empty() ? uint32_t(tri + 1u) : primitive->indices[tri + 1u];
+            const uint32_t i2 = primitive->indices.empty() ? uint32_t(tri + 2u) : primitive->indices[tri + 2u];
+            if (i0 >= posCount || i1 >= posCount || i2 >= posCount) { continue; }
+            const float3 a = primitive->positions[i0];
+            const float3 b = primitive->positions[i1];
+            const float3 c = primitive->positions[i2];
+            const float3 cp = cross(b - a, c - a);
+            const float dblArea = length(cp);
+            if (!std::isfinite(dblArea) || dblArea <= 1.0e-10f) { continue; }
+            const float3 n = cp / dblArea;
+            const float ax = std::abs(n.x), ay = std::abs(n.y), az = std::abs(n.z);
+            uint32_t dir = 0u;
+            if (ax >= ay && ax >= az) { dir = n.x < 0.0f ? 0u : 1u; }
+            else if (ay >= az) { dir = n.y < 0.0f ? 2u : 3u; }
+            else { dir = n.z < 0.0f ? 4u : 5u; }
+            const float area = 0.5f * dblArea;
+            const float weight = area * std::max(std::abs(dot(n, kAutoCardBases[dir].z)), 0.25f);
+            addTriToDir(dir, a, b, c, weight);
+            if (doubleSided) {
+                addTriToDir(dir ^ 1u, a, b, c, weight);
+            }
+        }
+    }
+
+    // Split each cardinal direction into depth slabs along its normal so concave structures
+    // (such as multi-tier shelves and recessed walls) capture unoccluded inner surfaces.
+    std::array<std::vector<AutoCardSlab>, 6> dirSlabs;
+    size_t totalSlabs = 0u;
+    for (uint32_t dir = 0u; dir < 6u; ++dir) {
+        auto& tris = buckets[dir];
+        if (tris.empty()) { continue; }
+        std::sort(tris.begin(), tris.end(), [](const BucketTri& lhs, const BucketTri& rhs) {
+            return lhs.wCenter < rhs.wCenter;
+        });
+        float globalWMin = std::numeric_limits<float>::infinity();
+        float globalWMax = -std::numeric_limits<float>::infinity();
+        for (const auto& t : tris) {
+            globalWMin = std::min(globalWMin, t.wMin);
+            globalWMax = std::max(globalWMax, t.wMax);
+        }
+        const float wSpan = std::max(globalWMax - globalWMin, 1.0e-4f);
+        const float splitGap = std::max(0.025f, 0.05f * wSpan);
+        const float maxSlabThick = std::max(0.18f, 0.35f * wSpan);
+
+        auto& slabs = dirSlabs[dir];
+        for (const auto& t : tris) {
+            if (slabs.empty()) {
+                slabs.push_back({dir, t.uMin, t.uMax, t.vMin, t.vMax, t.wMin, t.wMax, t.areaWeight});
+                continue;
+            }
+            auto& cur = slabs.back();
+            const float gap = t.wMin - cur.wMax;
+            const float nextThick = std::max(cur.wMax, t.wMax) - cur.wMin;
+            const bool shouldSplit = (gap > splitGap) || (gap > 0.006f && nextThick > maxSlabThick);
+            if (shouldSplit) {
+                slabs.push_back({dir, t.uMin, t.uMax, t.vMin, t.vMax, t.wMin, t.wMax, t.areaWeight});
+            } else {
+                cur.uMin = std::min(cur.uMin, t.uMin);
+                cur.uMax = std::max(cur.uMax, t.uMax);
+                cur.vMin = std::min(cur.vMin, t.vMin);
+                cur.vMax = std::max(cur.vMax, t.vMax);
+                cur.wMin = std::min(cur.wMin, t.wMin);
+                cur.wMax = std::max(cur.wMax, t.wMax);
+                cur.areaWeight += t.areaWeight;
+            }
+        }
+        totalSlabs += slabs.size();
+    }
+
+    // Merge closest adjacent slabs within the same direction until within the per-mesh card budget.
+    while (totalSlabs > maxCards) {
+        uint32_t bestDir = 6u;
+        size_t bestIndex = 0u;
+        float bestCost = std::numeric_limits<float>::infinity();
+        for (uint32_t dir = 0u; dir < 6u; ++dir) {
+            const auto& slabs = dirSlabs[dir];
+            for (size_t i = 0u; i + 1u < slabs.size(); ++i) {
+                const float gap = std::max(0.0f, slabs[i + 1u].wMin - slabs[i].wMax);
+                const float mergedThick = std::max(slabs[i].wMax, slabs[i + 1u].wMax) -
+                    std::min(slabs[i].wMin, slabs[i + 1u].wMin);
+                const float cost = gap + 0.15f * mergedThick;
+                if (cost < bestCost) {
+                    bestCost = cost;
+                    bestDir = dir;
+                    bestIndex = i;
+                }
+            }
+        }
+        if (bestDir < 6u) {
+            dirSlabs[bestDir][bestIndex].merge(dirSlabs[bestDir][bestIndex + 1u]);
+            dirSlabs[bestDir].erase(dirSlabs[bestDir].begin() + ptrdiff_t(bestIndex + 1u));
+            --totalSlabs;
+        } else {
+            // Every direction has at most 1 slab left, yet totalSlabs > maxCards (maxCards < 6):
+            // drop the smallest projected-area cardinal direction.
+            uint32_t dropDir = 6u;
+            float minArea = std::numeric_limits<float>::infinity();
+            for (uint32_t dir = 0u; dir < 6u; ++dir) {
+                if (!dirSlabs[dir].empty() && dirSlabs[dir].front().areaWeight < minArea) {
+                    minArea = dirSlabs[dir].front().areaWeight;
+                    dropDir = dir;
+                }
+            }
+            if (dropDir >= 6u) { break; }
+            dirSlabs[dropDir].clear();
+            --totalSlabs;
+        }
+    }
+
+    for (uint32_t dir = 0u; dir < 6u; ++dir) {
+        const auto& slabs = dirSlabs[dir];
+        const auto& basis = kAutoCardBases[dir];
+        for (size_t i = 0u; i < slabs.size(); ++i) {
+            const auto& slab = slabs[i];
+            const float uSpan = std::max(slab.uMax - slab.uMin, 0.0f);
+            const float vSpan = std::max(slab.vMax - slab.vMin, 0.0f);
+            const float wSpan = std::max(slab.wMax - slab.wMin, 0.0f);
+            const float padXY = std::clamp(0.02f * std::max(uSpan, vSpan), 0.008f, 0.03f);
+            float maxSafePadZ = 0.025f;
+            if (i > 0u) {
+                const float prevGap = slab.wMin - slabs[i - 1u].wMax;
+                if (prevGap > 0.024f) { maxSafePadZ = std::min(maxSafePadZ, 0.4f * prevGap); }
+            }
+            if (i + 1u < slabs.size()) {
+                const float nextGap = slabs[i + 1u].wMin - slab.wMax;
+                if (nextGap > 0.024f) { maxSafePadZ = std::min(maxSafePadZ, 0.4f * nextGap); }
+            }
+            const float padZ = std::clamp(0.04f * std::max(wSpan, 0.05f), 0.012f, std::max(maxSafePadZ, 0.012f));
+            const float uMid = 0.5f * (slab.uMin + slab.uMax);
+            const float vMid = 0.5f * (slab.vMin + slab.vMax);
+            const float wMid = 0.5f * (slab.wMin + slab.wMax);
+            const float3 origin = basis.x * uMid + basis.y * vMid + basis.z * wMid;
+            result.push_back({
+                .origin = {origin.x, origin.y, origin.z},
+                .axisX = {basis.x.x, basis.x.y, basis.x.z},
+                .axisY = {basis.y.x, basis.y.y, basis.y.z},
+                .axisZ = {basis.z.x, basis.z.y, basis.z.z},
+                .extent = {
+                    std::max(0.5f * uSpan + padXY, 0.012f),
+                    std::max(0.5f * vSpan + padXY, 0.012f),
+                    std::max(0.5f * wSpan + padZ, 0.012f),
+                },
+                .axisAlignedDirectionIndex = dir,
+            });
+        }
+    }
+    return result;
+}
+
 Result<std::unique_ptr<ShaderModule>> captureShader(Device& device, const char* entry, std::string& log)
 {
     auto shader = ShaderRegistry::instance().getShader({.moduleName = kLumenSurfaceCacheShaderModule,
@@ -702,6 +945,18 @@ Result<> LumenSurfaceCachePass::compile(const RenderGraphCompileContext& context
         log = "Surface Cache requires R16 storage image support";
         return makeError(Error::Unsupported);
     }
+    const auto autoGenProp = properties().find("autoGenerateCards");
+    if (autoGenProp != properties().end() && !autoGenProp->is_boolean()) {
+        log = "Surface Cache autoGenerateCards must be a boolean";
+        return makeError(Error::InvalidArgument);
+    }
+    const auto maxAutoCardsProp = properties().find("maxAutoCardsPerMesh");
+    if (maxAutoCardsProp != properties().end() && (!maxAutoCardsProp->is_number_integer() ||
+        maxAutoCardsProp->get<int64_t>() < 1 || maxAutoCardsProp->get<int64_t>() > 32)) {
+        log = "Surface Cache maxAutoCardsPerMesh must be an integer from 1 to 32";
+        return makeError(Error::InvalidArgument);
+    }
+    const uint32_t maxAutoCardsPerMesh = properties().value("maxAutoCardsPerMesh", 16u);
     const auto shadowed = properties().find("shadowedLighting");
     if (shadowed != properties().end() && !shadowed->is_boolean()) {
         log = "Surface Cache shadowedLighting must be a boolean";
@@ -830,6 +1085,52 @@ Result<> LumenSurfaceCachePass::compile(const RenderGraphCompileContext& context
     } catch (const nlohmann::json::exception& e) {
         log = e.what();
         return makeError(Error::InvalidArgument);
+    }
+
+    if (autoGenerateCards()) {
+        // Count visible object instances per unbaked mesh so auto-generated cards stay within atlas capacity.
+        std::unordered_map<int32_t, uint32_t> autoMeshInstanceCounts;
+        uint32_t bakedCardsTotal = 0u;
+        const auto& nodes = scene.renderNodes();
+        for (size_t first = 0u; first < nodes.size();) {
+            const auto& node = nodes[first];
+            size_t last = first + 1u;
+            while (last < nodes.size() && nodes[last].object == node.object) { ++last; }
+            first = last;
+            if (!node.visible || node.renderPrimitiveIndex >= scene.renderPrimitives().size()) { continue; }
+            const int32_t meshIndex = scene.renderPrimitives()[node.renderPrimitiveIndex].meshIndex;
+            if (const auto baked = fields_.find(meshIndex); baked != fields_.end()) {
+                bakedCardsTotal += uint32_t(baked->second.size());
+            } else if (meshIndex >= 0) {
+                ++autoMeshInstanceCounts[meshIndex];
+            }
+        }
+        const uint32_t availableSlots = layout_.capacity() > bakedCardsTotal ? (layout_.capacity() - bakedCardsTotal) : 0u;
+        uint32_t totalAutoInstances = 0u;
+        for (const auto& [meshIdx, count] : autoMeshInstanceCounts) {
+            (void)meshIdx;
+            totalAutoInstances += count;
+        }
+        uint32_t effectivePerMeshCap = maxAutoCardsPerMesh;
+        if (totalAutoInstances > 0u && availableSlots > 0u) {
+            const uint32_t conservativeCap = std::max(1u, availableSlots / totalAutoInstances);
+            if (effectivePerMeshCap * totalAutoInstances > availableSlots) {
+                effectivePerMeshCap = std::min(effectivePerMeshCap, conservativeCap);
+            }
+        }
+        size_t autoCardCount = 0u;
+        size_t autoMeshCount = 0u;
+        for (const auto& [meshIdx, instCount] : autoMeshInstanceCounts) {
+            (void)instCount;
+            auto cards = generateAutoMeshCards(scene, meshIdx, effectivePerMeshCap);
+            if (!cards.empty()) {
+                autoCardCount += cards.size();
+                ++autoMeshCount;
+                fields_.try_emplace(meshIdx, std::move(cards));
+            }
+        }
+        spdlog::info("[LumenSurfaceCache] autoGenerateCards created {} cards across {} meshes (cap {}/mesh, atlas capacity {})",
+            autoCardCount, autoMeshCount, effectivePerMeshCap, layout_.capacity());
     }
 
     if (!fields_.empty() && !scene.textures().empty()) {

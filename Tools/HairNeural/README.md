@@ -222,6 +222,15 @@ absent) and exact single-bounce diffuse-lobe albedo equivalence (`diffuseReflect
 - **`groom-orange-tabby-neural`** (*requires optional `Tools/FetchOrangeTabby.py` asset*):
   `327,680`-strand (`983,040`-segment) short-coat tabby cat across 8 `RTXCRFarField` coats on the
   walnut Bogu shelf with `SplitCompare` support. Launch interactively with `MetallicGroomSample --fur-tabby`.
+- **`groom-orange-tabby-neural-lumen`** (*requires optional `Tools/FetchOrangeTabby.py` asset*):
+  Same `327,680`-strand Orange Tabby scene paired with full **HWRT Lumen GI**
+  (`Pipelines/Samples/groom_realtime_strands_hwrt_lumen.metallic_graph.json`: Standard Triangles
+  `SceneAccelerationStructurePass`, opt-in multi-slab `autoGenerateCards: true` in
+  `LumenSurfaceCachePass` creating `144` cards across `12` meshes inside a `512x512` / `32px` atlas
+  with zero offline Embree bakes, multi-bounce HWRT `LumenRadiosityPass`, camera-centered
+  `64^3 x 2` `LumenRadianceCachePass`, HWRT `LumenTranslucencyVolumePass`, `LumenReSTIRGatherPass`
+  opaque GI, `LumenShortRangeAOPass`, and VSM spot shadows). Launch interactively with
+  `MetallicGroomSample --fur-tabby-lumen`.
 - Headless 1080p capture & timing (`MetallicGroomSample --capture-fur <dir>` [--fur-debug]):
 
 | Showcase (`1920x1080`, RTX 5060 CoopVec FP16) | Strands / Segments | `DualScattering` (`Total / Fiber`) | **`Neural Balanced`** (`Total / Fiber / Active`) | **`Neural Quality`** (`Total / Fiber / Active`) |
@@ -229,22 +238,41 @@ absent) and exact single-bounce diffuse-lobe albedo equivalence (`diffuseReflect
 | **`groom-fur-library`** *(static cached LUT)* | `84,000` / `252,000` | `7.60 / 4.43 ms` | **`9.65 / 5.75 / 5.12 ms`** (`>103 FPS`) | `10.29 / 6.88 / 6.37 ms` |
 | **`groom-orange-tabby-neural`** *(live `0.48 ms` LUT)* | `327,680` / `983,040` | `16.43 / 4.76 ms` | **`17.50 / 6.16 / 5.06 ms`** (`+0.92 ms`) | `18.52 / 7.41 / 6.16 ms` |
 
-#### 4. Orange Tabby 327K Fur Alignment vs 128-spp / 24-Bounce Hardware LSS Path Tracing (`MetallicGroomSample --compare-fur-pt`)
+#### 4. Orange Tabby 327K Fur Alignment: IBL + Sky Probe vs HWRT Lumen GI against 128-spp / 24-Bounce Hardware LSS Path Tracing (`MetallicGroomSample --compare-fur-pt`)
 
-Evaluated on `OrangeTabbyBogu.metallic_scene.json` (`295,470` exact `Strands.counts` fur pixels,
-`8` `RTXCRFarField` materials, rest pose, `1920x1080`, `EV100 = 0.0` + `ACES2`) against linear FP32
-`32 x 4 = 128 spp`, `maxDepth = 24` Hardware LSS Path Tracing (`11.24 s` GPU, `351.9 ms/4spp`),
-with the cached 4-tile external-architecture upper-hemisphere sky-probe depth baker (`4 x 64x64`,
-`64 KB`, baked once per static scene into `opticalContextLut.w`, `0.000 ms` per frame when cached,
-`0` primitives / `macroSkyVis = 1.0` on open studio scenes so `--compare-neural-pt` remains bit-exact
-at `16.69 / 16.44 dB`):
+Evaluated on `OrangeTabbyBogu.metallic_scene.json` (`295,470` exact `Strands.counts` fur pixels;
+`524,800` `catRoi` pixels covering the cat + walnut Bogu shelf + limewash plaster wall; `8`
+`RTXCRFarField` materials, rest pose, `1920x1080`, `EV100 = 0.0` + `ACES2`, photometrically matched
+spot lighting) against linear FP32 `32 x 4 = 128 spp`, `maxDepth = 24` Hardware LSS Path Tracing:
 
-| Config (`295,470` Fur px) | `DualScattering` `furOnly` / `face` / `body` | **`Neural Balanced` (`2x32` CoopVec)** `furOnly` / `face` / `body` | **`Neural Quality` (`4x64` CoopVec)** `furOnly` / `face` / `body` | `Total` (`Dual / Bal / Qual`) |
-|---|---|---|---|---|
-| **Photometric** (`env=1.0`, `var=0.0`) | `16.25` (`0.1177`) / `14.73` / `16.56 dB` | `16.19` (`0.1198`, `+0.91 dB` vs no-sky-occ) / **`15.64` (`+0.91`)** / `16.27 dB` | **`16.42` (`+0.17`, MAE `0.1139`)** / **`14.82`** / **`16.75 dB` (`+0.19`)** | `16.58 / 17.50 / 18.52 ms` |
-| **Authored** (`env=0.70`, `var=0.24`) | `16.50` (`0.1132`) / `14.87` / `16.85 dB` | `16.29` (`0.1178`, `+0.88 dB` vs no-sky-occ) / **`15.67` (`+0.80`)** / `16.38 dB` | `16.48` (**MAE `0.1125`**) / `14.79` / `16.84 dB` | `16.09 / 17.34 / 18.81 ms` |
+- **IBL + External Sky-Probe Mode** (`groom-orange-tabby-neural`): uses the cached 4-tile
+  upper-hemisphere sky-probe depth baker (`4 x 64x64`, `64 KB`, `0.000 ms` per frame when cached;
+  `0` primitives / `macroSkyVis = 1.0` on open studio scenes so `--compare-neural-pt` remains
+  bit-exact at `16.69 / 16.44 dB`).
+- **HWRT Lumen GI Mode** (`groom-orange-tabby-neural-lumen`): replaces cool white `WhiteStudio02`
+  IBL with physically shadowed multi-bounce warm walnut/limewash indirect radiance via HWRT
+  `SurfaceCache` (`0.002 ms`) + `Radiosity` (`0.076 ms`) + `RadianceCache` (`0.200 ms`) +
+  `TranslucencyVolume` (`0.603 ms`) + `ReSTIR Gather` (`1.710 ms`) + `Temporal` (`0.870 ms`) =
+  **`3.46 ms` total Lumen GI** (`Fiber` overhead only `+0.31 / +0.83 / +1.04 ms` via per-pixel RC
+  caching; VSM `Shadows` `17.7–18.0 ms` on 773K static triangles).
 
-On the Bogu top-shelf / left-divider shadowed regions (`Shadow Crown/Head`), external architectural
-macro sky & shelf occlusion lifts `Neural Quality` from `13.94 -> 16.00 dB` (**`+2.07 dB`** over
-`Dual 13.93 dB`) and `Neural Balanced` from `13.34 -> 15.34 dB` (**`+1.41 dB`** over `Dual`),
-while keeping `ChestnutLob` human hair at `16.69 / 16.44 dB` (`+0.46 / +0.21 dB` over `Dual 16.23 dB`).
+| Mode (Photometric, `1920x1080`, CoopVec FP16) | `furOnly` PSNR / MAE | Fur Lab $\Delta L$ / $\Delta a$ / $\Delta b$ / $\Delta C$ / $\Delta E$ | `catRoi` (`524K` px) | `Bogu` Shelf/Wall | `Face` / `Body` / `Dark` Fur | `Fiber` / `Lumen GI` / `Total` |
+|---|---|---|---:|---:|---|---:|
+| IBL `DualScattering` | `16.18 dB` / `0.1189` | `+6.27` / `-1.25` / `-3.04` / `-3.34` / `16.48` | `14.47 dB` | `12.97 dB` | `14.77` / `16.46` / `13.54 dB` | `3.21` / `0.00` / `12.89 ms` |
+| IBL `Neural Balanced` (`2x32`) | `15.95 dB` / `0.1238` | `+7.24` / `-2.45` / `-4.39` / `-4.98` / `17.24` | `14.38 dB` | `12.97 dB` | `15.59` / `15.98` / `13.99 dB` | `5.14` / `0.00` / `15.11 ms` |
+| IBL `Neural Quality` (`4x64`) | `16.27 dB` / `0.1167` | `+4.96` / `-1.85` / `-4.74` / `-5.11` / `16.30` | `14.50 dB` | `12.98 dB` | `14.95` / `16.52` / `14.58 dB` | `6.54` / `0.00` / `16.18 ms` |
+| **Lumen GI `DualScattering`** | **`18.55 dB` (`+2.37`)** / `0.0895` | **`+0.06`** / **`-0.22`** / **`-2.12`** / **`-2.08`** / **`13.53`** | **`18.85 dB` (`+4.38`)** | **`19.28 dB` (`+6.31`)** | `15.66` / `19.34` / `18.29 dB` | `3.52` / `3.46` / `34.94 ms` |
+| **Lumen GI `Neural Balanced`** | **`17.59 dB` (`+1.64`)** / `0.1016` | `+3.11` / `-1.94` / `-4.51` / `-4.90` / `14.90` | **`18.25 dB` (`+3.87`)** | **`19.28 dB` (`+6.31`)** | **`16.29`** / `17.84` / `17.44 dB` | `5.97` / `3.47` / `37.68 ms` |
+| **Lumen GI `Neural Quality`** | **`17.95 dB` (`+1.68`)** / `0.0948` | **`+0.50`** / `-1.30` / `-4.99` / `-5.13` / **`13.98`** | **`18.48 dB` (`+3.98`)** | **`19.29 dB` (`+6.31`)** | `15.47` / `18.57` / **`18.74 dB`** | `7.58` / `3.46` / `39.09 ms` |
+
+Under authored sample settings (`strandVariation = 0.24`), Lumen GI reaches **`18.02 dB` (`MAE 0.0937`,
+$\Delta L = -0.04$, `Dark` `18.98 dB`, `catRoi` `18.53 dB`)** on `Neural Quality`, **`17.72 dB`
+(`Face` `16.35 dB`, `catRoi` `18.33 dB`)** on `Neural Balanced`, and **`18.60 dB` (`catRoi` `18.89 dB`)**
+on `DualScattering`. Notice that adding warm multi-bounce BoguShelf GI eliminates the `+5.0..+7.2`
+Lab lightness bias (`+4.96 -> +0.50` on `Neural Quality`, `+6.27 -> +0.06` on `Dual`), cuts perceptual
+$\Delta E$ by `2.3–3.0` units, lifts shadowed fur (`Dark`) by **`+4.16 dB`** (`Neural Quality` `18.74 dB`
+beats `Lumen Dual` `18.29 dB` by `+0.45 dB`), and lifts sunlit face fur (`Neural Balanced` `16.29 dB`
+beats `Lumen Dual` `15.66 dB` by `+0.63 dB`), while `BoguShelf` walnut/limewash jumps **`+6.31 dB`**.
+The remaining `-4.9` $\Delta b$ / $\Delta C$ chroma gap between Neural MS (`RTXCRChiang`-trained MLP)
+and `RTXCRFarField` LSS PT on the cream/orange chest stems from `HairFarFieldBCSDF` omitting `TRRT+`
+and using `exp(-3.75 * sigmaA)` TRT absorption rather than Chiang's multi-bounce curve.

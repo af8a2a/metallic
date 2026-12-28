@@ -793,7 +793,7 @@ float3 evaluateStrandLumenRadianceCacheGI(
     float3 deltaPos = worldPos - rcCache.cachedPos;
     if (!rcCache.initialized ||
         dot(deltaPos, deltaPos) > (0.5 * rcCache.cellSize) * (0.5 * rcCache.cellSize) ||
-        abs(dot(tangentWS, rcCache.cachedTangent)) < 0.92) {
+        abs(dot(tangentWS, rcCache.cachedTangent)) < 0.50) {
         Metallic.Lumen.LumenRadianceCacheInputs rcInputs;
         rcInputs.indirection = resolveUniform(p.lumenRcIndirection);
         rcInputs.clipmaps = resolveUniform(p.lumenRcClipmaps);
@@ -2552,8 +2552,7 @@ void evaluateStrandNeuralEnvironmentTriplet(
     if (kStrandSpecHasLumenRc && p.hasLumenRc != 0u && p.lumenGiParams.y > 0.0) {
         float3 deltaPos = posWS - rcCache.cachedPos;
         if (!rcCache.initialized ||
-            dot(deltaPos, deltaPos) > (0.5 * rcCache.cellSize) * (0.5 * rcCache.cellSize) ||
-            abs(dot(tangentWS, rcCache.cachedTangent)) < 0.92) {
+            dot(deltaPos, deltaPos) > (0.5 * rcCache.cellSize) * (0.5 * rcCache.cellSize)) {
             Metallic.Lumen.LumenRadianceCacheInputs rcInputs;
             rcInputs.indirection = resolveUniform(p.lumenRcIndirection);
             rcInputs.clipmaps = resolveUniform(p.lumenRcClipmaps);

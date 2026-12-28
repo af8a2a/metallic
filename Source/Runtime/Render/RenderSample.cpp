@@ -1728,7 +1728,7 @@ public:
     std::string previewOutput() const override { return "FinalBlit.color"; }
 };
 
-bool configureOrangeTabbyGraph(RenderGraph& graph, bool enableNeural, std::string& outMessage)
+bool configureOrangeTabbyGraph(RenderGraph& graph, bool enableNeural, bool enableLumen, std::string& outMessage)
 {
     constexpr std::array assets{
         "Asset/Characters/OrangeTabby/OrangeTabby.glb",
@@ -1753,10 +1753,16 @@ bool configureOrangeTabbyGraph(RenderGraph& graph, bool enableNeural, std::strin
         {"eye", {0.3404193, 0.2650897, 1.1848294}}, {"center", {0.0020177, 0.19, 0.0046828}},
         {"up", {0.0, 1.0, 0.0}}, {"fovDegrees", 24.55}, {"projection", "perspective"}, {"znear", 0.01}, {"zfar", 20.0},
     };
-    RenderGraphProperties fiberProps = {
-        {"envIntensity", 0.70}, {"strandVariation", 0.24}, {"envSpecularScale", 0.72},
-        {"sceneLightScale", 0.98}, {"envMultiScatterScale", 0.79},
-    };
+    RenderGraphProperties fiberProps = enableLumen
+        ? RenderGraphProperties{
+            {"envIntensity", 1.0}, {"strandVariation", 0.24}, {"envSpecularScale", 1.0},
+            {"envTransmissionScale", 1.0}, {"sceneLightScale", 1.0}, {"envMultiScatterScale", 1.0},
+            {"lumenGiIntensity", 1.0},
+          }
+        : RenderGraphProperties{
+            {"envIntensity", 0.70}, {"strandVariation", 0.24}, {"envSpecularScale", 0.72},
+            {"sceneLightScale", 0.98}, {"envMultiScatterScale", 0.79},
+          };
     if (enableNeural) {
         fiberProps["multiScatterMode"] = "neural";
         fiberProps["neuralProfile"] = "balanced";
@@ -1768,7 +1774,7 @@ bool configureOrangeTabbyGraph(RenderGraph& graph, bool enableNeural, std::strin
     const RenderGraphProperties overrides = {
         {"VBuffer", {{"camera", perch}}},
         {"SkinSSS", {{"sssStrength", 0.0}, {"headSelfShadow", 0.0}, {"hairOnOpaqueShadow", 0.0},
-                     {"contactShadowStrength", 0.26}}},
+                     {"contactShadowStrength", 0.26}, {"lumenIndirectScale", 1.0}}},
         {"SimGuides", {{"wind", {0.0, 0.0, 0.0}}, {"windTurbulence", 0.0}, {"gravity", {0.0, 0.0, 0.0}},
                        {"autoHeadColliders", false}}},
         {"InterpStrands", {{"autoHeadColliders", false}, {"clumpScale", 0.0}, {"maxSegments", segments}}},
@@ -1776,8 +1782,15 @@ bool configureOrangeTabbyGraph(RenderGraph& graph, bool enableNeural, std::strin
                      {"camera", perch}, {"maxSegments", segments}, {"temporalJitter", true}}},
         {"Fiber", std::move(fiberProps)},
     };
-    graph.setName(enableNeural ? "Orange Tabby / Neural Multiple Scattering (327K Fur)"
-                               : "Orange Tabby / Advanced Short Coat");
+    graph.setName(enableLumen ? "Orange Tabby / Neural MS + HWRT Lumen GI (327K Fur)"
+        : (enableNeural ? "Orange Tabby / Neural Multiple Scattering (327K Fur)"
+                        : "Orange Tabby / Advanced Short Coat"));
+    if (enableLumen || !graph.viewProperties().empty()) {
+        RenderGraphProperties viewProps = graph.viewProperties();
+        viewProps["camera"] = perch;
+        viewProps["temporalJitter"] = true;
+        graph.setViewProperties(std::move(viewProps));
+    }
     for (const auto& [pass, settings] : overrides.items()) {
         const auto* node = graph.findNode(pass);
         if (!node) {
@@ -1812,7 +1825,7 @@ public:
 
     bool configureGraph(RenderGraph& graph, std::string& outMessage) const override
     {
-        return configureOrangeTabbyGraph(graph, false, outMessage);
+        return configureOrangeTabbyGraph(graph, false, false, outMessage);
     }
 };
 
@@ -1836,7 +1849,32 @@ public:
 
     bool configureGraph(RenderGraph& graph, std::string& outMessage) const override
     {
-        return configureOrangeTabbyGraph(graph, true, outMessage);
+        return configureOrangeTabbyGraph(graph, true, false, outMessage);
+    }
+};
+
+class GroomOrangeTabbyNeuralLumenSample final : public RenderSample
+{
+public:
+    std::string_view id() const override { return "groom-orange-tabby-neural-lumen"; }
+    std::string_view name() const override { return "Fur / Orange Tabby Neural MS + HWRT Lumen GI (327K Strands)"; }
+    std::string_view category() const override { return "Material LookDev"; }
+    std::string_view description() const override
+    {
+        return "327,680-strand Orange Tabby short fur on the walnut Bogu shelf rendered with S3-equivariant Neural "
+            "Multiple Scattering and HWRT Lumen GI (auto-generated SurfaceCache cards, multi-bounce Radiosity, "
+            "world-space Radiance Cache, Translucency Volume, ReSTIR opaque GI, and VSM shadows) capturing warm "
+            "walnut and limewash indirect bounce from the enclosing Bogu shelf. "
+            "Install with python Tools/FetchOrangeTabby.py.";
+    }
+    std::string scenePath() const override { return "Asset/Characters/OrangeTabby/OrangeTabbyBogu.metallic_scene.json"; }
+    std::string graphPath() const override { return "Pipelines/Samples/groom_realtime_strands_hwrt_lumen.metallic_graph.json"; }
+    std::vector<std::string> scenePathTargets() const override { return {"VBuffer", "Deferred"}; }
+    std::string previewOutput() const override { return "FinalBlit.color"; }
+
+    bool configureGraph(RenderGraph& graph, std::string& outMessage) const override
+    {
+        return configureOrangeTabbyGraph(graph, true, true, outMessage);
     }
 };
 
@@ -2315,6 +2353,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
     static const GroomRealtimeStrandSample groomRealtimeStrands;
     static const GroomOrangeTabbySample groomOrangeTabby;
     static const GroomOrangeTabbyNeuralSample groomOrangeTabbyNeural;
+    static const GroomOrangeTabbyNeuralLumenSample groomOrangeTabbyNeuralLumen;
     static const GroomRealtimeStrandDLSSSample groomRealtimeStrandsDlss;
     static const GroomRealtimeStrandLumenSample groomRealtimeStrandsLumen;
     static const ShellFurDeferredLookDevSample shellFurDeferredLookDev;
@@ -2378,6 +2417,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
         &groomRealtimeStrands,
         &groomOrangeTabby,
         &groomOrangeTabbyNeural,
+        &groomOrangeTabbyNeuralLumen,
         &groomRealtimeStrandsDlss,
         &groomRealtimeStrandsLumen,
         &shellFurDeferredLookDev,

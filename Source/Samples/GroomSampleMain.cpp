@@ -37,6 +37,7 @@ constexpr const char* kPathTracingLssDlssRrSampleId = "groom-pathtracing-lss-dls
 constexpr const char* kGalleryGroomSampleId = "groom-hair-library";
 constexpr const char* kFurLibrarySampleId = "groom-fur-library";
 constexpr const char* kOrangeTabbyNeuralSampleId = "groom-orange-tabby-neural";
+constexpr const char* kOrangeTabbyNeuralLumenSampleId = "groom-orange-tabby-neural-lumen";
 
 void printUsage()
 {
@@ -52,6 +53,7 @@ void printUsage()
         "  --gallery                    Launch the 3x2 6-archetype Chiang Hair Library showcase\n"
         "  --fur-gallery                Launch the 3x2 6-coat Animal Fur Library showcase (Neural MS)\n"
         "  --fur-tabby                  Launch the 327K-strand Orange Tabby Neural Fur showcase\n"
+        "  --fur-tabby-lumen            Launch the 327K-strand Orange Tabby Neural Fur + HWRT Lumen GI showcase\n"
         "  --capture-fur <dir>          Capture 1080p Dual vs Neural Fur showcase images (Fur Library + Orange Tabby if installed)\n"
         "  --fur-debug                  Also dump neural optical-context/radiance debug views during --capture-fur\n"
         "  --scene <path>               Override the lookdev scene (.metallic_scene.json or .glb)\n"
@@ -63,7 +65,7 @@ void printUsage()
         "  --compare-flagship <dir>     Run 1080p Strands-DLAA / Lumen-TAA / Lumen-DLAA vs LSS Path Tracing portrait benchmark\n"
         "  --benchmark-neural <dir>     Run 1080p Dual-Scattering vs Neural Hair MS (Perf/Balanced/Quality, CoopVec/Portable) benchmark\n"
         "  --compare-neural-pt <dir>    Compare 1080p Dual-Scattering & Neural Hair MS (Balanced/Quality) vs LSS Path Tracing reference\n"
-        "  --compare-fur-pt <dir>       Compare 1080p OrangeTabby Dual-Scattering & Neural Fur MS vs 128-spp Hardware LSS Path Tracing\n"
+        "  --compare-fur-pt <dir>       Compare 1080p OrangeTabby IBL & HWRT Lumen GI (Dual / Neural MS) vs 128-spp Hardware LSS PT\n"
         "  --test-dlss-nr <dir>         Run 1080p Groom Flagship DLSS-NR OFF vs ON verification & save captures\n"
         "  --validation                 Enable Vulkan validation layers during --benchmark / --benchmark-p1 / --benchmark-p2\n"
         "  --smoke-test                 Render one frame and exit\n"
@@ -2452,8 +2454,10 @@ int runOrangeTabbyVsLssPtCompare(const std::filesystem::path& outDir, bool enabl
     std::filesystem::create_directories(outDir);
     std::string log;
     RenderSampleLoadResult rtSample;
+    RenderSampleLoadResult lumenSample;
     RenderSampleLoadResult ptSample;
     if (!loadBuiltInRenderSample(kOrangeTabbyNeuralSampleId, rtSample, log) ||
+        !loadBuiltInRenderSample(kOrangeTabbyNeuralLumenSampleId, lumenSample, log) ||
         !loadBuiltInRenderSample(kPathTracingLssSampleId, ptSample, log)) {
         spdlog::error("[FurVsLssPt] Failed to load built-in samples: {}", log);
         return 1;
@@ -2522,6 +2526,8 @@ int runOrangeTabbyVsLssPtCompare(const std::filesystem::path& outDir, bool enabl
     constexpr uint32_t kHeight = 1080u;
     const uint32_t kRtWarmup = enableValidation ? 2u : 6u;
     const uint32_t kRtTimed = enableValidation ? 2u : 12u;
+    const uint32_t kLumenWarmup = enableValidation ? 4u : 24u;
+    const uint32_t kLumenTimed = enableValidation ? 2u : 12u;
     const uint32_t kPtDepth = enableValidation ? 8u : 24u;
     const uint32_t kPtSppPerFrame = enableValidation ? 2u : 4u;
     const uint32_t kPtAccumFrames = enableValidation ? 4u : 32u; // 128 spp total in release
@@ -2538,9 +2544,14 @@ int runOrangeTabbyVsLssPtCompare(const std::filesystem::path& outDir, bool enabl
     auto* stNode = rtSample.graph.findNode("Strands");
     auto* resNode = rtSample.graph.findNode("Resolve");
     auto* fiberNode = rtSample.graph.findNode("Fiber");
+    auto* lumenVbNode = lumenSample.graph.findNode("VBuffer");
+    auto* lumenStNode = lumenSample.graph.findNode("Strands");
+    auto* lumenResNode = lumenSample.graph.findNode("Resolve");
+    auto* lumenSssNode = lumenSample.graph.findNode("SkinSSS");
+    auto* lumenFiberNode = lumenSample.graph.findNode("Fiber");
     auto* sceneAsNode = ptSample.graph.findNode("SceneAS");
     auto* ptNode = ptSample.graph.findNode("PathTrace");
-    if (!vbNode || !stNode || !fiberNode || !sceneAsNode || !ptNode) {
+    if (!vbNode || !stNode || !fiberNode || !lumenVbNode || !lumenStNode || !lumenFiberNode || !sceneAsNode || !ptNode) {
         spdlog::error("[FurVsLssPt] Required pass node missing");
         return 1;
     }
@@ -2548,6 +2559,15 @@ int runOrangeTabbyVsLssPtCompare(const std::filesystem::path& outDir, bool enabl
     vbNode->properties["temporalJitter"] = false;
     stNode->properties["temporalJitter"] = false;
     if (resNode) { resNode->properties["temporalAA"] = false; }
+
+    lumenVbNode->properties["temporalJitter"] = false;
+    lumenStNode->properties["temporalJitter"] = false;
+    if (lumenResNode) { lumenResNode->properties["temporalAA"] = false; }
+    if (!lumenSample.graph.viewProperties().empty()) {
+        RenderGraphProperties lumenView = lumenSample.graph.viewProperties();
+        lumenView["temporalJitter"] = false;
+        lumenSample.graph.setViewProperties(std::move(lumenView));
+    }
 
     sceneAsNode->properties["path"] = rtSample.desc.scenePath;
     ptNode->properties["path"] = rtSample.desc.scenePath;
@@ -2559,6 +2579,7 @@ int runOrangeTabbyVsLssPtCompare(const std::filesystem::path& outDir, bool enabl
     ptNode->properties["samples"] = int(kPtSppPerFrame);
     ptNode->properties["accumulate"] = true;
     rtSample.graph.markDirty();
+    lumenSample.graph.markDirty();
     ptSample.graph.markDirty();
 
     // Capture pixel-exact fur mask from Strands.counts.
@@ -2662,14 +2683,18 @@ int runOrangeTabbyVsLssPtCompare(const std::filesystem::path& outDir, bool enabl
         const char* id;
         const char* mode;
         const char* profile;
+        bool useLumen;
     };
-    const std::array<RtModeSpec, 3> rtModes{{
-        {"dual", "dualScattering", "balanced"},
-        {"neural_balanced", "neural", "balanced"},
-        {"neural_quality", "neural", "quality"},
+    const std::array<RtModeSpec, 6> rtModes{{
+        {"dual", "dualScattering", "balanced", false},
+        {"neural_balanced", "neural", "balanced", false},
+        {"neural_quality", "neural", "quality", false},
+        {"lumen_dual", "dualScattering", "balanced", true},
+        {"lumen_neural_balanced", "neural", "balanced", true},
+        {"lumen_neural_quality", "neural", "quality", true},
     }};
 
-    // Phase A: Capture RT modes under both strict photometric-match and authored sample settings.
+    // Phase A1: Capture IBL-only RT modes under both strict photometric-match and authored settings.
     std::map<std::string, std::map<std::string, std::vector<uint32_t>>> allRtPixels;
     std::map<std::string, std::map<std::string, nlohmann::json>> allRtTimings;
     rtSample.graph.markDirty();
@@ -2681,6 +2706,7 @@ int runOrangeTabbyVsLssPtCompare(const std::filesystem::path& outDir, bool enabl
         rtSample.graph.setNodeRuntimeProperty(fiberNode->id, "strandVariation", cfg.strandVariation);
 
         for (const RtModeSpec& rm : rtModes) {
+            if (rm.useLumen) { continue; }
             rtSample.graph.setNodeRuntimeProperty(fiberNode->id, "multiScatterMode", rm.mode);
             rtSample.graph.setNodeRuntimeProperty(fiberNode->id, "neuralProfile", rm.profile);
             rtSample.graph.setNodeRuntimeProperty(fiberNode->id, "neuralBackend", activeBackend);
@@ -2718,6 +2744,85 @@ int runOrangeTabbyVsLssPtCompare(const std::filesystem::path& outDir, bool enabl
                 {"fiberMs", medianOf(fiberV)},
                 {"strandLightingActiveMs", medianOf(activeV)},
                 {"opticalContextBakeMs", medianOf(optBakeV)},
+            };
+        }
+    }
+
+    // Phase A2: Switch once to HWRT Lumen GI graph (auto SurfaceCache + multi-bounce Radiosity +
+    // World Radiance Cache + TranslucencyVolume + ReSTIR opaque GI + VSM) and capture all 3 modes.
+    lumenSample.graph.markDirty();
+    bool lumenWarmedUp = false;
+    for (const ConfigSpec& cfg : configs) {
+        const bool isPhotometric = std::string_view(cfg.id) == "photometric";
+        lumenSample.graph.setNodeRuntimeProperty(lumenFiberNode->id, "envIntensity", isPhotometric ? 1.0 : cfg.envIntensity);
+        lumenSample.graph.setNodeRuntimeProperty(lumenFiberNode->id, "envSpecularScale", isPhotometric ? 1.0 : cfg.envSpecularScale);
+        lumenSample.graph.setNodeRuntimeProperty(lumenFiberNode->id, "envTransmissionScale", 1.0);
+        lumenSample.graph.setNodeRuntimeProperty(lumenFiberNode->id, "envMultiScatterScale", isPhotometric ? 1.0 : cfg.envMultiScatterScale);
+        lumenSample.graph.setNodeRuntimeProperty(lumenFiberNode->id, "sceneLightScale", isPhotometric ? 1.0 : cfg.sceneLightScale);
+        lumenSample.graph.setNodeRuntimeProperty(lumenFiberNode->id, "strandVariation", cfg.strandVariation);
+        lumenSample.graph.setNodeRuntimeProperty(lumenFiberNode->id, "lumenGiIntensity", 1.0);
+        if (lumenSssNode) {
+            lumenSample.graph.setNodeRuntimeProperty(lumenSssNode->id, "lumenIndirectScale", 1.0);
+            lumenSample.graph.setNodeRuntimeProperty(lumenSssNode->id, "contactShadowStrength", isPhotometric ? 0.0 : 0.26);
+        }
+
+        for (const RtModeSpec& rm : rtModes) {
+            if (!rm.useLumen) { continue; }
+            lumenSample.graph.setNodeRuntimeProperty(lumenFiberNode->id, "multiScatterMode", rm.mode);
+            lumenSample.graph.setNodeRuntimeProperty(lumenFiberNode->id, "neuralProfile", rm.profile);
+            lumenSample.graph.setNodeRuntimeProperty(lumenFiberNode->id, "neuralBackend", activeBackend);
+            lumenSample.graph.setNodeRuntimeProperty(lumenFiberNode->id, "neuralDebugView", "none");
+            lumenSample.graph.setNodeRuntimeProperty(lumenFiberNode->id, "neuralLayerStrategy", "cached");
+
+            // Converge Radiosity + WRC + ReSTIR Temporal history thoroughly on the first Lumen pass;
+            // subsequent Fiber-only mode switches preserve the exact converged Lumen GI state.
+            const uint32_t warmupFrames = lumenWarmedUp ? kRtWarmup : kLumenWarmup;
+            std::vector<double> totalV, fiberV, activeV, optBakeV;
+            std::vector<double> surfCacheV, radiosityV, rcV, tvV, gatherV, temporalV, shadowsV;
+            for (uint32_t f = 0u; f < warmupFrames + kLumenTimed; ++f) {
+                const bool readback = (f + 1u == warmupFrames + kLumenTimed);
+                if (!preview.render(lumenSample.graph, kWidth, kHeight, "FinalBlit.color", readback)) {
+                    spdlog::error("[FurVsLssPt] {}_{} failed: {}", cfg.id, rm.id, preview.lastLog());
+                    return 1;
+                }
+                std::vector<RenderGraphExecutionStats> stats;
+                if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) &&
+                    !stats.empty() && f >= warmupFrames) {
+                    const auto& st = stats.back();
+                    totalV.push_back(st.gpuMilliseconds);
+                    for (const auto& n : st.nodes) {
+                        if (n.name == "Fiber") {
+                            fiberV.push_back(n.gpuMilliseconds);
+                            for (const auto& s : n.sections) {
+                                if (s.name == "StrandLightingActive") { activeV.push_back(s.gpuMilliseconds); }
+                                else if (s.name == "StrandOpticalContextBake") { optBakeV.push_back(s.gpuMilliseconds); }
+                            }
+                        } else if (n.name == "SurfaceCache") { surfCacheV.push_back(n.gpuMilliseconds); }
+                        else if (n.name == "Radiosity") { radiosityV.push_back(n.gpuMilliseconds); }
+                        else if (n.name == "RadianceCache") { rcV.push_back(n.gpuMilliseconds); }
+                        else if (n.name == "TranslucencyVolume") { tvV.push_back(n.gpuMilliseconds); }
+                        else if (n.name == "Gather") { gatherV.push_back(n.gpuMilliseconds); }
+                        else if (n.name == "Temporal") { temporalV.push_back(n.gpuMilliseconds); }
+                        else if (n.name == "Shadows") { shadowsV.push_back(n.gpuMilliseconds); }
+                    }
+                }
+            }
+            lumenWarmedUp = true;
+            allRtPixels[cfg.id][rm.id] = preview.pixels();
+            writeRgba8Ppm(outDir / (std::string("tabby_") + cfg.id + "_" + rm.id + ".ppm"),
+                          allRtPixels[cfg.id][rm.id], kWidth, kHeight);
+            allRtTimings[cfg.id][rm.id] = {
+                {"totalMs", medianOf(totalV)},
+                {"fiberMs", medianOf(fiberV)},
+                {"strandLightingActiveMs", medianOf(activeV)},
+                {"opticalContextBakeMs", medianOf(optBakeV)},
+                {"surfaceCacheMs", medianOf(surfCacheV)},
+                {"radiosityMs", medianOf(radiosityV)},
+                {"radianceCacheMs", medianOf(rcV)},
+                {"translucencyVolumeMs", medianOf(tvV)},
+                {"gatherMs", medianOf(gatherV)},
+                {"temporalMs", medianOf(temporalV)},
+                {"shadowsMs", medianOf(shadowsV)},
             };
         }
     }
@@ -2855,6 +2960,10 @@ int main(int argc, char** argv)
         }
         if (argument == "--fur-tabby") {
             sampleId = kOrangeTabbyNeuralSampleId;
+            continue;
+        }
+        if (argument == "--fur-tabby-lumen") {
+            sampleId = kOrangeTabbyNeuralLumenSampleId;
             continue;
         }
         if (argument == "--scene") {
