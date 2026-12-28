@@ -7,6 +7,7 @@
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
 
 #include <spdlog/spdlog.h>
+#include "Runtime/Render/GAPI/Vulkan/VulkanDeviceExtensions.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanDLSSNR.h"
 #include "Runtime/Render/RenderGraph/RenderGraphAccessPlan.h"
 
@@ -20,6 +21,12 @@ class DLSSNRPass final : public UnsafePass {
 public:
     bool supportsFrameOverlap() const override { return !properties().value("enabled", true); }
     bool supportsAsyncQueue() const override { return false; }
+    bool requiresExternalFeatureMemoryReserve(const Device& device) const override
+    {
+        return !isPassThrough() &&
+            vulkan::dlssNrSdkAvailable() &&
+            vulkan::deviceCapabilities(device).streamline;
+    }
 
     RenderPassReflection reflect(const RenderGraphCompileContext& context) const override
     {

@@ -174,17 +174,41 @@ Result<> RenderGraphExecutor::compile(
     impl_->peakManagedVramBytes = 0;
     impl_->graphHistoryResources.reset();
 
+    const auto releaseCompiledState = [&](bool collectStreams) {
+        impl_->executionList.clear();
+        impl_->textureMemory = {};
+        impl_->bufferMemory = {};
+        impl_->resources.clear();
+        impl_->inputAliases.clear();
+        impl_->outputAliases.clear();
+        impl_->unusedPassFields.clear();
+        impl_->consumedOutputs.clear();
+        impl_->resourceRegistry.reset();
+        impl_->bindlessLeases.clear();
+        impl_->graphHistoryResources.reset();
+        impl_->isCompiled = false;
+        if (collectStreams) {
+            if (auto* streamer = impl_->streamerSubsystem(); streamer != nullptr) {
+                streamer->collectReleasedStreams();
+            }
+        }
+    };
+
     impl_->firstFeatureReservations.clear();
+    if (!impl_->isCompiled &&
+        (!impl_->executionList.empty() || !impl_->resources.empty())) {
+        releaseCompiledState(true);
+    }
     device.logMemoryBudget("graph load / previous work complete");
     MemoryBudgetReservation graphReservation;
     std::unordered_map<std::string, MemoryBudgetReservation> featureReservations;
     const auto budgetPolicy = device.memoryBudget().policy;
     Result<> budgetResult = device.reserveMemoryBudget(budgetPolicy.graphReserveBytes).transform([&](auto rhiValue) { graphReservation = std::move(rhiValue); });
     for (const auto& passName : activeGraph.executionOrder) {
-        const auto* node = graph.findNode(passName);
-        if (budgetResult && node && mergeRenderGraphProperties(node->properties, node->runtimeProperties).value("enabled", true) &&
-                (node->type == "StreamlineDLSSSRPass" || node->type == "StreamlineDLSSRRPass" || node->type == "DLSSNRPass")) {
-            budgetResult = device.reserveMemoryBudget(budgetPolicy.externalFeatureReserveBytes).transform([&](auto rhiValue) { featureReservations[node->name] = std::move(rhiValue); });
+        const auto passIter = schedulingPasses.find(passName);
+        if (budgetResult && passIter != schedulingPasses.end() && passIter->second != nullptr &&
+                passIter->second->requiresExternalFeatureMemoryReserve(device)) {
+            budgetResult = device.reserveMemoryBudget(budgetPolicy.externalFeatureReserveBytes).transform([&](auto rhiValue) { featureReservations[passName] = std::move(rhiValue); });
         }
     }
     if (!budgetResult) {
@@ -419,18 +443,18 @@ Result<> RenderGraphExecutor::compile(
         return {};
     }
 
-    impl_->executionList.clear();
-    impl_->textureMemory = {};
-    impl_->bufferMemory = {};
-    impl_->resources.clear();
-    impl_->inputAliases.clear();
-    impl_->outputAliases.clear();
-    impl_->unusedPassFields.clear();
-    impl_->consumedOutputs.clear();
-    impl_->resourceRegistry.reset();
-    impl_->bindlessLeases.clear();
-    impl_->isCompiled = false;
+    releaseCompiledState(false);
     device.logMemoryBudget("graph load / previous graph resources released");
+    struct FailedCompileCleanup {
+        const decltype(releaseCompiledState)& release;
+        bool committed = false;
+        ~FailedCompileCleanup()
+        {
+            if (!committed) {
+                release(true);
+            }
+        }
+    } failedCompileCleanup{releaseCompiledState};
 
     for (const std::string& passName : activeGraph.executionOrder) {
         const RenderGraphNode* node = graph.findNode(passName);
@@ -594,6 +618,7 @@ Result<> RenderGraphExecutor::compile(
     impl_->isCompiled = true;
     ++impl_->compileGeneration;
     impl_->firstFeatureReservations = std::move(featureReservations);
+    failedCompileCleanup.committed = true;
     device.logMemoryBudget("graph compiled / external feature pending");
     log = "RenderGraph compiled";
     impl_->publishDebugGraph(graph);

@@ -54,6 +54,14 @@ class StreamlineDLSSPass final : public UnsafePass {
 public:
     // SDK work and graph history are ordered by the graph's GPU completion chain.
     bool supportsFrameOverlap() const override { return variant_ == DLSSVariant::SuperResolution; }
+    bool requiresExternalFeatureMemoryReserve(const Device& device) const override
+    {
+        if (!boolProperty(&properties(), "enabled", true)) { return false; }
+        const bool supported = variant_ == DLSSVariant::RayReconstruction
+            ? vulkan::deviceCapabilities(device).streamlineDlssRr
+            : vulkan::deviceCapabilities(device).streamlineDlssSr;
+        return supported && modeForDevice(properties(), &device) != vulkan::StreamlineDLSSRRMode::Off;
+    }
 
     std::optional<RenderGraphExternalDomainContract> externalDomainContract() const override
     {

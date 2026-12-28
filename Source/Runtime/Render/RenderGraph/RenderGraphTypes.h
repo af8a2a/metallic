@@ -912,6 +912,9 @@ public:
     virtual bool supportsFrameOverlap() const { return false; }
     // External recording does not always add the graph's inter-frame GPU waits.
     virtual bool supportsExternalFrameOverlap() const { return supportsFrameOverlap(); }
+    // Opt in when this pass will activate an external native SDK (such as DLSS)
+    // that allocates VRAM outside metallic::render::Device accounting.
+    virtual bool requiresExternalFeatureMemoryReserve(const Device&) const { return false; }
     // Opt in only when GPU dependencies are reflected graph resources and any
     // private resources support the selected queue family. Other passes execute
     // on graphics and form an ordering boundary for independent graph branches.

@@ -59,29 +59,47 @@ Result<> VisibilityHybridRasterizer::initialize(Device& device, uint32_t width, 
     if (!result) { return result; }
     const uint64_t sizes[] = {32ull + push_.capacity * 64ull, uint64_t(width) * height * 8, 12};
     const uint32_t strides[] = {16, 8, 4};
+    const char* bufferNames[] = {"queue", "pixel", "arguments"};
     for (size_t i = 0; i < buffers_.size(); ++i) {
         result = device.createBuffer({.size = sizes[i], .structureStride = strides[i],
             .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource |
                 (i == 2 ? BufferUsageBits::Indirect : BufferUsageBits::None),
             .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute}).transform([&](auto rhiValue) { buffers_[i] = std::move(rhiValue); });
-        if (!result) { return result; }
+        if (!result) {
+            log += std::string("createBuffer(VisibilityHybridRasterizer ") + bufferNames[i] + " " +
+                std::to_string(sizes[i]) + " bytes) failed: " + resultToString(result) + "\n";
+            return result;
+        }
         result = registry_->storageBuffer(*buffers_[i]).transform([&](auto lease) { resources_[i] = std::move(lease); });
-        if (!result) { return result; }
+        if (!result) {
+            log += std::string("register(VisibilityHybridRasterizer ") + bufferNames[i] + ") failed: " +
+                resultToString(result) + "\n";
+            return result;
+        }
         const auto& handle = resources_[i];
         if (i == 0) { push_.queueBuffer = handle.shaderIndex(); }
         if (i == 1) { push_.pixelBuffer = handle.shaderIndex(); }
         if (i == 2) { push_.argumentsBuffer = handle.shaderIndex(); }
     }
     const uint64_t clusterSizes[] = {64ull + uint64_t(clusterCapacity) * 9u * 4u + ((clusterCapacity + 127u) / 128u) * 5ull * 4u, kClusterArgumentsBytes};
+    const char* clusterNames[] = {"cluster", "clusterArguments"};
     for (size_t i = 0; i < 2; ++i) {
         auto& buffer = i == 0 ? clusterBuffer_ : clusterArguments_;
         result = device.createBuffer({.size = clusterSizes[i], .structureStride = 4,
             .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource |
                 (i == 1 ? BufferUsageBits::Indirect : BufferUsageBits::None),
             .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute}).transform([&](auto rhiValue) { buffer = std::move(rhiValue); });
-        if (!result) { return result; }
+        if (!result) {
+            log += std::string("createBuffer(VisibilityHybridRasterizer ") + clusterNames[i] + " " +
+                std::to_string(clusterSizes[i]) + " bytes) failed: " + resultToString(result) + "\n";
+            return result;
+        }
         result = registry_->storageBuffer(*buffer).transform([&](auto lease) { resources_[i + 3] = std::move(lease); });
-        if (!result) { return result; }
+        if (!result) {
+            log += std::string("register(VisibilityHybridRasterizer ") + clusterNames[i] + ") failed: " +
+                resultToString(result) + "\n";
+            return result;
+        }
         const auto& handle = resources_[i + 3];
         if (i == 0) { push_.clusterBuffer = handle.shaderIndex(); } else { push_.clusterArgumentsBuffer = handle.shaderIndex(); }
     }
@@ -92,10 +110,16 @@ Result<> VisibilityHybridRasterizer::initialize(Device& device, uint32_t width, 
     // Classification, stable bins, and active-group count/scatter dispatches.
     result = device.createBuffer({.size = kWorkloadBufferBytes, .structureStride = 8,
         .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource}).transform([&](auto rhiValue) { workloadBuffer_ = std::move(rhiValue); });
-    if (!result) { return result; }
+    if (!result) {
+        log += std::string("createBuffer(VisibilityHybridRasterizer workload) failed: ") + resultToString(result) + "\n";
+        return result;
+    }
     result = device.createBuffer({.size = 60, .structureStride = 4,
         .usage = BufferUsageBits::Storage | BufferUsageBits::Indirect | BufferUsageBits::TransferSource}).transform([&](auto rhiValue) { candidateArguments_ = std::move(rhiValue); });
-    if (!result) { return result; }
+    if (!result) {
+        log += std::string("createBuffer(VisibilityHybridRasterizer candidateArguments) failed: ") + resultToString(result) + "\n";
+        return result;
+    }
     std::array<ShaderCompileResult, 9> compiledShaders;
     if (ScopedPreparedHotReloadShaders::current() == nullptr) {
         std::array<SlangShaderDesc, 9> descs{};
