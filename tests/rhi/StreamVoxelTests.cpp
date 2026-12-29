@@ -278,7 +278,7 @@ public:
         static_assert(sizeof(StreamVoxelInstance) == 144);
         static_assert(sizeof(StreamVoxelVisibleBrick) == 16);
         static_assert(sizeof(StreamVoxelRasterStats) == 32);
-        static_assert(sizeof(StreamVoxelRasterPush) == 112);
+        static_assert(sizeof(StreamVoxelRasterPush) == 116);
 
         // Verify octahedral normal round-trip across cardinal & diagonal directions.
         const std::array<std::array<float, 3>, 10> testNormals{{

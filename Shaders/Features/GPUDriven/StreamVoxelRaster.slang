@@ -248,6 +248,10 @@ void streamVoxelResetFinalizeMain()
     if (gPush.phase == 3u) {
         StreamVoxelRasterStats zeroed = {};
         stats[0] = zeroed;
+        if (gPush.proxyStatsBuffer != 0xffffffffu) {
+            let proxyStats = resolveUniform(ResourceHandle<RWStructuredBuffer<StreamVoxelRasterStats>>(gPush.proxyStatsBuffer));
+            proxyStats[0] = zeroed;
+        }
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirectDynCullOffset, 0u);
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirect1x1PerspOffset, 0u);
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti0PerspOffset, 0u);
@@ -271,7 +275,9 @@ void streamVoxelResetFinalizeMain()
     }
 
     if (gPush.phase == 0u) {
-        uint proxies = stats[0].assemblyVoxelProxies;
+        uint proxies = (gPush.proxyStatsBuffer != 0xffffffffu)
+            ? resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelRasterStats>>(gPush.proxyStatsBuffer))[0].assemblyVoxelProxies
+            : stats[0].assemblyVoxelProxies;
         StreamVoxelRasterStats cleared = {};
         cleared.assemblyVoxelProxies = proxies;
         stats[0] = cleared;
@@ -350,7 +356,10 @@ void streamVoxelCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Group
         let instances = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelInstance>>(gPush.instancesBuffer));
         inst = instances[instIdx];
     } else {
-        uint dynamicCount = min(stats[0].assemblyVoxelProxies, gPush.dynamicInstanceCapacity);
+        uint rawProxies = (gPush.proxyStatsBuffer != 0xffffffffu)
+            ? resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelRasterStats>>(gPush.proxyStatsBuffer))[0].assemblyVoxelProxies
+            : stats[0].assemblyVoxelProxies;
+        uint dynamicCount = min(rawProxies, gPush.dynamicInstanceCapacity);
         if (instIdx >= dynamicCount || gPush.dynamicInstancesBuffer == 0xffffffffu) {
             return;
         }

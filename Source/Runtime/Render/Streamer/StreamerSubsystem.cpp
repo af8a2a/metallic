@@ -713,6 +713,10 @@ Result<> StreamerSubsystem::recordSceneTraversal(PreparedSceneResources& prepare
     const bool profilePrepare = context.properties().value("benchmarkPrepareProfile", false);
     MeshletStreamFrameDesc resolvedView = view;
     resolvedView.allowTemporalCutReuse = context.properties().value("allowTemporalCutReuse", true);
+    if (context.output("accelerationStructure") != nullptr) {
+        resolvedView.includeVoxelRayTracingInTlas =
+            context.accelerationStructureNeedsProceduralPrimitives("accelerationStructure");
+    }
     const auto result = prepared.geometry->cmdPreTraversal(context.commandBuffer(), resolvedView,
         [&](std::string_view point) {
             if (point == "BeforeStreamUpdates") { phaseProfile.next("Page updates"); }

@@ -953,6 +953,18 @@ bool RenderGraphExecutionContext::isOutputPassThrough(std::string_view fieldName
     return iter != bindings_.end() && iter->passThrough;
 }
 
+bool RenderGraphExecutionContext::accelerationStructureNeedsProceduralPrimitives(std::string_view fieldName) const
+{
+    const auto iter = std::find_if(
+        bindings_.begin(),
+        bindings_.end(),
+        [fieldName](const Binding& binding) {
+            return binding.visibility == RenderGraphFieldVisibility::Output &&
+                binding.fieldName == fieldName;
+        });
+    return iter == bindings_.end() || iter->outputNeedsProceduralPrimitives;
+}
+
 TextureHandle RenderGraphExecutionContext::texture(std::string_view fieldName) const
 {
     RenderGraphResource* found = resource(fieldName);

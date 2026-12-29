@@ -158,7 +158,7 @@ METALLIC_STREAM_VOXEL_PUBLIC struct StreamVoxelRasterStats
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved1;
 };
 
-// 112 B push-constant packet for StreamVoxelRaster.slang (fits within 128 B limit).
+// 116 B push-constant packet for StreamVoxelRaster.slang (fits within 128 B limit).
 METALLIC_STREAM_VOXEL_PUBLIC struct StreamVoxelRasterPush
 {
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t clustersBuffer;
@@ -189,6 +189,7 @@ METALLIC_STREAM_VOXEL_PUBLIC struct StreamVoxelRasterPush
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t bin1x1Capacity;          // Capacity of bin1x1Buffer
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t binMultiCapacity;        // Capacity of binMultiBuffer
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t coverageBuffer;          // Optional packed u8 coverage sidecar (4 voxels/uint32, UINT32_MAX falls back to attributesBuffer)
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t proxyStatsBuffer;        // Dedicated read-only Assembly proxy count buffer (disjoint from statsBuffer for Async TLAS overlap; UINT32_MAX falls back to statsBuffer)
 };
 
 // 48 B VSM shadow work quad for one (VoxelInstance, 4x4x4 Brick, VSM Physical Page).
@@ -304,7 +305,7 @@ static_assert(sizeof(StreamVoxelVisibleInstance) == 64);
 static_assert(sizeof(StreamVoxelBin1x1Item) == 16);
 static_assert(sizeof(StreamVoxelBinMultiItem) == 16);
 static_assert(sizeof(StreamVoxelRasterStats) == 32);
-static_assert(sizeof(StreamVoxelRasterPush) == 112);
+static_assert(sizeof(StreamVoxelRasterPush) == 116);
 static_assert(sizeof(StreamVoxelVSMQuad) == 48);
 static_assert(sizeof(StreamVoxelVSMShadowPush) == 112);
 static_assert(sizeof(StreamVoxelRayGeometry) == 80);

@@ -3686,21 +3686,90 @@ private:
             return {};
         };
 
+        const auto runVoxelRaster = [&](CommandBuffer& cmds) -> Result<> {
+            if (phase != GPUSceneCullPhase::Early || !hybridRasterEnabled() ||
+                !streamRuntime_->streamVoxelView().hasDefinitions()) {
+                return {};
+            }
+            auto voxelProfile = context.profileScope(cmds, "Nanite Voxel DDA raster");
+            const BufferBarrierDesc swToVoxel{
+                .buffer = &hybridRasterizer_->pixelBuffer(),
+                .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite},
+            };
+            if (auto r = cmds.synchronize({.buffers = {&swToVoxel, 1}}); !r) { return r; }
+            // Use previous frame's completed Late HZB (which includes both triangles AND front-layer voxels)
+            // so Early Voxel DDA culls occluded back-layer trees/bricks AND populates Early HZB cleanly.
+            Buffer* prevHzb = hzbValid_ ? hzbBuffers_[(frameIndex_ ^ 1u) & 1u] : nullptr;
+            const uint32_t prevHzbMips = prevHzb != nullptr ? hzbMipCount_ : 0u;
+            return streamRuntime_->cmdRasterizeVoxels(
+                cmds,
+                hybridRasterizer_->pixelBuffer(),
+                context.viewConstantsBuffer(),
+                frameWidth_,
+                frameHeight_,
+                prevHzb,
+                prevHzbMips);
+        };
+        const auto recordSinglePassMergeHw = [&](CommandBuffer& gfxCommands) -> Result<> {
+            const RenderingAttachmentDesc dontCareVis{
+                .view = &visibility,
+                .layout = TextureLayout::ColorAttachment,
+                .loadOp = LoadOp::DontCare,
+                .storeOp = StoreOp::Store,
+            };
+            const RenderingAttachmentDesc dontCareDepth{
+                .view = &depth,
+                .layout = TextureLayout::DepthStencilAttachment,
+                .loadOp = LoadOp::DontCare,
+                .storeOp = StoreOp::Store,
+            };
+            {
+                auto mergeProfile = context.profileScope(gfxCommands, "Raster merge");
+                if (auto r = hybridRasterizer_->prepareUnconditionalResolve(gfxCommands); !r) { return r; }
+                if (auto rendering = gfxCommands.beginRendering(RenderingDesc{
+                    .renderArea = renderArea,
+                    .colorAttachments = {&dontCareVis, 1u},
+                    .depthStencilAttachment = &dontCareDepth,
+                }); !rendering) { return rendering; }
+                if (auto r = gfxCommands.setViewport(Viewport{
+                    .x = 0.0f,
+                    .y = 0.0f,
+                    .width = static_cast<float>(frameWidth_),
+                    .height = static_cast<float>(frameHeight_),
+                    .minDepth = 0.0f,
+                    .maxDepth = 1.0f,
+                }); !r) { return r; }
+                gfxCommands.setScissor(renderArea);
+                if (auto r = hybridRasterizer_->drawUnconditionalResolve(gfxCommands); !r) { return r; }
+            }
+            {
+                auto hwProfile = context.profileScope(gfxCommands, "Hardware raster");
+                gfxCommands.beginDebugLabel({.name = "Hybrid raster: stream hardware clusters"});
+                if (auto r = gfxCommands.bindBindlessHeap(*streamRuntime_->bindlessHeap()); !r) { return r; }
+                if (auto r = recordHardwareDraws(gfxCommands); !r) { return r; }
+                gfxCommands.endDebugLabel();
+                gfxCommands.endRendering();
+            }
+            return {};
+        };
+
         Result<> rasterResult;
-        const bool overlapTlasEarlySw = overlapTlas && prebin && !async;
-        if (overlapTlasEarlySw) {
-            // Overlap Async TLAS build (which only reads Assembly expand's finished
-            // dynamicInstances & voxelStats.assemblyVoxelProxies) against Early
-            // Candidates + Cluster cull + SW raster (~1.0-2.3 ms), joining cleanly
-            // before Nanite Voxel DDA raster resets voxelStats in phase=0.
+        const bool overlapTlasEarlyAll = overlapTlas && prebin && !async && singlePassMergeHw;
+        if (overlapTlasEarlyAll) {
+            // Overlap Async TLAS build (which only reads read-only dynamicInstances &
+            // disjoint proxyStatsBuffer, never statsBuffer) across ALL Early graphics work:
+            // Candidates + Cluster cull + SW raster + Nanite Voxel DDA + Raster merge + HW raster.
             rasterResult = context.parallelCompute(
                 [&](CommandBuffer& buildCommands) {
                     auto profile = context.profileScope(buildCommands, "Async TLAS build");
                     return streamRuntime_->cmdBuildTopLevelAccelerationStructure(buildCommands);
                 },
                 [&](CommandBuffer& gfxCommands) -> Result<> {
-                    if (auto prepResult = runPrebin(gfxCommands); !prepResult) { return prepResult; }
-                    return software(gfxCommands);
+                    if (auto r = runPrebin(gfxCommands); !r) { return r; }
+                    if (auto r = software(gfxCommands); !r) { return r; }
+                    if (auto r = runVoxelRaster(gfxCommands); !r) { return r; }
+                    return recordSinglePassMergeHw(gfxCommands);
                 });
         } else {
             if (prebin) {
@@ -3717,97 +3786,29 @@ private:
                     rasterResult = hardware(commandBuffer);
                 }
             }
+            if (rasterResult && !forceHardware) {
+                CommandBuffer& postCommands = context.commandBuffer();
+                if (auto r = runVoxelRaster(postCommands); !r) { return r; }
+                if (singlePassMergeHw) {
+                    if (overlapTlas) {
+                        rasterResult = context.parallelCompute(
+                            [&](CommandBuffer& buildCommands) {
+                                auto profile = context.profileScope(buildCommands, "Async TLAS build");
+                                return streamRuntime_->cmdBuildTopLevelAccelerationStructure(buildCommands);
+                            },
+                            recordSinglePassMergeHw);
+                    } else {
+                        rasterResult = recordSinglePassMergeHw(postCommands);
+                    }
+                } else {
+                    auto mergeProfile = context.profileScope(postCommands, "Raster merge");
+                    context.debugCheckpoint(phase == GPUSceneCullPhase::Early ? "AfterStreamEarlyRaster" : "AfterStreamLateRaster");
+                    rasterResult = hybridRasterEnabled() ? hybridRasterizer_->resolve(postCommands, visibilityTexture, visibility, depthTexture, depth, prebin) : Result<>{};
+                    context.debugCheckpoint(phase == GPUSceneCullPhase::Early ? "AfterStreamEarlyResolve" : "AfterStreamLateResolve");
+                }
+            }
         }
         if (!rasterResult) { return rasterResult; }
-        if (!forceHardware) {
-            CommandBuffer& postCommands = context.commandBuffer();
-            if (phase == GPUSceneCullPhase::Early && hybridRasterEnabled() &&
-                streamRuntime_->streamVoxelView().hasDefinitions()) {
-                auto voxelProfile = context.profileScope(postCommands, "Nanite Voxel DDA raster");
-                const BufferBarrierDesc swToVoxel{
-                    .buffer = &hybridRasterizer_->pixelBuffer(),
-                    .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
-                    .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite},
-                };
-                if (auto r = postCommands.synchronize({.buffers = {&swToVoxel, 1}}); !r) { return r; }
-                // Use previous frame's completed Late HZB (which includes both triangles AND front-layer voxels)
-                // so Early Voxel DDA culls occluded back-layer trees/bricks AND populates Early HZB cleanly.
-                Buffer* prevHzb = hzbValid_ ? hzbBuffers_[(frameIndex_ ^ 1u) & 1u] : nullptr;
-                const uint32_t prevHzbMips = prevHzb != nullptr ? hzbMipCount_ : 0u;
-                if (auto r = streamRuntime_->cmdRasterizeVoxels(
-                        postCommands,
-                        hybridRasterizer_->pixelBuffer(),
-                        context.viewConstantsBuffer(),
-                        frameWidth_,
-                        frameHeight_,
-                        prevHzb,
-                        prevHzbMips); !r) {
-                    return r;
-                }
-            }
-            if (singlePassMergeHw) {
-                const auto recordSinglePassMergeHw = [&](CommandBuffer& gfxCommands) -> Result<> {
-                    const RenderingAttachmentDesc dontCareVis{
-                        .view = &visibility,
-                        .layout = TextureLayout::ColorAttachment,
-                        .loadOp = LoadOp::DontCare,
-                        .storeOp = StoreOp::Store,
-                    };
-                    const RenderingAttachmentDesc dontCareDepth{
-                        .view = &depth,
-                        .layout = TextureLayout::DepthStencilAttachment,
-                        .loadOp = LoadOp::DontCare,
-                        .storeOp = StoreOp::Store,
-                    };
-                    {
-                        auto mergeProfile = context.profileScope(gfxCommands, "Raster merge");
-                        if (auto r = hybridRasterizer_->prepareUnconditionalResolve(gfxCommands); !r) { return r; }
-                        if (auto rendering = gfxCommands.beginRendering(RenderingDesc{
-                            .renderArea = renderArea,
-                            .colorAttachments = {&dontCareVis, 1u},
-                            .depthStencilAttachment = &dontCareDepth,
-                        }); !rendering) { return rendering; }
-                        if (auto r = gfxCommands.setViewport(Viewport{
-                            .x = 0.0f,
-                            .y = 0.0f,
-                            .width = static_cast<float>(frameWidth_),
-                            .height = static_cast<float>(frameHeight_),
-                            .minDepth = 0.0f,
-                            .maxDepth = 1.0f,
-                        }); !r) { return r; }
-                        gfxCommands.setScissor(renderArea);
-                        if (auto r = hybridRasterizer_->drawUnconditionalResolve(gfxCommands); !r) { return r; }
-                    }
-                    {
-                        auto hwProfile = context.profileScope(gfxCommands, "Hardware raster");
-                        gfxCommands.beginDebugLabel({.name = "Hybrid raster: stream hardware clusters"});
-                        if (auto r = gfxCommands.bindBindlessHeap(*streamRuntime_->bindlessHeap()); !r) { return r; }
-                        if (auto r = recordHardwareDraws(gfxCommands); !r) { return r; }
-                        gfxCommands.endDebugLabel();
-                        gfxCommands.endRendering();
-                    }
-                    return {};
-                };
-                if (overlapTlas && !overlapTlasEarlySw) {
-                    // Fallback: overlap Async TLAS build against ROP/mesh-shader Merge + HW raster.
-                    result = context.parallelCompute(
-                        [&](CommandBuffer& buildCommands) {
-                            auto profile = context.profileScope(buildCommands, "Async TLAS build");
-                            return streamRuntime_->cmdBuildTopLevelAccelerationStructure(buildCommands);
-                        },
-                        recordSinglePassMergeHw);
-                    if (!result) { return result; }
-                } else {
-                    if (auto r = recordSinglePassMergeHw(postCommands); !r) { return r; }
-                }
-            } else {
-                auto mergeProfile = context.profileScope(postCommands, "Raster merge");
-                context.debugCheckpoint(phase == GPUSceneCullPhase::Early ? "AfterStreamEarlyRaster" : "AfterStreamLateRaster");
-                result = hybridRasterEnabled() ? hybridRasterizer_->resolve(postCommands, visibilityTexture, visibility, depthTexture, depth, prebin) : Result<>{};
-                context.debugCheckpoint(phase == GPUSceneCullPhase::Early ? "AfterStreamEarlyResolve" : "AfterStreamLateResolve");
-                if (!result) { return result; }
-            }
-        }
         if (oitAlphaBlendEnabled() && streamOitPipeline_ != nullptr && streamOitHeadHandle_.valid() && streamOitNodesHandle_.valid()) {
             CommandBuffer& oitCommands = context.commandBuffer();
             auto oitProfile = context.profileScope(oitCommands, phase == GPUSceneCullPhase::Early ? "OIT early" : "OIT late");

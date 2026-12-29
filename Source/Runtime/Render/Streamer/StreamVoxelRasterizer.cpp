@@ -104,6 +104,7 @@ struct StreamVoxelRasterizer::Impl {
     std::unique_ptr<Buffer> visibleBricks;
     std::unique_ptr<Buffer> dynamicInstances;
     std::unique_ptr<Buffer> stats;
+    std::unique_ptr<Buffer> proxyStats;
     std::unique_ptr<Buffer> indirectArgs;
     std::unique_ptr<Buffer> visibleInstances;
     std::unique_ptr<Buffer> bin1x1;
@@ -112,6 +113,7 @@ struct StreamVoxelRasterizer::Impl {
     ResourceLease visibleBricksLease;
     ResourceLease dynamicInstancesLease;
     ResourceLease statsLease;
+    ResourceLease proxyStatsLease;
     ResourceLease indirectArgsLease;
     ResourceLease visibleInstancesLease;
     ResourceLease bin1x1Lease;
@@ -176,6 +178,13 @@ Result<> StreamVoxelRasterizer::initialize(
         .memoryLocation = MemoryLocation::Device,
         .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
     });
+    auto proxyStatsBuf = device.createBuffer({
+        .size = sizeof(StreamVoxelRasterStats),
+        .structureStride = sizeof(StreamVoxelRasterStats),
+        .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource | BufferUsageBits::ShaderDeviceAddress,
+        .memoryLocation = MemoryLocation::Device,
+        .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
+    });
     auto indirectBuf = device.createBuffer({
         .size = static_cast<uint64_t>(kVoxelIndirectBufferWords) * sizeof(uint32_t),
         .structureStride = sizeof(uint32_t),
@@ -204,11 +213,12 @@ Result<> StreamVoxelRasterizer::initialize(
         .memoryLocation = MemoryLocation::Device,
         .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
     });
-    if (!vbBuf || !dynBuf || !statsBuf || !indirectBuf || !visInstBuf || !bin1x1Buf || !binMultiBuf) {
+    if (!vbBuf || !dynBuf || !statsBuf || !proxyStatsBuf || !indirectBuf || !visInstBuf || !bin1x1Buf || !binMultiBuf) {
         log = "StreamVoxelRasterizer: failed to allocate device buffers";
         if (!vbBuf) { return makeError(vbBuf.error()); }
         if (!dynBuf) { return makeError(dynBuf.error()); }
         if (!statsBuf) { return makeError(statsBuf.error()); }
+        if (!proxyStatsBuf) { return makeError(proxyStatsBuf.error()); }
         if (!indirectBuf) { return makeError(indirectBuf.error()); }
         if (!visInstBuf) { return makeError(visInstBuf.error()); }
         if (!bin1x1Buf) { return makeError(bin1x1Buf.error()); }
@@ -217,6 +227,7 @@ Result<> StreamVoxelRasterizer::initialize(
     p.visibleBricks = std::move(*vbBuf);
     p.dynamicInstances = std::move(*dynBuf);
     p.stats = std::move(*statsBuf);
+    p.proxyStats = std::move(*proxyStatsBuf);
     p.indirectArgs = std::move(*indirectBuf);
     p.visibleInstances = std::move(*visInstBuf);
     p.bin1x1 = std::move(*bin1x1Buf);
@@ -225,16 +236,18 @@ Result<> StreamVoxelRasterizer::initialize(
     auto vbLease = p.registry->storageBuffer(*p.visibleBricks);
     auto dynLease = p.registry->storageBuffer(*p.dynamicInstances);
     auto statsLease = p.registry->storageBuffer(*p.stats);
+    auto proxyStatsLease = p.registry->storageBuffer(*p.proxyStats);
     auto indirectLease = p.registry->storageBuffer(*p.indirectArgs);
     auto visInstLease = p.registry->storageBuffer(*p.visibleInstances);
     auto bin1x1Lease = p.registry->storageBuffer(*p.bin1x1);
     auto binMultiLease = p.registry->storageBuffer(*p.binMulti);
-    if (!vbLease || !dynLease || !statsLease || !indirectLease ||
+    if (!vbLease || !dynLease || !statsLease || !proxyStatsLease || !indirectLease ||
         !visInstLease || !bin1x1Lease || !binMultiLease) {
         log = "StreamVoxelRasterizer: failed to register storage buffer leases";
         if (!vbLease) { return makeError(vbLease.error()); }
         if (!dynLease) { return makeError(dynLease.error()); }
         if (!statsLease) { return makeError(statsLease.error()); }
+        if (!proxyStatsLease) { return makeError(proxyStatsLease.error()); }
         if (!indirectLease) { return makeError(indirectLease.error()); }
         if (!visInstLease) { return makeError(visInstLease.error()); }
         if (!bin1x1Lease) { return makeError(bin1x1Lease.error()); }
@@ -243,6 +256,7 @@ Result<> StreamVoxelRasterizer::initialize(
     p.visibleBricksLease = std::move(*vbLease);
     p.dynamicInstancesLease = std::move(*dynLease);
     p.statsLease = std::move(*statsLease);
+    p.proxyStatsLease = std::move(*proxyStatsLease);
     p.indirectArgsLease = std::move(*indirectLease);
     p.visibleInstancesLease = std::move(*visInstLease);
     p.bin1x1Lease = std::move(*bin1x1Lease);
@@ -281,13 +295,14 @@ Result<> StreamVoxelRasterizer::recordResetAssemblyProxies(CommandBuffer& comman
 {
     auto& p = *impl_;
     if (p.resetFinalizePipeline == nullptr || p.registry == nullptr) { return {}; }
-    std::vector<ResourceLease> leases{p.statsLease, p.indirectArgsLease};
+    std::vector<ResourceLease> leases{p.statsLease, p.proxyStatsLease, p.indirectArgsLease};
     if (auto r = p.registry->bind(commands, leases); !r) {
         log = "StreamVoxelRasterizer: failed to bind leases for reset";
         return r;
     }
     StreamVoxelRasterPush push{};
     push.statsBuffer = p.statsLease.shaderIndex();
+    push.proxyStatsBuffer = p.proxyStatsLease.shaderIndex();
     push.indirectArgsBuffer = p.indirectArgsLease.shaderIndex();
     push.phase = 3u;
     if (auto r = commands.bindExecution(p.resetFinalizePipeline->execution(), &push, sizeof(push)); !r) { return r; }
@@ -312,7 +327,7 @@ Result<> StreamVoxelRasterizer::recordRasterize(
     }
 
     std::vector<ResourceLease> leases{
-        p.visibleBricksLease, p.dynamicInstancesLease, p.statsLease,
+        p.visibleBricksLease, p.dynamicInstancesLease, p.statsLease, p.proxyStatsLease,
         p.indirectArgsLease, p.visibleInstancesLease, p.bin1x1Lease, p.binMultiLease};
     auto bindBuf = [&](Buffer* buf, uint32_t& outHandle) -> Result<> {
         if (buf == nullptr) { outHandle = UINT32_MAX; return {}; }
@@ -335,6 +350,7 @@ Result<> StreamVoxelRasterizer::recordRasterize(
     push.dynamicInstancesBuffer = p.dynamicInstancesLease.shaderIndex();
     push.visibleBricksBuffer = p.visibleBricksLease.shaderIndex();
     push.statsBuffer = p.statsLease.shaderIndex();
+    push.proxyStatsBuffer = p.proxyStatsLease.shaderIndex();
     push.indirectArgsBuffer = p.indirectArgsLease.shaderIndex();
     push.visibleInstancesBuffer = p.visibleInstancesLease.shaderIndex();
     push.bin1x1Buffer = p.bin1x1Lease.shaderIndex();
@@ -355,7 +371,7 @@ Result<> StreamVoxelRasterizer::recordRasterize(
     auto* frameCtx = RenderFrameContext::from(commands);
     for (Buffer* buf : {inputs.voxel.clusters, inputs.voxel.bricks, inputs.voxel.attributes,
             inputs.voxel.coverage, inputs.voxel.instances, inputs.hzbBuffer, p.visibleBricks.get(),
-            p.dynamicInstances.get(), p.stats.get(), p.indirectArgs.get(),
+            p.dynamicInstances.get(), p.stats.get(), p.proxyStats.get(), p.indirectArgs.get(),
             p.visibleInstances.get(), p.bin1x1.get(), p.binMulti.get()}) {
         if (buf == nullptr) { continue; }
         auto alloc = buf->retainAllocation();
@@ -564,9 +580,11 @@ Result<> StreamVoxelRasterizer::recordRasterize(
 Buffer* StreamVoxelRasterizer::visibleBricksBuffer() const { return impl_->visibleBricks.get(); }
 Buffer* StreamVoxelRasterizer::dynamicInstancesBuffer() const { return impl_->dynamicInstances.get(); }
 Buffer* StreamVoxelRasterizer::statsBuffer() const { return impl_->stats.get(); }
+Buffer* StreamVoxelRasterizer::proxyStatsBuffer() const { return impl_->proxyStats.get(); }
 uint32_t StreamVoxelRasterizer::dynamicInstanceCapacity() const { return impl_->dynamicInstanceCapacity; }
 uint32_t StreamVoxelRasterizer::visibleBrickCapacity() const { return impl_->visibleBrickCapacity; }
 uint32_t StreamVoxelRasterizer::dynamicInstancesHandle() const { return impl_->dynamicInstancesLease.shaderIndex(); }
 uint32_t StreamVoxelRasterizer::statsHandle() const { return impl_->statsLease.shaderIndex(); }
+uint32_t StreamVoxelRasterizer::proxyStatsHandle() const { return impl_->proxyStatsLease.shaderIndex(); }
 
 } // namespace metallic::render

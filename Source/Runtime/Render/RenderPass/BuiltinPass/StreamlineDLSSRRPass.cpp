@@ -123,24 +123,33 @@ public:
             addGuide("normalRoughness", "DLSS-RR packed normal and roughness guide", Format::RGBA16Sfloat);
             addGuide("specularHitDistance", "DLSS-RR specular hit distance guide", Format::R32Sfloat);
         }
+        const bool taaFallback = usesTemporalAAFallback(properties(), context.device);
         auto& motion = reflection.addTextureInput(
             "motionVectors",
             rayReconstruction ? "DLSS-RR motion vector guide" : "DLSS-SR motion vectors")
-            .texture2D(renderWidth, renderHeight)
-            .storageReadWrite();
+            .texture2D(renderWidth, renderHeight);
+        if (taaFallback) {
+            motion.sampledRead();
+        } else {
+            motion.storageReadWrite();
+            motion.usage = motion.usage | TextureUsageBits::Sampled;
+            motion.stageAccess(RenderGraphResourceAccess::TextureSampleRead);
+        }
         motion.format = Format::RG16Sfloat;
-        motion.usage = motion.usage | TextureUsageBits::Sampled;
-        motion.stageAccess(RenderGraphResourceAccess::TextureSampleRead);
         const char* depthFieldName = rayReconstruction ? "linearDepth" : "depth";
         RenderGraphField& depth = reflection.addTextureInput(
             depthFieldName,
             rayReconstruction ? "DLSS-RR linear depth guide" : "DLSS-SR normalized hardware depth")
-            .texture2D(renderWidth, renderHeight)
-            .storageReadWrite();
+            .texture2D(renderWidth, renderHeight);
+        if (taaFallback) {
+            depth.sampledRead();
+        } else {
+            depth.storageReadWrite();
+            depth.usage = depth.usage | TextureUsageBits::Sampled;
+            depth.stageAccess(RenderGraphResourceAccess::TextureSampleRead)
+                .stageAccess(RenderGraphResourceAccess::TextureSampleRead, RenderGraphPassKind::Raster);
+        }
         depth.format = Format::R32Sfloat;
-        depth.usage = depth.usage | TextureUsageBits::Sampled;
-        depth.stageAccess(RenderGraphResourceAccess::TextureSampleRead)
-            .stageAccess(RenderGraphResourceAccess::TextureSampleRead, RenderGraphPassKind::Raster);
         if (!rayReconstruction) {
             auto& alphaBlendMask = reflection.addTextureInput(
                 "alphaBlendMask",
@@ -180,15 +189,18 @@ public:
     std::vector<RenderGraphPassThrough> passThroughOutputs(
         const RenderGraphCompileContext& context) const override
     {
-        if (modeForDevice(properties(), context.device) != vulkan::StreamlineDLSSRRMode::Off ||
-            usesTemporalAAFallback(properties(), context.device)) {
+        if (modeForDevice(properties(), context.device) != vulkan::StreamlineDLSSRRMode::Off) {
             return {};
         }
-        std::vector<RenderGraphPassThrough> aliases{{"inputColor", "color"}};
+        const bool taaFallback = usesTemporalAAFallback(properties(), context.device);
+        std::vector<RenderGraphPassThrough> aliases;
+        if (!taaFallback) {
+            aliases.push_back({"inputColor", "color", false});
+        }
         if (boolProperty(&properties(), "exportOutputGuides", false)) {
             const bool rayReconstruction = variant_ == DLSSVariant::RayReconstruction;
-            aliases.push_back({"motionVectors", "motionVectors"});
-            aliases.push_back({rayReconstruction ? "linearDepth" : "depth", "depth"});
+            aliases.push_back({"motionVectors", "motionVectors", taaFallback});
+            aliases.push_back({rayReconstruction ? "linearDepth" : "depth", "depth", taaFallback});
         }
         return aliases;
     }

@@ -46,7 +46,8 @@ public:
     {
         RenderPassReflection reflection;
         reflection.addAccelerationStructureInput("accelerationStructure", "CLAS TLAS from the matching visibility producer")
-            .accelerationStructureRead();
+            .accelerationStructureRead()
+            .triangleOnly(!boolProperty(&properties(), "diagnosticCaptureRays", false));
         reflection.addTextureInput("depth", "Hardware depth from the visibility raster")
             .sampledRead().format = Format::D32Sfloat;
         auto& info = reflection.addBufferInput("rasterInfo", "Matching raster camera and scene identity")

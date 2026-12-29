@@ -818,6 +818,10 @@ struct MeshletStreamFrameDesc {
     // skipping. RenderGraph callers enable this; raw direct callers default false
     // to preserve per-frame GPU traversal and RT LOD history token inspection.
     bool allowTemporalCutReuse = false;
+    // Emit procedural Nanite Voxel AABB instances into the TLAS. RenderGraph sets
+    // this false when every active downstream TLAS consumer is triangle-only
+    // (e.g. RayTracedShadowPass / VolumetricFogPass), shrinking TLAS build & trace cost.
+    bool includeVoxelRayTracingInTlas = true;
     uint32_t diagnosticBlasResetEpoch = 0;
     uint32_t diagnosticBlasStorageBytes = 0;
     StreamCLASTessellationSettings rtTessellation;
@@ -1430,6 +1434,7 @@ private:
     uint64_t streamAssemblyRevision_ = 0;
     StreamVoxelBindingView streamVoxelView_{};
     uint64_t streamVoxelRevision_ = 0;
+    bool includeVoxelRayTracingInTlas_ = true;
     struct QuiescentCutState {
         struct Signature {
             std::array<float, 4> eye{};
@@ -1457,6 +1462,7 @@ private:
             uint64_t sceneMaterialRevision = 0;
             uint64_t instanceMetaContentRevision = 0;
             uint32_t gpuSceneInstanceHandle = UINT32_MAX;
+            uint32_t includeVoxelRayTracingInTlas = 1;
             bool operator==(const Signature&) const = default;
         };
         bool valid = false;
@@ -1468,6 +1474,12 @@ private:
         uint64_t rtCutBuiltFrame = 0;
         uint32_t rtCutSkippedFrames = 0;
         Signature rtCutSignature{};
+
+        void invalidateRasterOnly()
+        {
+            valid = false;
+            stableFrames = 0;
+        }
 
         void invalidate()
         {

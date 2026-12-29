@@ -393,6 +393,9 @@ struct RenderGraphExecutor::Impl {
     std::unordered_set<std::string> unusedPassFields;
     // Canonical producer output names with at least one active reader or external observation.
     std::unordered_set<std::string> consumedOutputs;
+    // Canonical AccelerationStructure producer outputs with at least one active
+    // non-triangleOnly consumer or explicit graph export.
+    std::unordered_set<std::string> proceduralAccelerationStructureOutputs;
     detail::GraphResourceAliasPlan textureAliasPlan;
     std::vector<std::string> textureAliasNames;
     RenderGraphTextureMemoryStats textureMemory;
