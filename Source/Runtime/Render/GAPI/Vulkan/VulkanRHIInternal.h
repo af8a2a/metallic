@@ -1198,6 +1198,8 @@ struct CommandPoolImpl {
 };
 
 struct CommandBufferImpl {
+    void checkpoint(const char* name) const;
+
     SynchronizationStats synchronizationStats;
     std::shared_ptr<CommandSubmissionRegistry> submissions;
     DeviceImpl* device = nullptr;
@@ -1291,6 +1293,7 @@ struct DeviceImpl {
     VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
     VolkDeviceTable functions{};
+    PFN_vkCmdSetCheckpointNV cmdSetCheckpoint = nullptr;
     VolkInstanceTable instanceFunctions{};
     vulkan::VulkanDeviceProperties physicalProperties;
     PFN_vkGetInstanceProcAddr getInstanceProcAddr = nullptr;

@@ -43,6 +43,7 @@ struct NsightGraphicsCaptureConfig {
     // single-pass metrics instead of relying on the host's saved preferences.
     std::filesystem::path gpuTraceMetricsConfig;
     bool enableReplayCollection = false;
+    bool disableVulkanWriteWatch = false;
 };
 
 struct NsightGraphicsCaptureRequest {
