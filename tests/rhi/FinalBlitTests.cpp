@@ -548,6 +548,7 @@ public:
             {"groom_pathtracing_lss_dlss_rr.metallic_graph.json", "DLSSRR.color"},
             {"groom_realtime_strands.metallic_graph.json", {"Resolve.color", FocusDepth::Surface}},
             {"groom_realtime_strands_dlss.metallic_graph.json", {"FringeComposite.color", FocusDepth::StrandsAndTransparency}},
+            {"groom_realtime_strands_hwrt_lumen.metallic_graph.json", {"Resolve.color", FocusDepth::Strands, true}},
             {"groom_realtime_strands_lumen.metallic_graph.json", {"Resolve.color", FocusDepth::Strands, true}},
             {"groom_realtime_strands_lumen_dlss.metallic_graph.json", {"FringeComposite.color", FocusDepth::StrandsAndTransparency, true}},
             {"groom_realtime_strands_lumen_dlss_nr.metallic_graph.json", {"FringeComposite.color", FocusDepth::StrandsAndTransparency, true, true}},
