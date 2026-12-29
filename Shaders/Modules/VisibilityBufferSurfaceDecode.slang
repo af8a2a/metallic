@@ -182,9 +182,10 @@ bool reconstructStreamVoxelSurface(uint2 pixel, uint recordIndex, uint triangleI
         attrMeta = attr.packedMeta;
     }
 
-    // Subtle deterministic normal micro-variation for low-coherence foliage voxels to break flat facets.
+    // Coherence-scaled deterministic normal micro-variation (lightweight SGGX-like leaf-scale
+    // normal spread) preserves crisp foliage light/shadow contrast across the triangle->voxel seam.
     uint coherenceU8 = (attrMeta >> 24u) & 0xffu;
-    if (coherenceU8 > 0u && coherenceU8 < 180u) {
+    if (coherenceU8 > 0u && coherenceU8 < 215u) {
         int3 gCoord = brick.startPos + int3(int(vx), int(vy), int(vz));
         uint h = uint(gCoord.x * 73856093) ^ uint(gCoord.y * 19349663) ^ uint(gCoord.z * 83492791);
         h = (h ^ (h >> 13u)) * 1274126177u;
@@ -192,7 +193,8 @@ bool reconstructStreamVoxelSurface(uint2 pixel, uint recordIndex, uint triangleI
             float(h & 255u) * (1.0 / 127.5) - 1.0,
             float((h >> 8u) & 255u) * (1.0 / 127.5) - 1.0,
             float((h >> 16u) & 255u) * (1.0 / 127.5) - 1.0);
-        localNormal = Metallic::safeNormalize(localNormal + jitterN * 0.14, localNormal);
+        float spread = 0.22 * saturate((215.0 - float(coherenceU8)) * (1.0 / 165.0));
+        localNormal = Metallic::safeNormalize(localNormal + jitterN * spread, localNormal);
     }
 
     float3 c0 = cross(cw1, cw2);

@@ -15,12 +15,20 @@ static const uint kAssemblyGroupFlagDoubleSided    = 1u << 11u;
 static const uint kAssemblyGroupFlagAlphaMasked    = 1u << 12u;
 static const uint kAssemblyGroupFlagAlphaBlend     = 1u << 13u;
 static const uint kExpandedCoarseBaseFallbackBit   = 0x80000000u;
+// Persistent per-instance LOD hysteresis state stored in expandedAssemblies[4 + expandedAssemblyCapacity + instIdx].
+// bit 0: whole-tree coarse voxel latched; bit 1: ultra-far voxel latched; bits 2..31: per-part fine voxel bitmask.
+static const uint kAssemblyHystBitWholeCoarse      = 1u << 0u;
+static const uint kAssemblyHystBitUltraFar         = 1u << 1u;
+static const uint kAssemblyHystPartShift           = 2u;
+static const uint kAssemblyHystAllPartsMask        = 0x3fffffffu;
 
 groupshared uint gAssemblyVisible;
 groupshared uint gUseCoarseProxy;
 groupshared uint gMaterialBufferHandle;
 groupshared uint gPartHzbActive;
 groupshared GPUDrivenStreamAssetRasterBindings gRasterBindings;
+groupshared uint gPrevPartVoxelMask;
+groupshared uint gNewPartVoxelMask;
 groupshared uint gBaseTransformSlot;
 groupshared uint gBaseMatFlags;
 groupshared uint gBaseEmitted;
@@ -860,6 +868,8 @@ void streamAssemblyCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Gr
     bool useCoarse = false;
     bool hasVoxelCoarseProxy = false;
     bool wantOcclude = false;
+    uint prevHyst = 0u;
+    bool hasHystSlot = (gPush.expandedAssembliesBuffer != 0xffffffffu && instIdx < gPush.expandedAssemblyCapacity);
     StreamAssemblyInstance inst = (StreamAssemblyInstance)0;
     StreamAssemblyDescriptor desc = (StreamAssemblyDescriptor)0;
     float3 asmWorldCenter = float3(0.0, 0.0, 0.0);
@@ -882,6 +892,10 @@ void streamAssemblyCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Gr
                 asmWorldCenter, asmWorldRadius);
             if (assemblySphereVisible(asmWorldCenter, asmWorldRadius, camCache)) {
                 frustumVisible = true;
+                if (hasHystSlot) {
+                    let expBufRead = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(gPush.expandedAssembliesBuffer));
+                    prevHyst = expBufRead[4u + gPush.expandedAssemblyCapacity + instIdx];
+                }
                 hasVoxelCoarseProxy =
                     (desc.flags & kStreamAssemblyFlagVoxelCoarseProxy) != 0u &&
                     desc.voxelClusterIndex != kStreamAssemblyInvalidIndex;
@@ -893,8 +907,14 @@ void streamAssemblyCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Gr
                     float projPx = projectAssemblyErrorPixels(
                         asmWorldCenter, asmWorldRadius, desc.coarseSwitchError * instScale, camCache);
                     float baseLodErr = max(params.lodPixelError, 0.25);
+                    bool wasWholeCoarse = (prevHyst & kAssemblyHystBitWholeCoarse) != 0u;
+                    // UE6 sub-pixel voxel switch (~1.12 px enter / ~1.36 px exit hysteresis deadband)
+                    // eliminates visible multi-pixel voxel popping and camera-motion boundary oscillation.
+                    float wholeBase = wasWholeCoarse
+                        ? min(baseLodErr * 1.22, 1.36)
+                        : min(baseLodErr, 1.12);
                     float coarseThreshold = hasVoxelCoarseProxy
-                        ? (min(baseLodErr * 1.25, 2.50) * assemblyStaggerScale(instIdx))
+                        ? (wholeBase * assemblyStaggerScale(instIdx))
                         : baseLodErr;
                     if (projPx <= coarseThreshold) {
                         useCoarse = true;
@@ -954,6 +974,7 @@ void streamAssemblyCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Gr
         gPush.voxelDynamicInstancesBuffer != 0xffffffffu &&
         gPush.voxelStatsBuffer != 0xffffffffu &&
         gPush.voxelDynamicInstanceCapacity > 0u;
+    bool choseUltraFar = false;
 
     uint waveVoxelCount = WaveActiveCountBits(emitVoxelProxy);
     if (waveVoxelCount > 0u) {
@@ -972,10 +993,14 @@ void streamAssemblyCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Gr
                 let vClusters = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelCluster>>(gPush.voxelClustersBuffer));
                 float ultraVoxelSize = vClusters[desc.ultraFarVoxelClusterIndex].voxelSize;
                 float ultraProjPx = projectAssemblyErrorPixels(asmWorldCenter, asmWorldRadius, ultraVoxelSize * instScale, camCache);
-                float ultraThreshold = min(max(params.lodPixelError, 0.25) * 1.05, 2.10) *
-                    assemblyStaggerScale(instIdx ^ 0x9e3779b9u);
+                bool wasUltraFar = (prevHyst & kAssemblyHystBitUltraFar) != 0u;
+                float ultraBase = wasUltraFar
+                    ? min(max(params.lodPixelError, 0.25) * 1.10, 1.15)
+                    : min(max(params.lodPixelError, 0.25) * 0.90, 0.95);
+                float ultraThreshold = ultraBase * assemblyStaggerScale(instIdx ^ 0x9e3779b9u);
                 if (ultraProjPx <= ultraThreshold) {
                     chosenCluster = desc.ultraFarVoxelClusterIndex;
+                    choseUltraFar = true;
                 }
             }
             let voxelDyn = resolveUniform(ResourceHandle<RWStructuredBuffer<StreamVoxelInstance>>(gPush.voxelDynamicInstancesBuffer));
@@ -993,6 +1018,19 @@ void streamAssemblyCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Gr
             vi.prevWorld3 = inst.prevWorld3;
             voxelDyn[vSlot] = vi;
         }
+    }
+
+    // Update persistent whole-tree / ultra-far hysteresis state for visible instances.
+    // Latching all part bits while in whole-tree voxel mode ensures zooming back in steps
+    // smoothly WholeVox -> PartFineVox -> Triangles instead of flashing triangles prematurely.
+    if (isVisible && hasHystSlot) {
+        let expBufHyst = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(gPush.expandedAssembliesBuffer));
+        uint nextHyst = prevHyst & ~(kAssemblyHystBitWholeCoarse | kAssemblyHystBitUltraFar);
+        if (useCoarse) {
+            nextHyst |= kAssemblyHystBitWholeCoarse | (kAssemblyHystAllPartsMask << kAssemblyHystPartShift);
+            if (choseUltraFar) { nextHyst |= kAssemblyHystBitUltraFar; }
+        }
+        expBufHyst[4u + gPush.expandedAssemblyCapacity + instIdx] = nextHyst;
     }
 
     // Compact only assemblies that require 64-lane base/part expansion (or non-voxel coarse base fallback).
@@ -1047,6 +1085,18 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
                 expBuf[1] = 0u;
                 expBuf[2] = 1u;
                 expBuf[3] = 1u;
+            }
+        }
+        return;
+    }
+
+    if (gPush.phase == 5u) {
+        if (gPush.expandedAssembliesBuffer != 0xffffffffu) {
+            uint idx = (groupID.x + groupID.y * 65535u) * 64u + lane;
+            uint clearLimit = min(gPush.assemblyInstanceCount, gPush.expandedAssemblyCapacity);
+            if (idx < clearLimit) {
+                let expBuf = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(gPush.expandedAssembliesBuffer));
+                expBuf[4u + gPush.expandedAssemblyCapacity + idx] = 0u;
             }
         }
         return;
@@ -1158,7 +1208,7 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
                         asmWorldCenter, asmWorldRadius, desc.coarseSwitchError * scale, camCache0);
                     float baseLodErr = max(params.lodPixelError, 0.25);
                     float coarseThreshold = hasVoxelCoarseProxy
-                        ? (min(baseLodErr * 1.25, 2.50) * assemblyStaggerScale(instIdx))
+                        ? (min(baseLodErr, 1.12) * assemblyStaggerScale(instIdx))
                         : baseLodErr;
                     if (projPx <= coarseThreshold) {
                         useCoarse = true;
@@ -1269,7 +1319,7 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
                             asmWorldC, asmWorldR);
                         float scale = max(length(instCurrW0.xyz), max(length(instCurrW1.xyz), length(instCurrW2.xyz)));
                         float ultraProjPx = projectAssemblyErrorPixels(asmWorldC, asmWorldR, ultraVoxelSize * scale, camCache);
-                        float ultraThreshold = min(max(params.lodPixelError, 0.25) * 1.05, 2.10) *
+                        float ultraThreshold = min(max(params.lodPixelError, 0.25) * 0.90, 0.95) *
                             assemblyStaggerScale(instIdx ^ 0x9e3779b9u);
                         if (ultraProjPx <= ultraThreshold) {
                             chosenCluster = desc.ultraFarVoxelClusterIndex;
@@ -1328,6 +1378,22 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
     }
 
     let parts = resolveUniform(ResourceHandle<StructuredBuffer<StreamAssemblyPartPlacement>>(gPush.partsBuffer));
+    bool hasPartHyst = !isLateRecovery && gPush.expandedAssembliesBuffer != 0xffffffffu &&
+        instIdx < gPush.expandedAssemblyCapacity;
+    if (lane == 0u) {
+        uint prevWord = 0u;
+        if (hasPartHyst) {
+            let expBufRead = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(gPush.expandedAssembliesBuffer));
+            prevWord = expBufRead[4u + gPush.expandedAssemblyCapacity + instIdx];
+        }
+        gPrevPartVoxelMask = (prevWord >> kAssemblyHystPartShift) & kAssemblyHystAllPartsMask;
+        gNewPartVoxelMask = gPrevPartVoxelMask;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint prevPartVoxelMask = gPrevPartVoxelMask;
+    uint lanePartSetBits = 0u;
+    uint lanePartClrBits = 0u;
+
     // Process parts in workgroup-uniform 64-part chunks:
     // - Small parts (< 16 groups) emit directly on their lane;
     // - Heavy canopy parts (>= 16 groups, e.g. 100-161 groups in Forest) enqueue into 256 B LDS
@@ -1380,9 +1446,14 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
                     float partScale = max(length(partCurrW0.xyz), max(length(partCurrW1.xyz), length(partCurrW2.xyz)));
                     float partProjPx = projectAssemblyErrorPixels(
                         partWorldCenter, partWorldRadius, partVoxelSize * partScale, camCache);
-                    float partThreshold = min(max(params.lodPixelError, 0.25) * 1.10, 2.20) *
-                        assemblyStaggerScale(instIdx * 131u + localPart);
+                    float baseLodErr = max(params.lodPixelError, 0.25);
+                    bool wasPartVoxel = (localPart < 30u) && (((prevPartVoxelMask >> localPart) & 1u) != 0u);
+                    float partBaseThresh = wasPartVoxel
+                        ? min(baseLodErr * 1.22, 1.40)
+                        : min(baseLodErr, 1.15);
+                    float partThreshold = partBaseThresh * assemblyStaggerScale(instIdx * 131u + localPart);
                     if (partProjPx <= partThreshold) {
+                        if (localPart < 30u) { lanePartSetBits |= (1u << localPart); }
                         bool partHzbCulled = false;
                         if (gPartHzbActive != 0u) {
                             float3 partPrevCenter;
@@ -1425,6 +1496,8 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
                                 handledAsPartVoxel = true;
                             }
                         }
+                    } else if (localPart < 30u) {
+                        lanePartClrBits |= (1u << localPart);
                     }
                 }
 
@@ -1478,6 +1551,24 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
                 gCoopPrevW0, gCoopPrevW1, gCoopPrevW2, gCoopPrevW3,
                 primitives, groups, pageTable, activeGroups, activeHeader,
                 runtimeTransforms, stats, params, camCache, laneEmittedGroups, laneMaxClusters);
+        }
+    }
+
+    // Persist updated per-part fine-voxel hysteresis bits across the 64-lane workgroup.
+    if (hasPartHyst) {
+        uint waveSet = WaveActiveBitOr(lanePartSetBits);
+        uint waveClr = WaveActiveBitOr(lanePartClrBits);
+        if (WaveIsFirstLane()) {
+            if (waveSet != 0u) { InterlockedOr(gNewPartVoxelMask, waveSet); }
+            if (waveClr != 0u) { InterlockedAnd(gNewPartVoxelMask, ~waveClr); }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (lane == 0u && gNewPartVoxelMask != prevPartVoxelMask) {
+            let expBufWrite = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(gPush.expandedAssembliesBuffer));
+            uint baseFlags = expBufWrite[4u + gPush.expandedAssemblyCapacity + instIdx] &
+                (kAssemblyHystBitWholeCoarse | kAssemblyHystBitUltraFar);
+            expBufWrite[4u + gPush.expandedAssemblyCapacity + instIdx] =
+                baseFlags | ((gNewPartVoxelMask & kAssemblyHystAllPartsMask) << kAssemblyHystPartShift);
         }
     }
 

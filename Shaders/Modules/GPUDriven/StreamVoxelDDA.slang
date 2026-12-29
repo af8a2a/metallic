@@ -238,9 +238,10 @@ public bool streamVoxelTraceBrickDDACoverageBounds(
                     float3 toCenter = vCenter - rayOrigin;
                     float cd = dot(toCenter, safeDir);
                     float rDistSq = dot(toCenter, toCenter) - cd * (cd * invDirLenSq);
-                    if (rDistSq > 0.1936) {
-                        // sqrt-free quadratic rDistSq falloff matching ((0.74 - sqrt(rDistSq)) / 0.30)^2.
-                        float edgeProb = saturate((0.5476 - rDistSq) * 2.8248588);
+                    if (rDistSq > 0.25) {
+                        // Corner-only rounding outside the inscribed r=0.5 sphere (no silhouette shrink
+                        // across the softEdge threshold, only trims extreme multi-pixel cube corners).
+                        float edgeProb = saturate((0.5625 - rDistSq) * 3.2);
                         acceptProb = min(acceptProb, edgeProb * edgeProb);
                     }
                 }
@@ -342,8 +343,8 @@ public bool streamVoxelTraceBrickDDACoverage(
                     float3 toCenter = vCenter - rayOrigin;
                     float cd = dot(toCenter, safeDir);
                     float rDistSq = dot(toCenter, toCenter) - cd * (cd * invDirLenSq);
-                    if (rDistSq > 0.1936) {
-                        float edgeProb = saturate((0.5476 - rDistSq) * 2.8248588);
+                    if (rDistSq > 0.25) {
+                        float edgeProb = saturate((0.5625 - rDistSq) * 3.2);
                         acceptProb = min(acceptProb, edgeProb * edgeProb);
                     }
                 }
