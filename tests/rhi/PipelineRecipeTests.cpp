@@ -1,15 +1,20 @@
 #include "RHITest.h"
 #include "Runtime/Render/Core/PipelineRecipe.h"
+#include "Runtime/Render/Core/SamplePipelineCache.h"
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/GAPI/PipelineStateHash.h"
+#include "Runtime/Render/RenderGraph/RenderGraphNode.h"
 
 #include <gtest/gtest.h>
 #include <json.hpp>
+#include <spdlog/sinks/callback_sink.h>
+#include <spdlog/spdlog.h>
 
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
+#include <mutex>
 #include <sstream>
 
 namespace metallic::tests {
@@ -302,6 +307,228 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(PipelineRecipeTest);
+
+class SampleCacheDirScope {
+public:
+    explicit SampleCacheDirScope(const std::filesystem::path& directory)
+    {
+        const auto* previous = std::getenv("METALLIC_SAMPLE_PSO_DIRECTORY");
+        if (previous) { previous_ = previous; }
+        set(directory.string().c_str());
+    }
+    ~SampleCacheDirScope() { set(previous_ ? previous_->c_str() : nullptr); }
+
+private:
+    static void set(const char* value)
+    {
+#ifdef _WIN32
+        _putenv_s("METALLIC_SAMPLE_PSO_DIRECTORY", value ? value : "");
+#else
+        if (value) { setenv("METALLIC_SAMPLE_PSO_DIRECTORY", value, 1); }
+        else { unsetenv("METALLIC_SAMPLE_PSO_DIRECTORY"); }
+#endif
+    }
+    std::optional<std::string> previous_;
+};
+
+class ScopedSpdlogErrorCapture {
+public:
+    ScopedSpdlogErrorCapture()
+    {
+        sink_ = std::make_shared<spdlog::sinks::callback_sink_mt>([this](const spdlog::details::log_msg& msg) {
+            if (msg.level >= spdlog::level::err) {
+                std::lock_guard lock(mutex_);
+                errors_.emplace_back(msg.payload.data(), msg.payload.size());
+            }
+        });
+        spdlog::default_logger()->sinks().push_back(sink_);
+    }
+    ~ScopedSpdlogErrorCapture()
+    {
+        auto& sinks = spdlog::default_logger()->sinks();
+        sinks.erase(std::remove(sinks.begin(), sinks.end(), sink_), sinks.end());
+    }
+    std::vector<std::string> snapshot()
+    {
+        std::lock_guard lock(mutex_);
+        return errors_;
+    }
+
+private:
+    std::shared_ptr<spdlog::sinks::sink> sink_;
+    std::mutex mutex_;
+    std::vector<std::string> errors_;
+};
+
+class SamplePipelineCacheStalePushDataEvictionTest final : public RHITest {
+public:
+    SamplePipelineCacheStalePushDataEvictionTest()
+    {
+        type = RHITestType::Resource;
+        name = "sample_pipeline_cache_evicts_stale_push_data_recipes";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        if (!context.device.capabilities().bindlessDescriptorHeap) {
+            return RHITestResult::skip("requires --rhi-bindless");
+        }
+        const auto runId = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count() % 1000000000ll);
+        const auto root = std::filesystem::temp_directory_path() / ("metallic-spso-" + runId);
+        const auto sampleRoot = root / "p";
+        const auto shaderRoot = root / "s";
+        std::filesystem::create_directories(sampleRoot);
+        std::filesystem::create_directories(shaderRoot);
+        struct RemoveFixtureDir {
+            std::filesystem::path path;
+            ~RemoveFixtureDir() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+        } cleanupDir{root};
+        {
+            std::ofstream source(shaderRoot / "SamplePushAbiProbe.slang");
+            source <<
+                "import ShaderCore;\n"
+                "using Metallic;\n"
+                "struct Push64 { uint4 a; uint4 b; uint4 c; uint4 d; };\n"
+                "[shader(\"compute\")] [numthreads(1, 1, 1)]\n"
+                "void push64Main(uint3 id : SV_DispatchThreadID, uniform Push64 push) {\n"
+                "    RWStructuredBuffer<uint> dst = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.a.x));\n"
+                "    dst[id.x] = push.a.y ^ push.b.z ^ push.c.w ^ push.d.w;\n"
+                "}\n";
+            if (!source) { return RHITestResult::fail("could not write SamplePushAbiProbe.slang"); }
+        }
+
+        const SampleCacheDirScope cacheDirScope(sampleRoot);
+        auto& registry = ShaderRegistry::instance();
+        const std::string sampleId = "stale-push-eviction-" + runId;
+        const std::string sourceRootStr = shaderRoot.string();
+        constexpr const char* kAdditionalSearchPaths[]{PROJECT_SOURCE_DIR "/Shaders"};
+        RenderGraph graph;
+
+        std::string log;
+        std::unique_ptr<ShaderModule> computeModule;
+        {
+            auto recorder = SamplePipelineCache::open(context.device, sampleId, graph, "test-scene.gltf");
+            auto compiled = registry.getShader({
+                .moduleName = "SamplePushAbiProbe",
+                .entryPointName = "push64Main",
+                .searchPath = sourceRootStr.c_str(),
+                .additionalSearchPaths = kAdditionalSearchPaths,
+            }, log);
+            if (!compiled) { return RHITestResult::fail("shader compile failed: " + log); }
+            auto mod = registry.getShaderModule(context.device, {.spirv = compiled->spirv, .debugName = "push64Main"});
+            if (!mod) { return RHITestResult::fail("shader module creation failed"); }
+            computeModule = std::move(*mod);
+            auto pipe = registry.getComputePipeline(context.device, {
+                .computeShader = {computeModule.get(), "main"},
+                .usesBindlessHeap = true,
+                .bindlessUserPushDataSize = 64u,
+            });
+            if (!pipe) { return RHITestResult::fail("valid 64B pipeline creation failed"); }
+        }
+
+        // Locate the single saved sample cache directory.
+        std::filesystem::path sampleDir;
+        for (const auto& entry : std::filesystem::directory_iterator(sampleRoot)) {
+            if (entry.is_directory() && std::filesystem::is_regular_file(entry.path() / "manifest.json")) {
+                sampleDir = entry.path();
+                break;
+            }
+        }
+        if (sampleDir.empty()) { return RHITestResult::fail("initial SamplePipelineCache did not save manifest.json"); }
+
+        const auto manifestPath = sampleDir / "manifest.json";
+        const auto baselineManifest = nlohmann::json::parse(std::ifstream(manifestPath));
+        if (!baselineManifest.contains("pipelines") || baselineManifest.at("pipelines").size() != 1u) {
+            return RHITestResult::fail("expected exactly 1 baseline pipeline in manifest.json");
+        }
+        const std::string validName = baselineManifest.at("pipelines").at(0).get<std::string>();
+        const auto validJson = nlohmann::json::parse(std::ifstream(sampleDir / validName));
+        const std::string sharedSpvFile = validJson.at("shaders").at("compute").at("spirv_file").get<std::string>();
+
+        auto loadedValid = readPipelineRecipe(sampleDir / validName, log);
+        if (!loadedValid) { return RHITestResult::fail("could not reload baseline valid recipe: " + log); }
+
+        // Craft a stale recipe sharing the same 64B SPIR-V but declaring an old 48B host push struct.
+        PipelineRecipe staleRecipe = *loadedValid;
+        staleRecipe.bindlessUserPushDataSize = 48u;
+        staleRecipe.expectedPsoHash = detail::computePipelineStateHash(staleRecipe.computeDesc(computeModule.get()));
+        const std::string staleName = "0-" + std::to_string(staleRecipe.expectedPsoHash) + ".recipe.json";
+        if (staleName == validName) { return RHITestResult::fail("stale recipe hash collided with valid recipe"); }
+
+        auto seedStaleManifest = [&](bool includeValid) -> bool {
+            if (!writePipelineRecipe(staleRecipe, sampleDir / staleName, log)) { return false; }
+            auto seeded = baselineManifest;
+            seeded["pipelines"] = includeValid
+                ? nlohmann::json::array({validName, staleName})
+                : nlohmann::json::array({staleName});
+            std::ofstream out(manifestPath, std::ios::binary | std::ios::trunc);
+            out << seeded.dump(2) << '\n';
+            return bool(out);
+        };
+
+        // Case 1: Direct open() without prefetch must evict stale recipe silently & rewrite manifest immediately.
+        if (!seedStaleManifest(true)) { return RHITestResult::fail("failed to seed stale manifest for direct warmup"); }
+        {
+            ScopedSpdlogErrorCapture errorCapture;
+            auto cache = SamplePipelineCache::open(context.device, sampleId, graph, "test-scene.gltf");
+            const auto errors = errorCapture.snapshot();
+            if (!errors.empty()) {
+                return RHITestResult::fail("direct warmup logged unexpected error: " + errors.front());
+            }
+            if (std::filesystem::exists(sampleDir / staleName)) {
+                return RHITestResult::fail("direct warmup did not delete stale recipe file immediately");
+            }
+            if (!std::filesystem::exists(sampleDir / validName) || !std::filesystem::exists(sampleDir / sharedSpvFile)) {
+                return RHITestResult::fail("direct warmup removed valid recipe or shared .spv");
+            }
+            const auto pruned = nlohmann::json::parse(std::ifstream(manifestPath));
+            if (pruned.at("pipelines") != nlohmann::json::array({validName})) {
+                return RHITestResult::fail("direct warmup did not immediately prune stale recipe from manifest.json");
+            }
+        }
+
+        // Case 2: prefetch() + open() must also evict stale recipe silently & rewrite manifest immediately.
+        if (!seedStaleManifest(true)) { return RHITestResult::fail("failed to seed stale manifest for prefetch warmup"); }
+        {
+            ScopedSpdlogErrorCapture errorCapture;
+            auto prefetched = SamplePipelineCache::prefetch(sampleId);
+            if (!prefetched) { return RHITestResult::fail("SamplePipelineCache::prefetch returned null"); }
+            auto cache = SamplePipelineCache::open(context.device, sampleId, graph, "test-scene.gltf", prefetched);
+            const auto errors = errorCapture.snapshot();
+            if (!errors.empty()) {
+                return RHITestResult::fail("prefetched warmup logged unexpected error: " + errors.front());
+            }
+            if (std::filesystem::exists(sampleDir / staleName)) {
+                return RHITestResult::fail("prefetched warmup did not delete stale recipe file immediately");
+            }
+            if (!std::filesystem::exists(sampleDir / validName) || !std::filesystem::exists(sampleDir / sharedSpvFile)) {
+                return RHITestResult::fail("prefetched warmup removed valid recipe or shared .spv");
+            }
+            const auto pruned = nlohmann::json::parse(std::ifstream(manifestPath));
+            if (pruned.at("pipelines") != nlohmann::json::array({validName})) {
+                return RHITestResult::fail("prefetched warmup did not immediately prune stale recipe from manifest.json");
+            }
+        }
+
+        // Case 3: When every recipe in manifest.json is stale, clear manifest.json and delete stale recipe file.
+        if (!seedStaleManifest(false)) { return RHITestResult::fail("failed to seed all-stale manifest"); }
+        {
+            ScopedSpdlogErrorCapture errorCapture;
+            auto cache = SamplePipelineCache::open(context.device, sampleId, graph, "test-scene.gltf");
+            const auto errors = errorCapture.snapshot();
+            if (!errors.empty()) {
+                return RHITestResult::fail("all-stale warmup logged unexpected error: " + errors.front());
+            }
+            if (std::filesystem::exists(sampleDir / staleName) || std::filesystem::exists(manifestPath)) {
+                return RHITestResult::fail("all-stale warmup did not clear stale recipe and manifest.json");
+            }
+        }
+
+        return RHITestResult::pass("Evicted stale PushData ABI recipes silently and rewrote/cleared manifest.json immediately across direct, prefetched, and all-stale warmup");
+    }
+};
+METALLIC_REGISTER_RHI_TEST(SamplePipelineCacheStalePushDataEvictionTest);
 
 // CPU recipe fixtures: these exercise serialization/content validation only.
 // Native RT module validity, device rewriting and PSO creation are separate tests.
