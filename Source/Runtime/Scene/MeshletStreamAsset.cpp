@@ -2757,7 +2757,7 @@ bool voxelizeTrianglesTo4x4x4Bricks(
     const float crownCenterY = crownMin[1] + 0.50f * crownExtentY;
     const float crownCenterZ = 0.5f * (crownMin[2] + crownMax[2]);
     const float crownUpBiasY = std::max(0.12f * crownExtentY, 0.08f * crownMaxExtent);
-    uint32_t res = std::clamp(targetResolution, 8u, 96u);
+    uint32_t res = std::clamp(targetResolution, 8u, 160u);
 
     constexpr uint32_t kMaxMaterials = 4u;
     constexpr uint32_t kMaxUVCandidates = 8u;
@@ -2873,7 +2873,7 @@ bool voxelizeTrianglesTo4x4x4Bricks(
     };
 
     // Retry with coarser voxel size if total voxels would overflow 16-bit local vertOffset.
-    for (uint32_t attempt = 0u; attempt < 4u; ++attempt) {
+    for (uint32_t attempt = 0u; attempt < 8u; ++attempt) {
         const float invVoxel = 1.0f / voxelSize;
         for (int alphaPass = 0; alphaPass < 2; ++alphaPass) {
             const bool enforceAlphaCutoff = (alphaPass == 0);
@@ -2977,7 +2977,7 @@ bool voxelizeTrianglesTo4x4x4Bricks(
             if (!cells.empty()) { break; }
         }
         if (cells.size() <= 65535u) { break; }
-        voxelSize *= 1.25f;
+        voxelSize *= 1.10f;
     }
     if (cells.empty() || cells.size() > 65535u) { return false; }
 
@@ -3379,7 +3379,7 @@ bool applyStreamVoxelCookOptions(
                         if (partClusterIdx != kMeshletStreamVoxelInvalidIndex) {
                             const float partEffectiveVoxelSize =
                                 state.voxelClusters[partClusterIdx].voxelSize * partLocalScale;
-                            if (partEffectiveVoxelSize < cluster.voxelSize * 0.72f) {
+                            if (partEffectiveVoxelSize < cluster.voxelSize * 0.78f) {
                                 part.voxelClusterIndex = partClusterIdx;
                                 part.flags |= kMeshletStreamAssemblyPartFlagVoxelProxy;
                             }

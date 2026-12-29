@@ -458,7 +458,7 @@ struct MeshletStreamVoxelCookOptions {
     bool autoBakeAssemblyParts = true;
     bool autoBakeStandalonePrimitives = false;
     uint32_t targetResolution = 24;
-    uint32_t partTargetResolution = 56;
+    uint32_t partTargetResolution = 44;
     uint32_t ultraFarTargetResolution = 32;
     // Automatic coarse-switch error multiplier relative to baked voxelSize when defaultCoarseSwitchError <= 0.
     // Guarantees subpixel voxel transition (UE6 Cluster.LODError >= VoxelSize) by default.

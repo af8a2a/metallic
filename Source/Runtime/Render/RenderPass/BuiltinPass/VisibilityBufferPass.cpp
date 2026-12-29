@@ -3533,18 +3533,35 @@ private:
         };
 
         Result<> rasterResult;
-        if (prebin) {
-            result = runPrebin(commandBuffer);
-            if (!result) { return result; }
-        } else if (hybridRasterEnabled()) {
-            if (auto commandResult = beginHybridRaster(commandBuffer); !commandResult) { return commandResult; }
-        }
-        if (async) {
-            rasterResult = context.parallelCompute(software, hardware);
+        const bool overlapTlasEarlySw = overlapTlas && prebin && !async;
+        if (overlapTlasEarlySw) {
+            // Overlap Async TLAS build (which only reads Assembly expand's finished
+            // dynamicInstances & voxelStats.assemblyVoxelProxies) against Early
+            // Candidates + Cluster cull + SW raster (~1.0-2.3 ms), joining cleanly
+            // before Nanite Voxel DDA raster resets voxelStats in phase=0.
+            rasterResult = context.parallelCompute(
+                [&](CommandBuffer& buildCommands) {
+                    auto profile = context.profileScope(buildCommands, "Async TLAS build");
+                    return streamRuntime_->cmdBuildTopLevelAccelerationStructure(buildCommands);
+                },
+                [&](CommandBuffer& gfxCommands) -> Result<> {
+                    if (auto prepResult = runPrebin(gfxCommands); !prepResult) { return prepResult; }
+                    return software(gfxCommands);
+                });
         } else {
-            rasterResult = software(commandBuffer);
-            if (rasterResult && !singlePassMergeHw) {
-                rasterResult = hardware(commandBuffer);
+            if (prebin) {
+                result = runPrebin(commandBuffer);
+                if (!result) { return result; }
+            } else if (hybridRasterEnabled()) {
+                if (auto commandResult = beginHybridRaster(commandBuffer); !commandResult) { return commandResult; }
+            }
+            if (async) {
+                rasterResult = context.parallelCompute(software, hardware);
+            } else {
+                rasterResult = software(commandBuffer);
+                if (rasterResult && !singlePassMergeHw) {
+                    rasterResult = hardware(commandBuffer);
+                }
             }
         }
         if (!rasterResult) { return rasterResult; }
@@ -3618,9 +3635,8 @@ private:
                     }
                     return {};
                 };
-                if (overlapTlas) {
-                    // Overlap Async TLAS build against ROP/mesh-shader Merge + HW raster
-                    // (after SW raster & Voxel DDA complete) to avoid SM contention on SW raster.
+                if (overlapTlas && !overlapTlasEarlySw) {
+                    // Fallback: overlap Async TLAS build against ROP/mesh-shader Merge + HW raster.
                     result = context.parallelCompute(
                         [&](CommandBuffer& buildCommands) {
                             auto profile = context.profileScope(buildCommands, "Async TLAS build");

@@ -350,7 +350,7 @@ int run(int argc, char** argv)
                 "  --report file.json --workers N --memory-mib N\n"
                 "  --max-geometries N --checkpoint-interval N --compression reference|none|byte-rle (default: reference)\n"
                 "  --extract-assemblies [--assembly-min-instances N] [--assembly-min-parts N] [--assembly-coarse-error F]\n"
-                "  --bake-voxels [--bake-standalone-voxels] [--voxel-resolution N] [--voxel-coarse-error F]\n"
+                "  --bake-voxels [--bake-standalone-voxels] [--voxel-resolution N] [--voxel-part-resolution N] [--voxel-ultra-far-resolution N] [--voxel-coarse-error F]\n"
                 "  --inspect (skip cooking) --validate-payloads (check every page)\n"
                 "  --compact-shading (inspect runtime packed normal/tangent sizes; requires --inspect)\n"
                 "  --validate-attributes (requires --source; LOD0 topology and all-LOD source attributes; reference precision when compressed)\n"
@@ -388,9 +388,20 @@ int run(int argc, char** argv)
             desc.assemblyOptions.defaultCoarseSwitchError = std::stof(std::string(value));
         } else if (option == "--voxel-resolution") {
             const uint64_t number = parseNumber(value);
-            if (number == 0 || number > 96) { throw std::runtime_error("--voxel-resolution must be in [1, 96]"); }
+            if (number == 0 || number > 160) { throw std::runtime_error("--voxel-resolution must be in [1, 160]"); }
             desc.voxelOptions.autoBakeForAssemblies = true;
             desc.voxelOptions.targetResolution = static_cast<uint32_t>(number);
+        } else if (option == "--voxel-part-resolution") {
+            const uint64_t number = parseNumber(value);
+            if (number > 160) { throw std::runtime_error("--voxel-part-resolution must be in [0, 160]"); }
+            desc.voxelOptions.autoBakeForAssemblies = true;
+            desc.voxelOptions.autoBakeAssemblyParts = number >= 8;
+            desc.voxelOptions.partTargetResolution = static_cast<uint32_t>(number);
+        } else if (option == "--voxel-ultra-far-resolution") {
+            const uint64_t number = parseNumber(value);
+            if (number > 160) { throw std::runtime_error("--voxel-ultra-far-resolution must be in [0, 160]"); }
+            desc.voxelOptions.autoBakeForAssemblies = true;
+            desc.voxelOptions.ultraFarTargetResolution = static_cast<uint32_t>(number);
         } else if (option == "--voxel-coarse-error") {
             desc.voxelOptions.autoBakeForAssemblies = true;
             desc.voxelOptions.defaultCoarseSwitchError = std::stof(std::string(value));

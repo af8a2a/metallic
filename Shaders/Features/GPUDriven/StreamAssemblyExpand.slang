@@ -18,6 +18,8 @@ static const uint kAssemblyGroupFlagAlphaBlend     = 1u << 13u;
 groupshared uint gAssemblyVisible;
 groupshared uint gUseCoarseProxy;
 groupshared uint gMaterialBufferHandle;
+groupshared uint gPartHzbActive;
+groupshared GPUDrivenStreamAssetRasterBindings gRasterBindings;
 groupshared uint gBaseTransformSlot;
 groupshared uint gBaseMatFlags;
 groupshared uint gBaseEmitted;
@@ -812,6 +814,8 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
         gAssemblyVisible = 0u;
         gUseCoarseProxy = 0u;
         gMaterialBufferHandle = 0xffffffffu;
+        gPartHzbActive = 0u;
+        gRasterBindings = (GPUDrivenStreamAssetRasterBindings)0;
         if (gPush.rasterBindingsBuffer != 0xffffffffu) {
             let rbInit = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(gPush.rasterBindingsBuffer));
             gMaterialBufferHandle = rbInit[0].materialBuffer;
@@ -842,7 +846,7 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
                         asmWorldCenter, asmWorldRadius, desc.coarseSwitchError * scale, camCache0);
                     float baseLodErr = max(params.lodPixelError, 0.25);
                     float coarseThreshold = hasVoxelCoarseProxy
-                        ? (min(baseLodErr * 0.72, 1.45) * assemblyStaggerScale(instIdx))
+                        ? (min(baseLodErr * 1.25, 2.50) * assemblyStaggerScale(instIdx))
                         : baseLodErr;
                     if (projPx <= coarseThreshold) {
                         useCoarse = true;
@@ -855,6 +859,10 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
                     GPUDrivenStreamAssetRasterBindings bindings = rbBuf[0];
                     bool hzbActive = (bindings.cullingFlags & kCullInstanceHZB) != 0u &&
                         bindings.hzbMipCount > 0u && (isLateRecovery || bindings.hzbValid != 0u);
+                    if (hzbActive && !isLateRecovery) {
+                        gRasterBindings = bindings;
+                        gPartHzbActive = 1u;
+                    }
                     if (hzbActive) {
                         uint currentHzb = params.frameIndex & 1u;
                         if (!isLateRecovery) {
@@ -949,7 +957,7 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
                             asmWorldC, asmWorldR);
                         float scale = max(length(instCurrW0.xyz), max(length(instCurrW1.xyz), length(instCurrW2.xyz)));
                         float ultraProjPx = projectAssemblyErrorPixels(asmWorldC, asmWorldR, ultraVoxelSize * scale, camCache);
-                        float ultraThreshold = min(max(params.lodPixelError, 0.25) * 0.70, 1.40) *
+                        float ultraThreshold = min(max(params.lodPixelError, 0.25) * 1.05, 2.10) *
                             assemblyStaggerScale(instIdx ^ 0x9e3779b9u);
                         if (ultraProjPx <= ultraThreshold) {
                             chosenCluster = desc.ultraFarVoxelClusterIndex;
@@ -1044,9 +1052,26 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
             float partScale = max(length(partCurrW0.xyz), max(length(partCurrW1.xyz), length(partCurrW2.xyz)));
             float partProjPx = projectAssemblyErrorPixels(
                 partWorldCenter, partWorldRadius, partVoxelSize * partScale, camCache);
-            float partThreshold = min(max(params.lodPixelError, 0.25) * 0.78, 1.55) *
+            float partThreshold = min(max(params.lodPixelError, 0.25) * 1.10, 2.20) *
                 assemblyStaggerScale(instIdx * 131u + localPart);
             if (partProjPx <= partThreshold) {
+                // Tier-2 Per-Part HZB occlusion culling for PartFineVox proxies:
+                // avoids emitting occluded dynamic StreamVoxelInstances and launching
+                // Pass-1 CullCompact workgroups for canopy boughs hidden behind terrain/front crowns.
+                if (gPartHzbActive != 0u) {
+                    float3 partPrevCenter;
+                    float partPrevRadius;
+                    transformSphereByBasis(partPrevW0, partPrevW1, partPrevW2, partPrevW3,
+                        float3(part.boundsCenterX, part.boundsCenterY, part.boundsCenterZ), part.boundsRadius,
+                        partPrevCenter, partPrevRadius);
+                    float3 unionC = 0.5 * (partWorldCenter + partPrevCenter);
+                    float unionR = max(partWorldRadius, partPrevRadius) + 0.5 * length(partWorldCenter - partPrevCenter);
+                    uint prevHzb = (params.frameIndex & 1u) ^ 1u;
+                    if (assemblySphereHzbOccluded(unionC, unionR, params.previous, gRasterBindings, prevHzb)) {
+                        InterlockedAdd(stats[0].culledParts, 1u);
+                        continue;
+                    }
+                }
                 let voxelStats = resolveUniform(ResourceHandle<RWStructuredBuffer<StreamVoxelRasterStats>>(gPush.voxelStatsBuffer));
                 uint vSlot = 0u;
                 InterlockedAdd(voxelStats[0].assemblyVoxelProxies, 1u, vSlot);

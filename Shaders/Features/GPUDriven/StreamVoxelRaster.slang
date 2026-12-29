@@ -38,9 +38,11 @@ groupshared uint   gHzbMipOffset[16];
 groupshared uint   gHzbMipW[16];
 groupshared uint   gHzbMipH[16];
 
-// Pass 2b (Wave-32 Brick-to-Pixel Work Redistribution, 32 threads/wave) shared state (640 B LDS; zero gWorkEnd!).
+// Pass 2b (Wave-32 Brick-to-Pixel Work Redistribution, 32 threads/wave) shared state (896 B LDS; zero gWorkEnd!).
+// 128-slot ring buffer guarantees subsequent writes (max +94 ahead) never alias active 32-element drain reads,
+// eliminating the post-drain GroupMemoryBarrierWithGroupSync while staying 100% SPIR-V memory-model legal.
 groupshared uint3 gBrickData[32];
-groupshared uint  gQueueLaneAndPx[64];
+groupshared uint  gQueueLaneAndPx[128];
 
 // Shared 8x8 tiled pixelBuffer address from HybridClusterBins.slang (exact match with triangle SW raster & resolve).
 uint voxelPixelAddress(uint2 pixel, uint width, uint height)
@@ -128,7 +130,7 @@ bool voxelRectHzbOccludedFast(
     return conservativeDepthOccluded(maxReverseZ, float4(d00, d10, d01, d11));
 }
 
-bool voxelInstanceSphereCulled(float3 worldCenter, float worldRadius, ViewConstants view)
+bool voxelInstanceFrustumCulled(float3 worldCenter, float worldRadius, ViewConstants view, out float3 outViewCenter)
 {
     ViewCameraConstants cam = view.current;
     ViewCameraBasis basis = view.currentBasis;
@@ -136,6 +138,7 @@ bool voxelInstanceSphereCulled(float3 worldCenter, float worldRadius, ViewConsta
     float vz = dot(d, basis.forward.xyz);
     float zNear = max(cam.clipOrtho.x, 1e-4);
     float zFar = max(cam.clipOrtho.y, zNear + 1e-4);
+    outViewCenter = float3(0.0, 0.0, vz);
     if (vz + worldRadius < zNear || vz - worldRadius > zFar) {
         return true;
     }
@@ -144,6 +147,7 @@ bool voxelInstanceSphereCulled(float3 worldCenter, float worldRadius, ViewConsta
     float3 rightUnit = safeNormalize(basis.rightHalfFov.xyz, float3(1.0, 0.0, 0.0));
     float3 upUnit = safeNormalize(basis.upHalfFov.xyz, float3(0.0, 1.0, 0.0));
     float3 viewCenter = float3(dot(d, rightUnit), dot(d, upUnit), vz);
+    outViewCenter = viewCenter;
 
     if (!isOrtho) {
         float tanHalfX = max(length(basis.rightHalfFov.xyz), 1e-4);
@@ -153,10 +157,19 @@ bool voxelInstanceSphereCulled(float3 worldCenter, float worldRadius, ViewConsta
         if (abs(viewCenter.x) * invCosX - vz * (tanHalfX * invCosX) > worldRadius) { return true; }
         if (abs(viewCenter.y) * invCosY - vz * (tanHalfY * invCosY) > worldRadius) { return true; }
     }
+    return false;
+}
 
+bool voxelInstanceHzbOccluded(float3 viewCenter, float worldRadius, ViewConstants view)
+{
     if (gPush.hzbBuffer == 0xffffffffu || gPush.hzbMipCount == 0u) {
         return false;
     }
+    ViewCameraConstants cam = view.current;
+    ViewCameraBasis basis = view.currentBasis;
+    bool isOrtho = basis.upHalfFov.w > 0.5;
+    float zNear = max(cam.clipOrtho.x, 1e-4);
+    float zFar = max(cam.clipOrtho.y, zNear + 1e-4);
     float4 rect;
     float aspect = max(cam.viewport.x, 1e-3);
     float fovY = clamp(cam.viewport.w, 0.017453292, 3.12413936);
@@ -167,7 +180,7 @@ bool voxelInstanceSphereCulled(float3 worldCenter, float worldRadius, ViewConsta
         return false;
     }
     // conservativeSphereScreenRect already includes a +-1 px guard and viewport clamp (no double padding!).
-    float nearestZ = max(vz - worldRadius - max(0.002, worldRadius * 0.01), zNear);
+    float nearestZ = max(viewCenter.z - worldRadius - max(0.002, worldRadius * 0.01), zNear);
     float maxRevZ = conservativeProjectDepth(nearestZ, zNear, zFar, isOrtho);
     return voxelRectHzbOccludedFast(rect.xy, rect.zw, maxRevZ, gPush.hzbBuffer, gPush.hzbMipCount);
 }
@@ -250,7 +263,7 @@ void streamVoxelResetFinalizeMain()
 // Pass 1: Pure Cull + UE6 CONSTANT_DIR_RECT + Wave-Coalesced Flat Binning
 // ============================================================================
 [shader("compute")]
-[numthreads(128, 1, 1)]
+[numthreads(64, 1, 1)]
 void streamVoxelCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex)
 {
     let stats = resolveUniform(ResourceHandle<RWStructuredBuffer<StreamVoxelRasterStats>>(gPush.statsBuffer));
@@ -287,22 +300,10 @@ void streamVoxelCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Group
     let views = resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(gPush.viewConstantsBuffer));
     let visibleInstances = resolveUniform(ResourceHandle<RWStructuredBuffer<StreamVoxelVisibleInstance>>(gPush.visibleInstancesBuffer));
 
-    // Lane 0 builds O(1) HZB mip table, culls instance, and computes shared ray/projection basis ONCE per workgroup.
+    // Lane 0 frustum-culls first, lazily builds O(1) HZB mip table only for frustum survivors,
+    // HZB-culls instance, and computes shared ray/projection basis ONCE per workgroup.
     if (lane == 0u) {
         gVisInstSlot = 0xffffffffu;
-
-        uint hzbMips = min(gPush.hzbMipCount, 16u);
-        uint mipOffset = 0u;
-        uint mw = max(gPush.width, 1u);
-        uint mh = max(gPush.height, 1u);
-        for (uint m = 0u; m < hzbMips; ++m) {
-            gHzbMipOffset[m] = mipOffset;
-            gHzbMipW[m] = mw;
-            gHzbMipH[m] = mh;
-            mipOffset += mw * mh;
-            mw = max(1u, (mw + 1u) / 2u);
-            mh = max(1u, (mh + 1u) / 2u);
-        }
 
         ViewConstants view = views[0];
         float3 w0 = float3(inst.currWorld0[0], inst.currWorld0[1], inst.currWorld0[2]);
@@ -315,9 +316,26 @@ void streamVoxelCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Group
         float instScale = max(length(w0), max(length(w1), length(w2)));
         float worldR = max(cluster.boundsRadius, cluster.voxelSize) * instScale;
 
+        float3 viewCenter;
+        bool survived = !voxelInstanceFrustumCulled(worldC, worldR, view, viewCenter);
+        if (survived && gPush.hzbBuffer != 0xffffffffu && gPush.hzbMipCount > 0u) {
+            uint hzbMips = min(gPush.hzbMipCount, 16u);
+            uint mipOffset = 0u;
+            uint mw = max(gPush.width, 1u);
+            uint mh = max(gPush.height, 1u);
+            for (uint m = 0u; m < hzbMips; ++m) {
+                gHzbMipOffset[m] = mipOffset;
+                gHzbMipW[m] = mw;
+                gHzbMipH[m] = mh;
+                mipOffset += mw * mh;
+                mw = max(1u, (mw + 1u) / 2u);
+                mh = max(1u, (mh + 1u) / 2u);
+            }
+            survived = !voxelInstanceHzbOccluded(viewCenter, worldR, view);
+        }
+
         float3 invR0, invR1, invR2;
-        if (!voxelInstanceSphereCulled(worldC, worldR, view) &&
-            invertBasis3x3(w0, w1, w2, invR0, invR1, invR2)) {
+        if (survived && invertBasis3x3(w0, w1, w2, invR0, invR1, invR2)) {
             uint visSlot = 0u;
             InterlockedAdd(indirectArgs[kVoxelCounterVisInstWord], 1u, visSlot);
             if (visSlot < gPush.visibleInstanceCapacity) {
@@ -447,8 +465,8 @@ void streamVoxelCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Group
     float2 viewport = float2(float(gPush.width), float(gPush.height));
     int2 maxViewportPx = int2(int(gPush.width) - 1, int(gPush.height) - 1);
 
-    // Uniform wave loop (128 threads/instance) so all lanes participate cleanly in Wave* collectives.
-    for (uint brickBase = 0u; brickBase < cluster.brickCount; brickBase += 128u) {
+    // Uniform wave loop (64 threads/instance) halves wasted tail lanes on 70-200 brick UltraFar/Part clusters.
+    for (uint brickBase = 0u; brickBase < cluster.brickCount; brickBase += 64u) {
         uint localBrick = brickBase + lane;
         uint brickIdx = cluster.brickOffset + localBrick;
         bool brickSurvives = false;
@@ -662,11 +680,11 @@ void streamVoxelCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Group
         uint myMultiBase = waveMultiBase + WavePrefixSum(multiItems);
         if (multiItems == 1u) {
             if (myMultiBase < gPush.binMultiCapacity) {
-                // Gate Beer-Lambert coverage to >= 3px transition bricks where feathery outer twigs are visible;
-                // 2x2 distant bricks take the zero-attribute-load DDA fast path.
+                // Gate Beer-Lambert coverage to >= 4px transition bricks (individual voxels >= 1px)
+                // where feathery outer twigs are resolvable; <= 3x3 bricks take the zero-attribute-load DDA fast path.
                 uint maxDim = max(rectW, rectH);
-                uint binFlags = ((useSoftEdge && (maxDim > 2u)) ? kVoxelBinFlagCoverage : 0u) |
-                                ((useSoftEdge && (maxDim > 5u)) ? kVoxelBinFlagSoftEdge : 0u);
+                uint binFlags = ((useSoftEdge && (maxDim > 3u)) ? kVoxelBinFlagCoverage : 0u) |
+                                ((useSoftEdge && (maxDim > 6u)) ? kVoxelBinFlagSoftEdge : 0u);
                 StreamVoxelBinMultiItem item;
                 item.vbIndexRectWFlags = (vbSlot & 0x00ffffffu) | ((rectW - 1u) << 24u) | binFlags;
                 item.visInstRectH = (visInstSlot & 0x00ffffffu) | ((rectH - 1u) << 24u);
@@ -840,7 +858,7 @@ void drainMultiBrickBatch<let bOrtho : bool>(
     inout uint laneTested,
     inout uint laneHits)
 {
-    uint readIdx = (queueReadOffset + lane) & 63u;
+    uint readIdx = (queueReadOffset + lane) & 127u;
     uint packed = gQueueLaneAndPx[readIdx];
     uint srcLane = (lane < batchCount) ? (packed & 31u) : 0u;
 
@@ -1059,7 +1077,7 @@ void rasterizeMultiBricks<let bOrtho : bool>(uint3 groupID, uint lane)
                 uint prefixActive = WavePrefixCountBits(active);
                 if (active) {
                     uint taskIdx = queueReadOffset + queueNumElements + prefixActive;
-                    gQueueLaneAndPx[taskIdx & 63u] = brickLane | ((uint(pxPos.x) & 0x3fffu) << 5u) | ((uint(pxPos.y) & 0x1fffu) << 19u);
+                    gQueueLaneAndPx[taskIdx & 127u] = brickLane | ((uint(pxPos.x) & 0x3fffu) << 5u) | ((uint(pxPos.y) & 0x1fffu) << 19u);
                 }
                 queueNumElements += WaveActiveCountBits(active);
             }
@@ -1075,7 +1093,6 @@ void rasterizeMultiBricks<let bOrtho : bool>(uint3 groupID, uint lane)
                 waveUniformInst, waveInst,
                 laneVisInstIdx, laneVbIdx, laneRevBits, laneStartPos, laneBrickMaxFlags, laneAttrBase,
                 visibleInstances, pixelBuffer, laneTested, laneHits);
-            GroupMemoryBarrierWithGroupSync();
             queueNumElements -= batchCount;
             queueReadOffset += batchCount;
         }

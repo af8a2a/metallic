@@ -45,6 +45,7 @@
                 "meshletFrustumCull": true,
                 "meshletNormalConeCull": true,
                 "hybridRaster": true,
+                "softwareRasterMaxPixels": 12.0,
                 "asyncSoftwareRaster": false,
                 "maxBlasBytes": 33554432,
                 "maxBlasStagingBytes": 33554432,
