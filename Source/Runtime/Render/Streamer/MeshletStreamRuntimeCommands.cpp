@@ -4,6 +4,15 @@ namespace metallic::render {
 
 using namespace meshlet_stream_detail;
 
+// The scene AS pass can run on a compute-only family. Cross-queue consumers
+// are synchronized by the graph, so barriers here name only local stages.
+static PipelineStageBits streamRasterStages(const CommandBuffer& commands)
+{
+    return hasFlag(commands.queueCapabilities(), QueueAccessBits::Graphics)
+        ? PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization
+        : PipelineStageBits::ComputeShader;
+}
+
 Result<> MeshletStreamRuntime::cmdLoadInitialResources(
     CommandBuffer& commandBuffer, Streamer& streamer, const std::function<Result<>()>& flushUploads,
     const MeshletStreamInitialLoadBatchLimits& limits)
@@ -533,7 +542,7 @@ Result<> MeshletStreamRuntime::cmdPreTraversal(CommandBuffer& commandBuffer, con
         commandBuffer,
         currentResidentPageCount_,
         kMeshletStreamTraversalUnloadPhase,
-        {streamShaderStages(), AccessBits::ShaderRead | AccessBits::ShaderWrite});
+        {streamShaderStages(commandBuffer), AccessBits::ShaderRead | AccessBits::ShaderWrite});
     if (!result) {
         return result;
     }
@@ -1559,7 +1568,7 @@ Result<> MeshletStreamRuntime::cmdEndFrame(CommandBuffer& commandBuffer, Request
     }
 
     if (currentFrameUploadCount_ > 0 && pageBufferState_ != ResourceState::TransferDestination) {
-        const PipelineStageBits pageStages = streamShaderStages() |
+        const PipelineStageBits pageStages = streamShaderStages(commandBuffer) |
             (clasPool_ != nullptr ? PipelineStageBits::AccelerationStructureBuild : PipelineStageBits::None);
         const BufferBarrierDesc barrier{
             .buffer = pageBuffer_.get(),
@@ -1681,10 +1690,10 @@ Result<> MeshletStreamRuntime::cmdPrepareVisibility(CommandBuffer& commandBuffer
         };
         drawIndirectBufferState_ = ResourceState::IndirectArgument;
     }
-    const PipelineStageBits rasterStages = PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization;
+    const PipelineStageBits rasterStages = streamRasterStages(commandBuffer);
     barriers[count++] = BufferBarrierDesc{
         .buffer = visibleClusterBuffer_.get(),
-        .before = narrowStateScope(visibleClusterBufferState_, streamShaderStages()),
+        .before = narrowStateScope(visibleClusterBufferState_, streamShaderStages(commandBuffer)),
         .after = {rasterStages, AccessBits::ShaderRead | AccessBits::ShaderWrite},
         .range = {.offset = 0, .size = visibleClusterBuffer_->desc().size},
     };
@@ -1701,8 +1710,8 @@ Result<> MeshletStreamRuntime::cmdPrepareDeferred(CommandBuffer& commandBuffer)
     if (auto result = prepareImmutableMetadataRead(commandBuffer); !result) { return result; }
     const BufferBarrierDesc barrier{
         .buffer = visibleClusterBuffer_.get(),
-        .before = {PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization, AccessBits::ShaderWrite},
-        .after = {streamShaderStages(), AccessBits::ShaderRead},
+        .before = {streamRasterStages(commandBuffer), AccessBits::ShaderWrite},
+        .after = {streamShaderStages(commandBuffer), AccessBits::ShaderRead},
         .range = {.offset = 0, .size = visibleClusterBuffer_->desc().size},
     };
     if (auto commandResult = commandBuffer.synchronize({.buffers = {&barrier, 1}}); !commandResult) { return commandResult; }
@@ -2006,7 +2015,7 @@ Result<> MeshletStreamRuntime::clearRequestBuffer(CommandBuffer& commandBuffer)
     if (requestBufferState_ != ResourceState::TransferDestination) {
         const BufferBarrierDesc preClear{
             .buffer = requestBuffer_.get(),
-            .before = narrowStateScope(requestBufferState_, PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization),
+            .before = narrowStateScope(requestBufferState_, streamRasterStages(commandBuffer)),
             .after = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
             .range = {.offset = 0, .size = requestBuffer_->desc().size},
         };
@@ -2073,8 +2082,7 @@ Result<> MeshletStreamRuntime::copyRequestBufferForReadback(
         };
         state = ResourceState::TransferSource;
     };
-    addReadbackBarrier(requestBuffer_.get(), requestBufferState_,
-        PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization);
+    addReadbackBarrier(requestBuffer_.get(), requestBufferState_, streamRasterStages(commandBuffer));
     if (distributedPageDemand_ || lodTransitionTelemetry_) {
         addReadbackBarrier(demandBuffer_.get(), demandBufferState_, PipelineStageBits::ComputeShader);
     }
@@ -2423,10 +2431,12 @@ Result<> MeshletStreamRuntime::updateParamsBuffer(const MeshletStreamFrameDesc& 
     return result;
 }
 
-PipelineStageBits MeshletStreamRuntime::streamShaderStages() const
+PipelineStageBits MeshletStreamRuntime::streamShaderStages(const CommandBuffer& commands) const
 {
-    PipelineStageBits stages = PipelineStageBits::ComputeShader |
-        PipelineStageBits::PreRasterization | PipelineStageBits::FragmentShader;
+    PipelineStageBits stages = streamRasterStages(commands);
+    if (hasFlag(commands.queueCapabilities(), QueueAccessBits::Graphics)) {
+        stages = stages | PipelineStageBits::FragmentShader;
+    }
     if (clusterRtxEnabled_ && device_ != nullptr && device_->capabilities().rayTracingPipeline) {
         stages = stages | PipelineStageBits::RayTracingShader;
     }
@@ -2454,7 +2464,7 @@ Result<> MeshletStreamRuntime::dispatchTraversal(
         pageTableState_,
         *requestBuffer_,
         requestBufferState_,
-        streamShaderStages(),
+        streamShaderStages(commandBuffer),
         trailingConsumer);
 }
 
@@ -2469,7 +2479,7 @@ Result<> MeshletStreamRuntime::buildActiveTable(CommandBuffer& commandBuffer, co
     // once per 67 million frames, so an old unvisited group cannot alias history.
     const bool initializeState = !lodHistoryState_->initialized ||
         (lodTransitionTelemetry_ && (frameIndex_ & 0x03ffffffu) == 0u);
-    const PipelineStageBits priorShaderStages = streamShaderStages();
+    const PipelineStageBits priorShaderStages = streamShaderStages(commandBuffer);
     const auto transitionMutableBuffers = [&](PipelineStageBits nextComputeStages) {
         std::array<BufferTransitionRef, 11> entries{{
             {activeGroupBuffer_.get(), &activeGroupBufferState_},
@@ -3119,7 +3129,7 @@ Result<> MeshletStreamRuntime::cmdBeginDynamicPageWrite(CommandBuffer& commandBu
     if (!ready() || pageBuffer_ == nullptr) {
         return makeError(Error::InvalidArgument);
     }
-    const PipelineStageBits beforeStages = streamShaderStages() |
+    const PipelineStageBits beforeStages = streamShaderStages(commandBuffer) |
         (clasPool_ != nullptr ? PipelineStageBits::AccelerationStructureBuild : PipelineStageBits::None) |
         PipelineStageBits::Transfer;
     const BufferBarrierDesc barrier{
@@ -3181,7 +3191,7 @@ Result<> MeshletStreamRuntime::transitionPageBufferForTraversal(CommandBuffer& c
     if (drawTaskCount() == 0 || pageBufferState_ == ResourceState::ShaderRead) {
         return {};
     }
-    const PipelineStageBits pageStages = streamShaderStages() |
+    const PipelineStageBits pageStages = streamShaderStages(commandBuffer) |
         (clasPool_ != nullptr ? PipelineStageBits::AccelerationStructureBuild : PipelineStageBits::None);
     const BufferBarrierDesc barrier{
         .buffer = pageBuffer_.get(),

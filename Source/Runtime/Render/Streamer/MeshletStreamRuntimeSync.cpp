@@ -80,6 +80,11 @@ Result<> MeshletStreamRuntime::uploadInstanceBuffer(
         } else if (auto retainResult = commandBuffer->retainResource(staging); !retainResult) {
             return retainResult;
         }
+        // Revisions describe the CPU mirror as soon as this copy is recorded.
+        // If recording is discarded, the next sync must upload the mirror again.
+        auto upload = std::make_shared<SubmissionTransaction>(nullptr, nullptr);
+        if (auto tracked = commandBuffer->addSubmissionTransaction(upload); !tracked) { return tracked; }
+        instanceUpload_ = std::move(upload);
         return {};
     }
 
@@ -91,6 +96,7 @@ Result<> MeshletStreamRuntime::uploadInstanceBuffer(
     std::memcpy(mapped, gpuInstances.data(), static_cast<size_t>(byteSize));
     instanceBuffer_->flush({0, byteSize});
     instanceBuffer_->unmap();
+    instanceUpload_.reset();
     return {};
 }
 
@@ -121,7 +127,8 @@ Result<> MeshletStreamRuntime::syncRuntimeScene(
         log = "MeshletStreamRuntime runtime render-node mapping does not match the stream instances.";
         return makeError(Error::InvalidArgument);
     }
-    if (!regionVisibilityDirty_ && sceneResourceIdentity_ == scene.resourceIdentity() &&
+    if ((!instanceUpload_ || !instanceUpload_->cancelled()) &&
+        !regionVisibilityDirty_ && sceneResourceIdentity_ == scene.resourceIdentity() &&
         sceneTransformRevision_ == scene.transformRevision() &&
         sceneVisibilityRevision_ == scene.visibilityRevision() &&
         runtimeRenderNodeIndices_.size() == runtimeRenderNodeIndices.size() &&
@@ -320,7 +327,8 @@ Result<> MeshletStreamRuntime::syncGPUSceneInstanceMapping(
         cpuInstances_.size() != mapping.size()) {
         return makeError(Error::InvalidArgument);
     }
-    if (gpuSceneInstanceMapping_.size() == mapping.size() &&
+    if ((!instanceUpload_ || !instanceUpload_->cancelled()) &&
+        gpuSceneInstanceMapping_.size() == mapping.size() &&
         std::equal(mapping.begin(), mapping.end(), gpuSceneInstanceMapping_.begin())) {
         if (profile) {
             profile->work("cacheHit", 1);
