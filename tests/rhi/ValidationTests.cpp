@@ -1,13 +1,17 @@
 #include "Runtime/Render/GAPI/Vulkan/VulkanDeviceExtensions.h"
 #include "Runtime/Render/Core/ResourceRegistry.h"
+#include "Runtime/Render/Core/SlangCompiler.h"
 #include "RHITest.h"
 #include "Runtime/Render/GAPI/RHIEvents.h"
 #include "harness/Fixtures.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanNative.h"
 #include "Runtime/Render/RenderPass/RuntimeSceneBinding.h"
 
-#include <type_traits>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <type_traits>
 #include <utility>
 
 namespace metallic::tests {
@@ -751,6 +755,270 @@ public:
     }
 };
 
+class BindlessPushDataValidationTest final : public RHITest {
+public:
+    BindlessPushDataValidationTest()
+    {
+        type = RHITestType::Validation;
+        name = "bindless_push_data_validation";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        if (!context.device.capabilities().bindlessDescriptorHeap) {
+            return RHITestResult::skip("bindless descriptor heap is unavailable");
+        }
+
+        const auto root = std::filesystem::absolute(context.outputDirectory / "bindless-push-data-validation" /
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directories(root);
+        {
+            std::ofstream file(root / "PushDataAbiProbe.slang");
+            file <<
+                "import ShaderCore;\n"
+                "using Metallic;\n"
+                "struct ComputePush64 {\n"
+                "    uint4 a; uint4 b; uint4 c; uint4 d;\n"
+                "};\n"
+                "[shader(\"compute\")] [numthreads(1, 1, 1)]\n"
+                "void computeMain(uint3 id : SV_DispatchThreadID, uniform ComputePush64 push) {\n"
+                "    RWStructuredBuffer<uint> dst = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.a.x));\n"
+                "    dst[id.x] = push.a.y ^ push.b.z ^ push.c.w ^ push.d.w;\n"
+                "}\n"
+                "[shader(\"vertex\")]\n"
+                "float4 vertexNoPushMain(uint id : SV_VertexID) : SV_Position {\n"
+                "    return float4(float(id & 1u) * 4.0 - 1.0, float((id >> 1u) & 1u) * 4.0 - 1.0, 0.0, 1.0);\n"
+                "}\n"
+                "struct FragPush32 {\n"
+                "    float4 color; uint4 meta;\n"
+                "};\n"
+                "[shader(\"fragment\")]\n"
+                "float4 fragmentPush32Main(uniform FragPush32 push) : SV_Target {\n"
+                "    return push.color + float4(float(push.meta.w));\n"
+                "}\n";
+            if (!file) { return RHITestResult::fail("failed to write PushDataAbiProbe.slang"); }
+        }
+        {
+            std::ofstream rtFile(root / "RayPushAbiProbe.slang");
+            rtFile <<
+                "import ShaderCore;\n"
+                "using Metallic;\n"
+                "struct RayPush48 {\n"
+                "    uint4 a; uint4 b; uint4 c;\n"
+                "};\n"
+                "[[vk::push_constant]] ConstantBuffer<RayPush48> gRayPush;\n"
+                "struct ProbePayload { float v; };\n"
+                "[shader(\"raygeneration\")]\n"
+                "void raygenPush48Main() {\n"
+                "    RWStructuredBuffer<uint> dst = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(gRayPush.a.x));\n"
+                "    dst[0] = gRayPush.b.z ^ gRayPush.c.w;\n"
+                "}\n"
+                "[shader(\"miss\")]\n"
+                "void missNoPushMain(inout ProbePayload p) { p.v = 0.0; }\n"
+                "[shader(\"closesthit\")]\n"
+                "void closestHitNoPushMain(inout ProbePayload p, BuiltInTriangleIntersectionAttributes a) { p.v = a.barycentrics.x; }\n"
+                "[shader(\"anyhit\")]\n"
+                "void anyHitNoPushMain(inout ProbePayload p, BuiltInTriangleIntersectionAttributes a) { if (a.barycentrics.x < -1.0) { IgnoreHit(); } }\n";
+            if (!rtFile) { return RHITestResult::fail("failed to write RayPushAbiProbe.slang"); }
+        }
+
+        const std::string sourceRoot = root.string();
+        constexpr const char* kShaderSearchPaths[]{PROJECT_SOURCE_DIR "/Shaders"};
+        auto compileStage = [&](const char* entry, SlangDescriptorHeapMode mode,
+            std::span<const char* const> caps = {}) -> Result<std::unique_ptr<ShaderModule>> {
+            std::string log;
+            auto compiled = compileSlangShaderToSpirv({
+                .moduleName = "PushDataAbiProbe",
+                .entryPointName = entry,
+                .searchPath = sourceRoot.c_str(),
+                .additionalSearchPaths = kShaderSearchPaths,
+                .capabilities = caps,
+                .descriptorHeapMode = mode,
+            }, {.enableDiskCache = false}, log);
+            if (!compiled) { return makeError(compiled.error()); }
+            return context.device.createShaderModule({.spirv = compiled->spirv, .debugName = entry});
+        };
+
+        // 1. Compute pipelines (both Mapped and Native when supported, Pipeline and ShaderObject backends).
+        for (const auto mode : {SlangDescriptorHeapMode::Mapped, SlangDescriptorHeapMode::Native}) {
+            auto computeMod = compileStage("computeMain", mode);
+            if (mode == SlangDescriptorHeapMode::Native && hasError(computeMod, Error::Unsupported)) {
+                continue;
+            }
+            if (!computeMod) {
+                return RHITestResult::fail(std::string("failed to compile computeMain: ") + resultToString(computeMod));
+            }
+            for (const auto backend : {ComputePipelineBackend::Pipeline, ComputePipelineBackend::ShaderObject}) {
+                // Stale binary scenarios: 0 B, 48 B, 60 B < 64 B required by SPIR-V.
+                for (const uint32_t staleSize : {0u, 48u, 60u}) {
+                    auto rejected = context.device.createComputePipeline({
+                        .computeShader = {computeMod->get(), "main"},
+                        .usesBindlessHeap = true,
+                        .bindlessUserPushDataSize = staleSize,
+                        .backend = backend,
+                    });
+                    if (!hasError(rejected, Error::InvalidArgument)) {
+                        return RHITestResult::fail("stale bindlessUserPushDataSize=" + std::to_string(staleSize) +
+                            " was not rejected with InvalidArgument");
+                    }
+                }
+                // Unaligned size or non-bindless with non-zero push size.
+                if (!hasError(context.device.createComputePipeline({
+                        .computeShader = {computeMod->get(), "main"},
+                        .usesBindlessHeap = true,
+                        .bindlessUserPushDataSize = 65u,
+                        .backend = backend,
+                    }), Error::InvalidArgument)) {
+                    return RHITestResult::fail("unaligned bindlessUserPushDataSize=65 was not rejected");
+                }
+                if (!hasError(context.device.createComputePipeline({
+                        .computeShader = {computeMod->get(), "main"},
+                        .usesBindlessHeap = false,
+                        .bindlessUserPushDataSize = 64u,
+                        .backend = backend,
+                    }), Error::InvalidArgument)) {
+                    return RHITestResult::fail("non-bindless compute pipeline with non-zero push size was not rejected");
+                }
+                // Exact (64 B) and padded/superset (68 B) must succeed.
+                for (const uint32_t validSize : {64u, 68u}) {
+                    auto accepted = context.device.createComputePipeline({
+                        .computeShader = {computeMod->get(), "main"},
+                        .usesBindlessHeap = true,
+                        .bindlessUserPushDataSize = validSize,
+                        .backend = backend,
+                    });
+                    if (!accepted) {
+                        return RHITestResult::fail("valid compute bindlessUserPushDataSize=" +
+                            std::to_string(validSize) + " failed: " + resultToString(accepted));
+                    }
+                }
+            }
+        }
+
+        // 2. GraphicsShaderObjectProgram (vertex 0 B + fragment 32 B) and GraphicsPipeline.
+        auto vsMod = compileStage("vertexNoPushMain", SlangDescriptorHeapMode::Mapped);
+        auto fsMod = compileStage("fragmentPush32Main", SlangDescriptorHeapMode::Mapped);
+        if (!vsMod || !fsMod) { return RHITestResult::fail("failed to compile graphics push probe shaders"); }
+        for (const uint32_t staleSize : {0u, 16u, 28u}) {
+            auto rejected = context.device.createGraphicsShaderObjectProgram({
+                .vertexShader = {vsMod->get(), "main"},
+                .fragmentShader = {fsMod->get(), "main"},
+                .usesBindlessHeap = true,
+                .bindlessUserPushDataSize = staleSize,
+            });
+            if (!hasError(rejected, Error::InvalidArgument)) {
+                return RHITestResult::fail("graphics shader object with stale bindlessUserPushDataSize=" +
+                    std::to_string(staleSize) + " was not rejected with InvalidArgument");
+            }
+        }
+        if (!hasError(context.device.createGraphicsShaderObjectProgram({
+                .vertexShader = {vsMod->get(), "main"},
+                .fragmentShader = {fsMod->get(), "main"},
+                .usesBindlessHeap = false,
+                .bindlessUserPushDataSize = 32u,
+            }), Error::InvalidArgument)) {
+            return RHITestResult::fail("non-bindless graphics shader object with non-zero push size was not rejected");
+        }
+        for (const uint32_t validSize : {32u, 36u}) {
+            auto accepted = context.device.createGraphicsShaderObjectProgram({
+                .vertexShader = {vsMod->get(), "main"},
+                .fragmentShader = {fsMod->get(), "main"},
+                .usesBindlessHeap = true,
+                .bindlessUserPushDataSize = validSize,
+            });
+            if (!accepted) {
+                return RHITestResult::fail(std::string("valid graphics shader object push size failed: ") + resultToString(accepted));
+            }
+        }
+        auto gfxPipe = context.device.createGraphicsPipeline({
+            .vertexShader = {vsMod->get(), "main"},
+            .fragmentShader = {fsMod->get(), "main"},
+            .colorFormats = {Format::RGBA8Unorm},
+            .colorAttachmentCount = 1u,
+            .usesBindlessHeap = true,
+        });
+        if (!gfxPipe) {
+            return RHITestResult::fail(std::string("valid bindless graphics pipeline failed: ") + resultToString(gfxPipe));
+        }
+
+        // 3. RayTracingPipeline (raygen 48 B, miss/chit/ahit 0 B) on an RT-capable device.
+        Device* rtDevice = context.device.capabilities().rayTracingPipeline ? &context.device : nullptr;
+        std::unique_ptr<Device> ownedRtDevice;
+        if (rtDevice == nullptr) {
+            auto created = createDevice({
+                .applicationName = "Metallic RHI Bindless PushData RT Validation",
+                .enableValidation = context.enableValidation,
+                .enableBindlessDescriptorHeap = true,
+                .enableShaderObject = true,
+                .enableRayTracingAccelerationStructure = true,
+                .enableRayTracingPipeline = true,
+            });
+            if (created && (*created)->capabilities().rayTracingPipeline &&
+                (*created)->capabilities().bindlessDescriptorHeap) {
+                ownedRtDevice = std::move(*created);
+                rtDevice = ownedRtDevice.get();
+            }
+        }
+        if (rtDevice != nullptr) {
+            constexpr const char* kRtCaps[]{"spvRayTracingKHR"};
+            auto compileRtStage = [&](const char* entry) -> Result<std::unique_ptr<ShaderModule>> {
+                std::string log;
+                auto compiled = compileSlangShaderToSpirv({
+                    .moduleName = "RayPushAbiProbe",
+                    .entryPointName = entry,
+                    .searchPath = sourceRoot.c_str(),
+                    .additionalSearchPaths = kShaderSearchPaths,
+                    .capabilities = kRtCaps,
+                    .descriptorHeapMode = SlangDescriptorHeapMode::Mapped,
+                }, {.enableDiskCache = false}, log);
+                if (!compiled) { return makeError(compiled.error()); }
+                return rtDevice->createShaderModule({.spirv = compiled->spirv, .debugName = entry});
+            };
+            auto rgMod = compileRtStage("raygenPush48Main");
+            auto missMod = compileRtStage("missNoPushMain");
+            auto chitMod = compileRtStage("closestHitNoPushMain");
+            auto ahitMod = compileRtStage("anyHitNoPushMain");
+            if (!rgMod || !missMod || !chitMod || !ahitMod) {
+                return RHITestResult::fail("failed to compile ray-tracing push probe shaders");
+            }
+            for (const uint32_t staleSize : {0u, 32u, 44u}) {
+                auto rejected = rtDevice->createRayTracingPipeline({
+                    .rayGenerationShader = {rgMod->get(), "main"},
+                    .missShader = {missMod->get(), "main"},
+                    .closestHitShader = {chitMod->get(), "main"},
+                    .anyHitShader = {ahitMod->get(), "main"},
+                    .usesBindlessHeap = true,
+                    .bindlessUserPushDataSize = staleSize,
+                    .clusterAccelerationStructure = false,
+                });
+                if (!hasError(rejected, Error::InvalidArgument)) {
+                    return RHITestResult::fail("ray-tracing pipeline with stale bindlessUserPushDataSize=" +
+                        std::to_string(staleSize) + " was not rejected with InvalidArgument");
+                }
+            }
+            auto accepted = rtDevice->createRayTracingPipeline({
+                .rayGenerationShader = {rgMod->get(), "main"},
+                .missShader = {missMod->get(), "main"},
+                .closestHitShader = {chitMod->get(), "main"},
+                .anyHitShader = {ahitMod->get(), "main"},
+                .usesBindlessHeap = true,
+                .bindlessUserPushDataSize = 48u,
+                .clusterAccelerationStructure = false,
+            });
+            if (!accepted) {
+                return RHITestResult::fail(std::string("valid ray-tracing pipeline push size=48 failed: ") + resultToString(accepted));
+            }
+            if (ownedRtDevice != nullptr) {
+                (void)ownedRtDevice->waitIdle();
+            }
+        }
+
+        return RHITestResult::pass("Rejected stale bindless push sizes across compute, graphics shader object, and ray-tracing pipelines");
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(BindlessPushDataValidationTest);
 METALLIC_REGISTER_RHI_TEST(VulkanDeviceExtensionsTest);
 METALLIC_REGISTER_RHI_TEST(ExpectedResourceResultsTest);
 METALLIC_REGISTER_RHI_TEST(ExpectedBindlessResultsTest);

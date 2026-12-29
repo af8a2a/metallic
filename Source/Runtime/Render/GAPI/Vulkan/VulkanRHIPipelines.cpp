@@ -813,6 +813,64 @@ Result<> validatePipelineCache(
     return {};
 }
 
+Result<> validateBindlessStagePushData(
+    const detail::ShaderModuleImpl& shader,
+    const char* entryPoint,
+    uint32_t hostPushDataSize,
+    const char* pipelineKind)
+{
+    std::string diagnostics;
+    if (!vulkan::validateBindlessPushDataSize(
+            shader.deviceSpirv,
+            entryPoint,
+            hostPushDataSize,
+            diagnostics)) {
+        spdlog::error(
+            "Bindless {} pipeline rejected for shader '{}' (entry '{}'): {}",
+            pipelineKind,
+            shader.diagnosticName.empty() ? "<unnamed>" : shader.diagnosticName,
+            entryPoint != nullptr ? entryPoint : "<null>",
+            diagnostics);
+        return makeError(Error::InvalidArgument);
+    }
+    return {};
+}
+
+Result<> validateBindlessStageMaxPushData(
+    const detail::ShaderModuleImpl& shader,
+    const char* entryPoint,
+    uint64_t maxPushDataSize,
+    const char* pipelineKind)
+{
+    uint32_t requiredBytes = 0;
+    std::string diagnostics;
+    if (!vulkan::inspectSpirvPushConstantSize(
+            shader.deviceSpirv,
+            entryPoint,
+            requiredBytes,
+            diagnostics)) {
+        spdlog::error(
+            "Bindless {} pipeline rejected for shader '{}' (entry '{}'): {}",
+            pipelineKind,
+            shader.diagnosticName.empty() ? "<unnamed>" : shader.diagnosticName,
+            entryPoint != nullptr ? entryPoint : "<null>",
+            diagnostics);
+        return makeError(Error::InvalidArgument);
+    }
+    if (requiredBytes > maxPushDataSize) {
+        spdlog::error(
+            "Bindless {} pipeline rejected for shader '{}' (entry '{}'): "
+            "SPIR-V PushConstant block requires {} bytes, exceeding device maxPushDataSize ({} bytes)",
+            pipelineKind,
+            shader.diagnosticName.empty() ? "<unnamed>" : shader.diagnosticName,
+            entryPoint != nullptr ? entryPoint : "<null>",
+            requiredBytes,
+            maxPushDataSize);
+        return makeError(Error::Unsupported);
+    }
+    return {};
+}
+
 template<class PipelineImpl>
 Result<std::unique_ptr<PipelineImpl>> createPipelineOwner(detail::DeviceImpl& device, bool usesBindlessHeap)
 {
@@ -895,8 +953,18 @@ Result<> Device::validateGraphicsPipelineDesc(const GraphicsPipelineDesc& desc) 
         !impl_->capabilities.computeFullSubgroups) {
         return makeError(Error::Unsupported);
     }
-    if (desc.usesBindlessHeap && !impl_->capabilities.bindlessDescriptorHeap) {
-        return makeError(Error::Unsupported);
+    if (desc.usesBindlessHeap) {
+        if (!impl_->capabilities.bindlessDescriptorHeap) {
+            return makeError(Error::Unsupported);
+        }
+        const uint64_t maxPushDataSize = impl_->descriptorHeapWriter.maxPushDataSize();
+        for (const ShaderStageDesc* stage : {&desc.vertexShader, &desc.taskShader, &desc.meshShader, &desc.fragmentShader}) {
+            if (stage->module == nullptr) { continue; }
+            if (auto pushCheck = validateBindlessStageMaxPushData(
+                    *stage->module->impl_, stage->entryPoint, maxPushDataSize, "graphics"); !pushCheck) {
+                return pushCheck;
+            }
+        }
     }
     if (desc.failOnCompileRequired && !impl_->capabilities.pipelineCreationCacheControl) {
         return makeError(Error::Unsupported);
@@ -1209,6 +1277,10 @@ Result<> Device::validateComputePipelineDesc(const ComputePipelineDesc& desc) co
         VK_SHADER_STAGE_COMPUTE_BIT, IndirectBinding::Pipeline)) {
         return makeError(Error::Unsupported);
     }
+    if ((desc.bindlessUserPushDataSize & 3u) != 0u ||
+        (!desc.usesBindlessHeap && desc.bindlessUserPushDataSize != 0u)) {
+        return makeError(Error::InvalidArgument);
+    }
     if (desc.usesBindlessHeap) {
         if (!impl_->capabilities.bindlessDescriptorHeap) {
             return makeError(Error::Unsupported);
@@ -1217,6 +1289,11 @@ Result<> Device::validateComputePipelineDesc(const ComputePipelineDesc& desc) co
             desc.bindlessUserPushDataSize;
         if (impl_->descriptorHeapWriter.maxPushDataSize() < requiredPushDataSize) {
             return makeError(Error::Unsupported);
+        }
+        if (auto pushCheck = validateBindlessStagePushData(
+                *desc.computeShader.module->impl_, desc.computeShader.entryPoint, desc.bindlessUserPushDataSize, "compute");
+            !pushCheck) {
+            return pushCheck;
         }
     }
 
@@ -1462,9 +1539,18 @@ Result<> Device::validateRayTracingPipelineDesc(const RayTracingPipelineDesc& de
         (desc.bindlessUserPushDataSize & 3u) || (!desc.usesBindlessHeap && desc.bindlessUserPushDataSize)) {
         return makeError(Error::InvalidArgument);
     }
-    if (desc.usesBindlessHeap && (!impl_->capabilities.bindlessDescriptorHeap ||
-        desc.bindlessUserPushDataSize > impl_->descriptorHeapWriter.maxPushDataSize())) {
-        return makeError(Error::Unsupported);
+    if (desc.usesBindlessHeap) {
+        if (!impl_->capabilities.bindlessDescriptorHeap ||
+            desc.bindlessUserPushDataSize > impl_->descriptorHeapWriter.maxPushDataSize()) {
+            return makeError(Error::Unsupported);
+        }
+        for (const ShaderStageDesc* stage : stages) {
+            if (auto pushCheck = validateBindlessStagePushData(
+                    *stage->module->impl_, stage->entryPoint, desc.bindlessUserPushDataSize, "ray-tracing");
+                !pushCheck) {
+                return pushCheck;
+            }
+        }
     }
     if (auto layout = vulkan::fixedRayTracingSBTLayout(impl_->physicalProperties.rayTracingPipeline); !layout) {
         return makeError(layout.error());
@@ -2156,6 +2242,10 @@ Result<std::unique_ptr<GraphicsShaderObjectProgram>> Device::createGraphicsShade
     if (!impl_->capabilities.shaderObject) {
         return makeError(Error::Unsupported);
     }
+    if ((desc.bindlessUserPushDataSize & 3u) != 0u ||
+        (!desc.usesBindlessHeap && desc.bindlessUserPushDataSize != 0u)) {
+        return makeError(Error::InvalidArgument);
+    }
     if (desc.usesBindlessHeap) {
         if (!impl_->capabilities.bindlessDescriptorHeap) {
             return makeError(Error::Unsupported);
@@ -2164,6 +2254,13 @@ Result<std::unique_ptr<GraphicsShaderObjectProgram>> Device::createGraphicsShade
             desc.bindlessUserPushDataSize;
         if (impl_->descriptorHeapWriter.maxPushDataSize() < requiredPushDataSize) {
             return makeError(Error::Unsupported);
+        }
+        for (const ShaderStageDesc* stage : {&desc.vertexShader, &desc.fragmentShader}) {
+            if (auto pushCheck = validateBindlessStagePushData(
+                    *stage->module->impl_, stage->entryPoint, desc.bindlessUserPushDataSize, "graphics-shader-object");
+                !pushCheck) {
+                return std::unexpected(pushCheck.error());
+            }
         }
     }
 

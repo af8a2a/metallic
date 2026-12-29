@@ -3,6 +3,7 @@
 #include "Runtime/Render/GAPI/Vulkan/DescriptorHeapShaderABI.h"
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <cstring>
 #include <initializer_list>
 
 namespace metallic::tests {
@@ -284,6 +285,189 @@ TEST(DescriptorHeapShaderABI, RejectsLegacySizeQueriesAndIdStridesButAllowsMappe
     Words mapped{0x07230203, 0x10600, 0, 32, 0};
     emit(mapped, 17, {1}); emit(mapped, 21, {1, 32, 0});
     EXPECT_TRUE(render::vulkan::validateNativeDescriptorHeapStrides(mapped, {}, diagnostics));
+}
+
+void emitString(Words& words, const char* text)
+{
+    const size_t len = std::strlen(text) + 1;
+    const size_t wordCount = (len + 3) / 4;
+    for (size_t i = 0; i < wordCount; ++i) {
+        uint32_t word = 0;
+        for (size_t b = 0; b < 4; ++b) {
+            const size_t idx = i * 4 + b;
+            if (idx < len) {
+                word |= static_cast<uint32_t>(static_cast<unsigned char>(text[idx])) << (b * 8);
+            }
+        }
+        words.push_back(word);
+    }
+}
+
+void emitEntryPoint(Words& words, uint32_t executionModel, uint32_t funcId,
+    const char* name, std::initializer_list<uint32_t> interfaces)
+{
+    Words payload{executionModel, funcId};
+    emitString(payload, name);
+    payload.insert(payload.end(), interfaces.begin(), interfaces.end());
+    words.push_back((static_cast<uint32_t>(payload.size() + 1) << 16) | 15u);
+    words.insert(words.end(), payload.begin(), payload.end());
+}
+
+TEST(DescriptorHeapShaderABI, InspectsFlatNestedArrayMatrixAndPointerPushConstants)
+{
+    // Build a SPIR-V 1.6 module with a PushConstant block containing:
+    //   offset  0: nested struct { uint32 a @0, float3 b @4 } -> 16 bytes
+    //   offset 16: uint32[3] with ArrayStride=8 -> (3-1)*8 + 4 = 20 bytes (ends at 36)
+    //   offset 40: float3x4 (ColMajor, MatrixStride=16) -> (4-1)*16 + 12 = 60 bytes (ends at 100)
+    //   offset 104: PhysicalStorageBuffer pointer -> 8 bytes (ends at 112)
+    //   offset 112: float2x3 (RowMajor, MatrixStride=16) -> (2-1)*16 + 12 = 28 bytes (ends at 140)
+    Words code{0x07230203, 0x00010600, 0, 64, 0};
+    emitEntryPoint(code, 5, 1, "main", {40});
+    emit(code, 71, {30, 2});             // Block on outer push struct %30
+    emit(code, 71, {16, 6, 8});          // ArrayStride 8 on uint32[3] %16
+    emit(code, 72, {12, 0, 35, 0});      // inner.a offset 0
+    emit(code, 72, {12, 1, 35, 4});      // inner.b offset 4
+    emit(code, 72, {30, 0, 35, 0});      // outer.inner offset 0
+    emit(code, 72, {30, 1, 35, 16});     // outer.arr offset 16
+    emit(code, 72, {30, 2, 35, 40});     // outer.colMat offset 40
+    emit(code, 72, {30, 2, 5});          // ColMajor
+    emit(code, 72, {30, 2, 7, 16});      // MatrixStride 16
+    emit(code, 72, {30, 3, 35, 104});    // outer.ptr offset 104
+    emit(code, 72, {30, 4, 35, 112});    // outer.rowMat offset 112
+    emit(code, 72, {30, 4, 4});          // RowMajor
+    emit(code, 72, {30, 4, 7, 16});      // MatrixStride 16
+
+    emit(code, 21, {10, 32, 0});         // %10 = uint32
+    emit(code, 22, {11, 32});            // %11 = float32
+    emit(code, 23, {13, 11, 3});         // %13 = float3
+    emit(code, 23, {14, 11, 2});         // %14 = float2
+    emit(code, 30, {12, 10, 13});        // %12 = inner struct (16 B)
+    emit(code, 43, {10, 15, 3});         // %15 = uint32(3)
+    emit(code, 28, {16, 10, 15});        // %16 = uint32[3]
+    emit(code, 24, {17, 13, 4});         // %17 = mat4x3 (4 cols of float3)
+    emit(code, 24, {18, 14, 3});         // %18 = mat3x2 (3 cols of float2, RowMajor => 2 rows of 3)
+    emit(code, 32, {19, 5349, 10});      // %19 = PhysicalStorageBuffer ptr to uint32 (8 B)
+    emit(code, 30, {30, 12, 16, 17, 19, 18}); // %30 = outer PushConstant struct
+    emit(code, 32, {31, 9, 30});         // %31 = PushConstant ptr to %30
+    emit(code, 59, {31, 40, 9});         // %40 = OpVariable PushConstant
+
+    uint32_t required = 0;
+    std::string diagnostics;
+    ASSERT_TRUE(render::vulkan::inspectSpirvPushConstantSize(code, "main", required, diagnostics)) << diagnostics;
+    EXPECT_EQ(required, 140u);
+    EXPECT_TRUE(render::vulkan::validateBindlessPushDataSize(code, "main", 140u, diagnostics)) << diagnostics;
+    EXPECT_TRUE(render::vulkan::validateBindlessPushDataSize(code, "main", 144u, diagnostics)) << diagnostics;
+    EXPECT_FALSE(render::vulkan::validateBindlessPushDataSize(code, "main", 136u, diagnostics));
+    EXPECT_NE(diagnostics.find("140"), std::string::npos) << diagnostics;
+    EXPECT_NE(diagnostics.find("136"), std::string::npos) << diagnostics;
+    EXPECT_FALSE(render::vulkan::validateBindlessPushDataSize(code, "main", 0u, diagnostics));
+}
+
+TEST(DescriptorHeapShaderABI, FiltersPushConstantsByEntryPointInSpirv14PlusAndAllowsSpirv13)
+{
+    Words code{0x07230203, 0x00010600, 0, 64, 0};
+    emitEntryPoint(code, 5, 1, "smallMain", {40});
+    emitEntryPoint(code, 5, 2, "largeMain", {41});
+    emitEntryPoint(code, 5, 3, "emptyMain", {});
+    emit(code, 71, {20, 2});             // Block on %20 (16 B)
+    emit(code, 72, {20, 0, 35, 0});
+    emit(code, 72, {20, 1, 35, 12});
+    emit(code, 71, {21, 2});             // Block on %21 (128 B, stale binary scenario)
+    emit(code, 72, {21, 0, 35, 124});
+    emit(code, 21, {10, 32, 0});
+    emit(code, 30, {20, 10, 10});
+    emit(code, 30, {21, 10});
+    emit(code, 32, {30, 9, 20});
+    emit(code, 32, {31, 9, 21});
+    emit(code, 59, {30, 40, 9});
+    emit(code, 59, {31, 41, 9});
+
+    uint32_t required = 0;
+    std::string diagnostics;
+    ASSERT_TRUE(render::vulkan::inspectSpirvPushConstantSize(code, "smallMain", required, diagnostics)) << diagnostics;
+    EXPECT_EQ(required, 16u);
+    ASSERT_TRUE(render::vulkan::inspectSpirvPushConstantSize(code, "largeMain", required, diagnostics)) << diagnostics;
+    EXPECT_EQ(required, 128u);
+    ASSERT_TRUE(render::vulkan::inspectSpirvPushConstantSize(code, "emptyMain", required, diagnostics)) << diagnostics;
+    EXPECT_EQ(required, 0u);
+    EXPECT_FALSE(render::vulkan::inspectSpirvPushConstantSize(code, "missingMain", required, diagnostics));
+
+    // Stale host declaring 112 B must be rejected on largeMain (128 B) yet accepted on smallMain (16 B).
+    EXPECT_FALSE(render::vulkan::validateBindlessPushDataSize(code, "largeMain", 112u, diagnostics));
+    EXPECT_TRUE(render::vulkan::validateBindlessPushDataSize(code, "smallMain", 16u, diagnostics));
+
+    // SPIR-V 1.3 OpEntryPoint omits PushConstant variables from its interface list:
+    // inspector must still inspect module-level PushConstant blocks.
+    Words spv13{0x07230203, 0x00010300, 0, 64, 0};
+    emitEntryPoint(spv13, 5, 1, "main", {});
+    emit(spv13, 71, {20, 2});
+    emit(spv13, 72, {20, 0, 35, 28});
+    emit(spv13, 21, {10, 32, 0});
+    emit(spv13, 30, {20, 10});
+    emit(spv13, 32, {30, 9, 20});
+    emit(spv13, 59, {30, 40, 9});
+    ASSERT_TRUE(render::vulkan::inspectSpirvPushConstantSize(spv13, "main", required, diagnostics)) << diagnostics;
+    EXPECT_EQ(required, 32u);
+}
+
+TEST(DescriptorHeapShaderABI, RejectsMalformedOrUnsupportedPushConstantLayouts)
+{
+    uint32_t required = 0;
+    std::string diagnostics;
+
+    // Missing Block decoration
+    {
+        Words code{0x07230203, 0x00010600, 0, 32, 0};
+        emit(code, 72, {20, 0, 35, 0});
+        emit(code, 21, {10, 32, 0}); emit(code, 30, {20, 10});
+        emit(code, 32, {21, 9, 20}); emit(code, 59, {21, 22, 9});
+        EXPECT_FALSE(render::vulkan::inspectSpirvPushConstantSize(code, nullptr, required, diagnostics));
+        EXPECT_NE(diagnostics.find("Block"), std::string::npos) << diagnostics;
+    }
+    // Missing member Offset
+    {
+        Words code{0x07230203, 0x00010600, 0, 32, 0};
+        emit(code, 71, {20, 2});
+        emit(code, 21, {10, 32, 0}); emit(code, 30, {20, 10});
+        emit(code, 32, {21, 9, 20}); emit(code, 59, {21, 22, 9});
+        EXPECT_FALSE(render::vulkan::inspectSpirvPushConstantSize(code, nullptr, required, diagnostics));
+        EXPECT_NE(diagnostics.find("Offset"), std::string::npos) << diagnostics;
+    }
+    // Missing ArrayStride
+    {
+        Words code{0x07230203, 0x00010600, 0, 32, 0};
+        emit(code, 71, {20, 2}); emit(code, 72, {20, 0, 35, 0});
+        emit(code, 21, {10, 32, 0}); emit(code, 43, {10, 11, 4});
+        emit(code, 28, {12, 10, 11}); emit(code, 30, {20, 12});
+        emit(code, 32, {21, 9, 20}); emit(code, 59, {21, 22, 9});
+        EXPECT_FALSE(render::vulkan::inspectSpirvPushConstantSize(code, nullptr, required, diagnostics));
+        EXPECT_NE(diagnostics.find("ArrayStride"), std::string::npos) << diagnostics;
+    }
+    // Specialization-constant array length
+    {
+        Words code{0x07230203, 0x00010600, 0, 32, 0};
+        emit(code, 71, {20, 2}); emit(code, 71, {12, 6, 4}); emit(code, 72, {20, 0, 35, 0});
+        emit(code, 21, {10, 32, 0}); emit(code, 50, {10, 11, 4});
+        emit(code, 28, {12, 10, 11}); emit(code, 30, {20, 12});
+        emit(code, 32, {21, 9, 20}); emit(code, 59, {21, 22, 9});
+        EXPECT_FALSE(render::vulkan::inspectSpirvPushConstantSize(code, nullptr, required, diagnostics));
+        EXPECT_NE(diagnostics.find("specialization-constant"), std::string::npos) << diagnostics;
+    }
+    // Untyped PushConstant variable
+    {
+        Words code{0x07230203, 0x00010600, 0, 32, 0};
+        emit(code, 4418, {10, 11, 9});
+        EXPECT_FALSE(render::vulkan::inspectSpirvPushConstantSize(code, nullptr, required, diagnostics));
+        EXPECT_NE(diagnostics.find("untyped PushConstant"), std::string::npos) << diagnostics;
+    }
+    // Cyclic struct
+    {
+        Words code{0x07230203, 0x00010600, 0, 32, 0};
+        emit(code, 71, {20, 2}); emit(code, 72, {20, 0, 35, 0});
+        emit(code, 30, {20, 20}); emit(code, 32, {21, 9, 20}); emit(code, 59, {21, 22, 9});
+        EXPECT_FALSE(render::vulkan::inspectSpirvPushConstantSize(code, nullptr, required, diagnostics));
+        EXPECT_NE(diagnostics.find("cyclic"), std::string::npos) << diagnostics;
+    }
 }
 
 } // namespace
