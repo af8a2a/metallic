@@ -590,6 +590,7 @@ bool NsightGraphicsCapture::initializeBeforeGraphics(
         return fail(ngfxError("NGFX_GraphicsCapture_InjectionSettings_SetDefaults", result), &error);
     }
     settings.noHUD = !config.showHud;
+    settings.nonPortable = config.nonPortable;
     if (config.disableVulkanWriteWatch) { settings.noVulkanWriteWatchMemory = true; }
     if (!outputDirectoryUtf8_.empty()) {
         settings.outputDir = outputDirectoryUtf8_.c_str();

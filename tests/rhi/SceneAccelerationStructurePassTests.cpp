@@ -81,8 +81,19 @@ public:
     }
     RHITestResult run(RHITestContext& context) override
     {
-        std::string log;
         std::atomic_uint validationErrors = 0;
+        // Keep the sink alive through vkDestroyDevice, where leaked children are reported.
+        auto result = runScene(context, validationErrors);
+        if (result.passed && validationErrors.load() != 0) {
+            return RHITestResult::fail("Vulkan validation reported a VUID during scene AS execution or teardown");
+        }
+        return result;
+    }
+
+private:
+    static RHITestResult runScene(RHITestContext& context, std::atomic_uint& validationErrors)
+    {
+        std::string log;
         const bool aftermath = vulkan::deviceCapabilities(context.device).aftermath;
         auto created = bench::createTestDevice(context, {.applicationName = "Scene AS graph build test",
             .enableValidation = context.enableValidation, .enableSynchronizationValidation = context.enableValidation,
@@ -274,10 +285,8 @@ public:
             SCENE_AS_CHECK(firstProducer->accelerationStructure->memoryInfo().allocationId !=
                 otherProducer->accelerationStructure->memoryInfo().allocationId);
         }
-        SCENE_AS_CHECK(validationErrors.load() == 0);
         return RHITestResult::pass("Analytic scene frames verify initial-hidden/show/hide, CLAS TLAS builds, async preference, cancellation, connected scene sharing and AS producer isolation");
     }
-private:
 };
 
 METALLIC_REGISTER_RHI_TEST(SceneAccelerationStructurePassTest);
