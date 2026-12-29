@@ -111,6 +111,38 @@ struct CustomClosureRegistryState
             return slab;
         };
         closures.emplace(stylizedToon.name, std::move(stylizedToon));
+
+        CustomSurfaceClosureDesc gf2;
+        gf2.name = "GF2Toon";
+        gf2.kernelId = kSlabCustomKernelGF2Toon;
+        gf2.inputs = {
+            {"baseColor", {1, 1, 1, 1}, false},
+            {"roughness", {0.5f}, true},
+            {"metalness", {}, true},
+            {"shadowTint", {0.55f, 0.45f, 0.5f, 1}, false},
+            {"rimColor", {1, 1, 1, 1}, false},
+            {"sheenColor", {1, 1, 1, 1}, false},
+            {"anisotropy", {}, true},
+            {"specularIntensity", {1}, true},
+            {"sheenWeight", {}, true},
+            {"rimIntensity", {}, true},
+            {"specularStylize", {0.2f}, true},
+            // Cel blend, diffuse wrap, signed ramp offset + 0.5, atlas row (0 = analytic).
+            {"ramp", {0.7f, 0.35f, 0.5f, 0}, false},
+        };
+        gf2.lowerToClosureIR = [](const std::map<std::string, Json>& inputs) -> Json {
+            return Json{
+                {"op", "slab"}, {"customKernel", kSlabCustomKernelGF2Toon},
+                {"diffuseAlbedo", inputs.at("baseColor")}, {"roughness", inputs.at("roughness")},
+                {"f0", inputs.at("shadowTint")}, {"anisotropy", inputs.at("anisotropy")},
+                {"f90", inputs.at("rimColor")}, {"fuzzWeight", inputs.at("metalness")},
+                {"fuzzColor", inputs.at("sheenColor")}, {"fuzzRoughness", inputs.at("specularStylize")},
+                {"opticalDepth", Json{{"op", "vec3"}, {"args", Json::array({
+                    inputs.at("specularIntensity"), inputs.at("sheenWeight"), inputs.at("rimIntensity")})}}},
+                {"auxData", inputs.at("ramp")},
+            };
+        };
+        closures.emplace(gf2.name, std::move(gf2));
     }
 };
 
@@ -673,7 +705,7 @@ bool registerCustomSurfaceClosure(CustomSurfaceClosureDesc desc, std::string& er
 
 bool unregisterCustomSurfaceClosure(std::string_view name)
 {
-    if (name == "OrenNayar" || name == "StylizedToon") { return false; }
+    if (name == "OrenNayar" || name == "StylizedToon" || name == "GF2Toon") { return false; }
     auto& state = customClosureRegistry();
     std::lock_guard<std::mutex> lock(state.mutex);
     const auto it = state.closures.find(std::string(name));
@@ -848,6 +880,15 @@ void MaterialValueIR::finalize()
             if (node.footprint == MaterialTextureFootprint::RayCone) { usage_.features |= ValueRayCone; }
             if (node.footprint == MaterialTextureFootprint::SampleGrad) { usage_.features |= ValueGradients; }
         }
+    }
+    if (isGF2Toon()) {
+        // The GF2 material source samples the authored maps after the normal
+        // map and head frame are known. Include its possible reads in reflection.
+        usage_.features |= ValueParameters | ValueTextures | ValueRayCone | ValueGeometry;
+        usage_.parameterMask |= 0xff80u;
+        usage_.textureMask |= 0x3fu << kMaterialValueStandardTextureSlotCount;
+        usage_.footprintMask |= (1u << static_cast<uint32_t>(MaterialTextureFootprint::ExplicitLOD)) |
+            (1u << static_cast<uint32_t>(MaterialTextureFootprint::RayCone));
     }
     if (outputs_.contains("coverage")) { usage_.features |= ValueCoverage; }
     Json canonical{{"ir", 1}, {"nodes", encoded}, {"outputs", outputs_}};

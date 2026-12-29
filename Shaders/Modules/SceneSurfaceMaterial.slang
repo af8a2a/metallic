@@ -33,6 +33,9 @@ public struct SceneSurfaceSummary
     public float roughness;
     public float ior;
     public float transmissionWeight;
+    // Fraction passing through a thin covered texel in alpha compositing.
+    // Kept separate from refractive transmission in the surface closure.
+    public float layerTransmittance;
     public float occlusion;
     public float coatWeight;
     public float coatRoughness;
@@ -142,6 +145,23 @@ public SceneSurfaceSummary summarizeSlabSurface(SlabMaterialInputs inputs)
         diff = diffA + atten * inputs.second.diffuseRoughness.rgb;
         spec = saturate(f0A + atten * inputs.second.f0Anisotropy.rgb);
         rough = any(f0A > float3(0)) ? roughA : inputs.second.diffuseRoughness.w;
+    }
+    if (inputs.first.fuzzColor.w == float(kSlabCustomKernelGF2Toon)) {
+        // The GF2 Slab uses f0/f90 for toon colors. Lumen and the
+        // environment integrator need the actual metal/dielectric split.
+        float metalness = inputs.first.f90FuzzWeight.w;
+        summary.diffuseColor = diffA * (1.0 - metalness);
+        summary.diffuseWeight = 1.0;
+        summary.dielectricReflectance = float3(0.04);
+        summary.specularReflectance = lerp(summary.dielectricReflectance, diffA, metalness);
+        summary.guideSpecularReflectance = summary.specularReflectance;
+        summary.baseColor = diffA;
+        summary.albedo = summary.diffuseColor;
+        summary.conductorFraction = metalness;
+        summary.roughness = roughA;
+        summary.ior = 1.5;
+        summary.occlusion = 1.0;
+        return summary;
     }
     bool isStylizedToon = (inputs.control.x == 0.0) &&
         (inputs.first.fuzzColor.w >= 1.5 && inputs.first.fuzzColor.w <= 2.5);

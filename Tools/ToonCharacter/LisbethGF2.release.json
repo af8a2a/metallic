@@ -1,0 +1,379 @@
+{
+  "tag": "lisbeth-gf2-v1",
+  "bytes": 110597393,
+  "sha256": "ebec20ba8aa7de7da88394c2b15f8552f1c4d209a669d3661a2919f9e0536f27",
+  "files": {
+    "Asset/Characters/Gemini/Studio.glb": {
+      "bytes": 162348,
+      "sha256": "2ff73951a98d8ae1b5b6f266f5368371ce6b44003659b87d93f2a82b4e887a87"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2.metallic_scene.json": {
+      "bytes": 10810,
+      "sha256": "63c76edbbb5554e25828bfa324dd268222f9a16476b3b0d7aadf268e19acd37a"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Lisbeth.bin": {
+      "bytes": 6869800,
+      "sha256": "cba00efae7325e3298895b1145c67d8ceeeafc0e8969157a33bc8e20d45fd1b6"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Lisbeth.gltf": {
+      "bytes": 90063,
+      "sha256": "1b72c0e869d08e9e8c39216c121f9952e4459f7f364e2c36a256fe9cec9878fd"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/BodySkin.material": {
+      "bytes": 1470,
+      "sha256": "552d4b269698ed350f49ca7efb39e612f166a9507043c0f954e6769478a89cf8"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/Brows.material": {
+      "bytes": 912,
+      "sha256": "0dd244cab92deea9db06a6d8791ddaf1cdbfcc35521a633e6a6b67f2f71e23c2"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/Cloth1.material": {
+      "bytes": 1539,
+      "sha256": "317580596540a6483142c4f44d73933f7c964ca643dab2b7819ae0f28d275e33"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/Cloth10_HatEmblem.material": {
+      "bytes": 1544,
+      "sha256": "49caf0941e64cc2545197abde17e9e911a8a442f9bfb669162a14aa737c85b40"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/Cloth11_Lace.material": {
+      "bytes": 1543,
+      "sha256": "d80dedadeb39faabdfbc2df4fdbd676c3b6db4da71638f3fb6ff590291154330"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/Cloth1_OuterSkirt.material": {
+      "bytes": 1551,
+      "sha256": "f00fa4e7bfc366da5d4440987325c62114fc38264945eafd060ad59138140df1"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/Cloth1_WhiteSatin.material": {
+      "bytes": 1695,
+      "sha256": "396bf4364228f56edc1156d23863b2cdaa8bcc3e4370a8e56e13c16b16974ac8"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/Cloth2.material": {
+      "bytes": 1542,
+      "sha256": "7ed6ff57da99c5dc2130ba8133d1741cfeaf134b049faa5e319c493c182c0506"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/Cloth2_Heels.material": {
+      "bytes": 1545,
+      "sha256": "ad0378d18da04267b63afa467a63fb43b17c6e153e5bd6590dec8b8a90b7abf4"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/Cloth2_Leather.material": {
+      "bytes": 1549,
+      "sha256": "606c4daa337081437deae4ba09d06afedfa736938afdb22b44d118332853a4d3"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/Cloth2_WhiteSatin.material": {
+      "bytes": 1695,
+      "sha256": "fc2e135845d6bd076f52b83cdd6a22ec33a8b1b7dee1c613e688dd5e006994d3"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/Cloth3_Cape.material": {
+      "bytes": 1542,
+      "sha256": "bc5b466d3e3929b040b8e5e7925ec6f9065876e971cd7288b1777c0545fec8ad"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/Cloth3_CapeInner.material": {
+      "bytes": 1546,
+      "sha256": "6cf91ca2ed306a633ca40e3dcf4e9237dd83d7d64aa207b6e30637de0391405f"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/Cloth4_CapeFurs.material": {
+      "bytes": 1377,
+      "sha256": "b2401a224833b62c3c49ce4d4df1730b6976e356a8dc23ef66fbb96e5849b178"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/Cloth5_CapeCord.material": {
+      "bytes": 1548,
+      "sha256": "ef78e10a0534dfb3f009a5ad11c84f27880631496fc0a7c054984bebf71d355e"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/Cloth6_TopLace.material": {
+      "bytes": 1548,
+      "sha256": "520796107a0787d516d9ccb7192384ad08aea3da11a37601cf7d2ce07731428b"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/Cloth7_Gem.material": {
+      "bytes": 1713,
+      "sha256": "204d4e8c536cb9e735b535c3ca6dd8807dc4afa6fe13d22dd8c442d28fa0d6e6"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/Cloth8_SheerSkirt.material": {
+      "bytes": 1699,
+      "sha256": "b4407918d0a09150c883753522b768cd3f98348e1525645dc1f14647ae6e69eb"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/Cloth9_CapeDeco.material": {
+      "bytes": 1540,
+      "sha256": "86f0cfea41be13d598c09df35eecb8e5aed5b1d81cb541be8c207ce093289530"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/EyeWhite.material": {
+      "bytes": 932,
+      "sha256": "d6613405bbd8bd10d4aee0b51f4cc59dc7fd3398541139524ca8bb58dc7f0710"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/Eyes.material": {
+      "bytes": 1633,
+      "sha256": "0ca74eca31fb17c405431c4533b7490c96bb774690357a83ef4288cd8a8b8cf2"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/Face.material": {
+      "bytes": 1779,
+      "sha256": "fe0896fa4e00238568ccc2ddc4f5c03037c4b665ff7eb6e40d0d6b50712f7c8a"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/HairBack.material": {
+      "bytes": 1678,
+      "sha256": "8fea16ad629595f3ee10b9b42bbff971b7e22b3f5bd460258de9ebca3b977d01"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/HairBangs.material": {
+      "bytes": 1679,
+      "sha256": "c76acd4f6d2ce990e2e2a13e1787c63869e4a5e62da86d456918e9cd5e91e625"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/Lashes.material": {
+      "bytes": 912,
+      "sha256": "0dd244cab92deea9db06a6d8791ddaf1cdbfcc35521a633e6a6b67f2f71e23c2"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/Mouth.material": {
+      "bytes": 1002,
+      "sha256": "b08ed5c4a02a2ac9e022c082e532eb7d6ab0c212c3069bd2956e492b02383600"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/Nails.material": {
+      "bytes": 1310,
+      "sha256": "230d1448cfb5c68447a4e564b1e1a8c6f26ad9d7dab2bbd812b85477bf73ea7d"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Materials/Socks.material": {
+      "bytes": 1875,
+      "sha256": "81f8ef32bd81fb4b74169504030c55b7853ff26207fbe94e336b2a0570e58264"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/BodySkin_ORM.png": {
+      "bytes": 705868,
+      "sha256": "ad37cb872675af9f4e607c6691a66992a5c06ecf43481a14b77fe72e45bfac0f"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/Cloth10_HatEmblem_ORM.png": {
+      "bytes": 121374,
+      "sha256": "5af1e79504d384099de82e5cf1c10935964e57e7d525a3289998f2b4e17a1591"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/Cloth11_Lace_Alpha.png": {
+      "bytes": 151491,
+      "sha256": "333bb807da7279c1f66f5d18097343bf68f46c9257670cb7c02877df0d9c7a06"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/Cloth11_Lace_ORM.png": {
+      "bytes": 70992,
+      "sha256": "6f7ff9fceeaeee2299a23faa352157b0fae914d1ff8851f65f58ad257c70c29a"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/Cloth1_ORM.png": {
+      "bytes": 3672884,
+      "sha256": "e453e87bff30bef7c743cc304c5ce5fb471e04155b7bf90bfb98675ba470c279"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/Cloth1_OuterSkirt_ORM.png": {
+      "bytes": 4059308,
+      "sha256": "040a2bd7837b628fd0c357f602e176f796cdc21268ff7d7a96cda15829ad82d4"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/Cloth1_WhiteSatin_ORM.png": {
+      "bytes": 3778756,
+      "sha256": "eda10c498e186ae0e5b8ada21fd8c5fe87ed78552a0bd135cc47e8abab11582c"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/Cloth2_Heels_ORM.png": {
+      "bytes": 3031264,
+      "sha256": "e14f38e196978bb5daeb9b63bbb56c35d31069f6600a29ae5eb9d87fdea2873d"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/Cloth2_Leather_ORM.png": {
+      "bytes": 3160381,
+      "sha256": "574f5da191d3cd56486c5006187f0abd83442b4107df5e32dd42f40325662b1e"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/Cloth2_ORM.png": {
+      "bytes": 3477169,
+      "sha256": "c877bafe37100cc4f5ddca27b65b0a8d1ba0e5ef636f7096ef629f99c1343754"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/Cloth2_WhiteSatin_ORM.png": {
+      "bytes": 3608433,
+      "sha256": "e8875bdb37957b1df7644057dbc18b7b3d46ad701b25bc6e05c5d0bbae30f23a"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/Cloth3_CapeInner_ORM.png": {
+      "bytes": 4481011,
+      "sha256": "4dac84c52b6062757e7d8748fcde9653e11f0e7ed2b8b6b75505d6e49259b15d"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/Cloth3_Cape_ORM.png": {
+      "bytes": 4481011,
+      "sha256": "4dac84c52b6062757e7d8748fcde9653e11f0e7ed2b8b6b75505d6e49259b15d"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/Cloth4_CapeFurs_Alpha.png": {
+      "bytes": 3772466,
+      "sha256": "8ecd2eb0fce76033ac88d4f0e53ecab13807e4c5a157628926c6a1d3b393fad0"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/Cloth4_CapeFurs_ORM.png": {
+      "bytes": 2100947,
+      "sha256": "23ba77980b9797716da5e29cd5fe8e9648fb5d9b192d8d2742386ae7e00213eb"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/Cloth5_CapeCord_ORM.png": {
+      "bytes": 38532,
+      "sha256": "a6e58e7360605bedfd50b92fd469e9d52a65226c836268c58593c822bc9ce771"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/Cloth6_TopLace_Alpha.png": {
+      "bytes": 270204,
+      "sha256": "9676ddf6a162a2925bc36f41cf97c20d59170c3e3a94dc9e6b6ce9b5b820aefc"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/Cloth6_TopLace_ORM.png": {
+      "bytes": 173857,
+      "sha256": "11f29289ecb551f7a4b58b5b34b9e6cde3cdee9126e3731018eec33e9871a05a"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/Cloth7_Gem_ORM.png": {
+      "bytes": 36549,
+      "sha256": "afcd5ae1ff9d3425d8226ea0111dcea9b520f639fb8d9a64414a142aa09e4efd"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/Cloth8_SheerSkirt_Alpha.png": {
+      "bytes": 1109395,
+      "sha256": "d950045e9da43a0d692e115d79f2834371d6d26238d5da583d6b77d8e4fbe7d6"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/Cloth8_SheerSkirt_ORM.png": {
+      "bytes": 981905,
+      "sha256": "a934a2d7ae4890d78605e938ffdfcc44ab481c28ac4d3124dddd6c555e1d54f0"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/Cloth9_CapeDeco_ORM.png": {
+      "bytes": 105602,
+      "sha256": "a5f934cbbb0202d27d9e7f43edddabeabd9c4a8b970abe7301b06aa9a3069cf0"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/Face_UV1.png": {
+      "bytes": 556226,
+      "sha256": "caec4ded649d0eafe26988858230cb984792cc62cc6b3dae003c7767f7ddc719"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/HairBack_UV1.png": {
+      "bytes": 1358709,
+      "sha256": "9d1bfa5351b5a54d80a89069014bb7b3fc4cdb721f2513bc9e651d682199df47"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/HairBangs_UV1.png": {
+      "bytes": 746803,
+      "sha256": "dd8333a177951eb80b3ba51ef0a19b9e4247502518e1b4a6bd62dfcf3907173b"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/Nails_ORM.png": {
+      "bytes": 11080,
+      "sha256": "8ffeff5808e9295413f870b74c5227ffdbbc197b853f5eaee2dfa63003f748d1"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/Socks_Alpha.png": {
+      "bytes": 1078846,
+      "sha256": "c58cc453f3a62c253f234c6d79120d41942ba44f52f02250f3f94b4a73e49ece"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/Socks_ORM.png": {
+      "bytes": 981905,
+      "sha256": "a934a2d7ae4890d78605e938ffdfcc44ab481c28ac4d3124dddd6c555e1d54f0"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_BodySkin_Albedo.png": {
+      "bytes": 324486,
+      "sha256": "f87626fc1740581658a29050e3d6f2f6b49cc32c1472d8785306cb202930bcac"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_Body_Normal.png": {
+      "bytes": 2275051,
+      "sha256": "6aabbcf047781724c26dd92304a3f8590cf7ad0201df3b2074292fb7746e222a"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_Cloth10_Albedo.png": {
+      "bytes": 232496,
+      "sha256": "a8beb792066cf87d46c90721f715bed3cc530dd89f6e4af879440d9c75037de6"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_Cloth10_Normal.png": {
+      "bytes": 153015,
+      "sha256": "6e447b00ac6b1d0df52b9ac747a07b7fb8d0bd96ae8c2a2a8fbd9b9972f14835"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_Cloth11_Normal.png": {
+      "bytes": 82132,
+      "sha256": "49aac8248c6d50aa17bdd9ec3291704a3245c9341c615adabdbfe70492dce569"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_Cloth1_Albedo.png": {
+      "bytes": 2532221,
+      "sha256": "98093d9cb104b5ae4b1bb06d65ace01b72d745b6d6151a466be61898bd87a414"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_Cloth1_Normal.png": {
+      "bytes": 5464695,
+      "sha256": "ed30eabe526129f8e1d0c53d621d68e5c1625162c33ffeb2503cbdf3da84a270"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_Cloth2_Albedo.png": {
+      "bytes": 3204248,
+      "sha256": "18ff703d6d42ada48a862ea866d4c8de1a92875091a6290d1276b3f9a9a01d32"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_Cloth2_Normal.png": {
+      "bytes": 6094618,
+      "sha256": "29e9876a303b18a3b07501c4c19bd66bad638d981f1418dc5c691bea5c0406bd"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_Cloth3_Albedo.png": {
+      "bytes": 3587192,
+      "sha256": "5d6366358f112d46816a3125d13e297032d09d199ed53bb7a2c8777cccde9645"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_Cloth3_Normal.png": {
+      "bytes": 6920559,
+      "sha256": "84fbf3426cc8d3bba22b19dffb951646d0af3bf3b342d45dbf5d79397dccb87e"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_Cloth4_Normal.png": {
+      "bytes": 2614090,
+      "sha256": "df8ecf5023bb0ab2b9c43476e3f89a7c19edaad4f7db529c98839e4513091959"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_Cloth5_Albedo.png": {
+      "bytes": 35790,
+      "sha256": "1afda78c4e7e443d7eb5dcde1afb810ca5378a2b152112a77f48059f897abe5d"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_Cloth5_Normal.png": {
+      "bytes": 128290,
+      "sha256": "9bd1e80c69bbd8fffe6e651b1cdaf41dc283366f9ac8006ccb30e6d7c6176b0c"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_Cloth6_Normal.png": {
+      "bytes": 126797,
+      "sha256": "810c0b6d80ccc3919c659509d43569b97b6e1a45da8925267f0ebd7ec80c81f3"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_Cloth7_Albedo.png": {
+      "bytes": 39348,
+      "sha256": "5523665ed1c0618dd778a09e06cbd2e081bf57264b939859396b733f7ad8b885"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_Cloth7_Normal.png": {
+      "bytes": 1174,
+      "sha256": "00a449b6c164c09effc4ce7f72adac9ea8e371578a6e876c1e4f5b60fdae90dd"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_Cloth8_Normal.png": {
+      "bytes": 624443,
+      "sha256": "18686c8f5ffe287d91a1cbe252998054cd43bc4531e3ab996f65f524debd5a8c"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_Cloth9_Albedo.png": {
+      "bytes": 141624,
+      "sha256": "f2fc6d9635f90bce703200bcea54552549a9908e263b47aa9921ba0adb0963da"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_Cloth9_Normal.png": {
+      "bytes": 95135,
+      "sha256": "409f4929eaee6f4d97f3f7c028f590957f75be32e7e7a066c5070b4ebba2a17d"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_EyeBlend.png": {
+      "bytes": 29790,
+      "sha256": "b3df4785e4cef7538e85b0f1fb16709cd6a05e6cae24a0f43a146c3d21b458ad"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_Eye_Albedo.png": {
+      "bytes": 144397,
+      "sha256": "07bdea37573f6284f40637387297c2cbac21f2bcfe57771eb5a5ca5c4a067589"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_FaceSDFOmni.png": {
+      "bytes": 210135,
+      "sha256": "655ad5b293b15c8e4accd8107ed61351eb031af74c7d3c7c433c22d7df902dcf"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_FaceSDF_Official.png": {
+      "bytes": 138541,
+      "sha256": "643ec83de59bb582c1da1331e547954d354000db6017e44a610b1425f35dbfad"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_Face_Albedo.png": {
+      "bytes": 628774,
+      "sha256": "8eaf43adbf04d894e79b89c231f482a70a984112b4e7a4066af47173374ce927"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_Face_SkinMask.png": {
+      "bytes": 25294,
+      "sha256": "a94393c94414c0c0862d60e716d760c0fd32963708b7fbd3135dcbd7b446dd40"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_GFL2_RampAtlas.png": {
+      "bytes": 1278,
+      "sha256": "c17e5b324062bef4f4604eaf8500a61f637187edcdc75b248be93b1be3b0cbdc"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_Hair_Albedo.png": {
+      "bytes": 2921380,
+      "sha256": "b9313e996091618e58a87d398ebc23a81653a12d7fd0684827c7757e1f702a79"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_Hair_Spc.png": {
+      "bytes": 593673,
+      "sha256": "23019ff2986bfb2ed9c847240ccaccbf84244ef99683b930fc35f0dc6343badf"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_Nails_Albedo.png": {
+      "bytes": 28118,
+      "sha256": "6b7dc811e7effdd035933e92474b647345efe75a0d237c531e0cc2f2d0dc6ea4"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_Nails_Normal.png": {
+      "bytes": 56496,
+      "sha256": "81623d56970ce75ae6663a70dd28ad21a926254c9f8558bed00132b242707700"
+    },
+    "Asset/LookDev/GroomShowcase/LocalCharacters/LisbethGF2/Textures/T_Lisbeth_PearlGem_MatCap.png": {
+      "bytes": 40119,
+      "sha256": "b109c5f6281c5950b0d945da56f84950abed9cdc7c725158d20da936af9a68a2"
+    },
+    "Asset/LookDev/WhiteStudio02/white_studio_02_4k.exr": {
+      "bytes": 18887771,
+      "sha256": "fae1595f4576c16fbde096169d08365561cd12f3c1b6321bdb11ad5440a5a9b3"
+    }
+  }
+}

@@ -39,6 +39,13 @@ public interface IPreparedSurfaceClosure
     {
         return eval(wiWS).f * abs(dot(shadingNormal(), wiWS));
     }
+    // Directional art maps belong to the key light, even if a local light
+    // happens to be collinear. Physical closures have no response in shadow.
+    public float3 evalDirectProjected(float3 wiWS, bool keyLight, out float3 inShadow)
+    {
+        inShadow = float3(0);
+        return evalProjected(wiWS);
+    }
     public float pdf(float3 wiWS) { return eval(wiWS).pdf; }
     public BSDFWeightSample sampleWeighted(float3 random)
     {

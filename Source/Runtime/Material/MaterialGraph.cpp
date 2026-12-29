@@ -216,9 +216,9 @@ bool validateSceneProgramBudgets(
                 !material.rtxcrHair && !material.unlit &&
                 (material.transmissionFactor == 0.0f || (!surface.closure() && surface.outputs().contains("attenuationColor"))) &&
                 material.diffuseTransmissionFactor == 0.0f &&
-                !(surface.closure() && material.alphaMode == "BLEND");
+                (!surface.closure() || material.alphaMode != "BLEND" || surface.isGF2Toon());
             if (!validSurface) {
-                error = label + ": Surface Value programs require lit Surface materials without incompatible transmission or Slab BLEND";
+                error = label + ": Surface Value programs require compatible lit materials. Only GF2Toon Slabs support BLEND";
                 return false;
             }
             surfacePrograms.insert(surface.canonical());
@@ -860,8 +860,10 @@ bool buildAppliedMaterialProperties(
         error = "Coverage programs require alphaMode MASK on a Surface material";
         return false;
     }
-    if (surface.closure() && after.alphaMode == "BLEND") {
-        error = "Slab closures do not support alphaMode BLEND";
+    // GF2Toon uses the standard base-map opacity and shades each OIT layer
+    // independently. Other Slabs retain the opaque / masked contract.
+    if (surface.closure() && after.alphaMode == "BLEND" && !surface.isGF2Toon()) {
+        error = "Only GF2Toon Slab closures support alphaMode BLEND";
         return false;
     }
     if (after.transmissionFactor != 0.0f && (surface.closure() || !surface.outputs().contains("attenuationColor"))) {

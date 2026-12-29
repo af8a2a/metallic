@@ -58,6 +58,8 @@ The **[Gemini walk sample](Asset/Characters/Gemini/README.md)** ships with a ski
 HighQualityCharacter.exe --lumen-dlss --lookdev-preset Asset/Characters/Gemini/GeminiWalk.lookdev_preset.json
 ```
 
+Launch **[Lisbeth GF2 Toon](Tools/ToonCharacter/README.md)** from the Codex action `HighQualityCharacter - Lisbeth GF2 Toon`. Building `Metallic`, `LookDev`, or `HighQualityCharacter` uses Python 3 to check SHA-256 hashes for 93 files. Missing or damaged files are restored from a verified cache or the [GitHub release](https://github.com/af8a2a/metallic/releases/tag/lisbeth-gf2-v1) (105.5 MiB). Run `python -B scripts/InitializeProject.py` to install ahead of time or append `--check` for offline verification only. Set the CMake option `METALLIC_INITIALIZE_ASSETS_ON_BUILD` to `OFF` when working on local asset changes to prevent automatic restoration.
+
 > [!NOTE]
 > Metallic ships the `CharacterRigSubsystem` runtime, fused GPU DQS + sparse morph compute kernels, the dockable **`Character Rig`** editor panel, and asset conversion tools under `Tools/`. The renders below were generated locally on RTX 5070 Ti using the flagship portrait pipeline (Lumen GI + SkinSSS + 3D Groom hair/brows/lashes + DLSS-DLAA). **The external characters and outfits shown in these comparisons remain local. CI skips tests that depend on them.**
 
