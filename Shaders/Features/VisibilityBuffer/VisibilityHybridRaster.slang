@@ -204,19 +204,41 @@ void hybridClusterArgumentsMain(uint3 group : SV_GroupID, uint lane : SV_GroupIn
         count = prefixClusterBinBlocks(bins, bin, lane, push.clusterCapacity);
     }
     if (lane == 127u) {
-        if ((push.streamMode & kHybridStreamModeEnabled) != 0u && bins[kHybridBinOverflowWord] != 0u) {
+        bool splitHw = (push.streamMode & kHybridStreamModeSplitHardware) != 0u;
+        bool dualSw = (push.streamMode & kHybridStreamModeDualWave32) != 0u;
+        bool streamOverflow = (push.streamMode & kHybridStreamModeEnabled) != 0u && bins[kHybridBinOverflowWord] != 0u;
+        uint overflowCount = streamOverflow
+            ? bins[kHybridBinActiveGroupCountWord] * bins[kHybridBinMaxGroupClustersWord]
+            : 0u;
+        if (streamOverflow) {
             // Group masks remain intact: scatter/cull/classify have zero work.
-            count = bin == kHybridHardwareBin
-                ? bins[kHybridBinActiveGroupCountWord] * bins[kHybridBinMaxGroupClustersWord]
-                : 0u;
+            // With splitHw, route overflow strictly to the dedicated overflow HW args slot
+            // so Opaque / Opaque2S / lean Masked pipelines dispatch 0 workgroups and never
+            // compile the heavy overflow culling path.
+            count = (!splitHw && bin == kHybridHardwareBin) ? overflowCount : 0u;
         }
         bins[bin] = count;
         uint groups = bin == kHybridSoftwareBin ? count :
             (push.streamMode & kHybridStreamModeTessellation) != 0u ? count * 8u :
             (push.streamMode & kHybridStreamModeEnabled) != 0u ? count : (count + 31u) / 32u;
-        args[bin * 3u] = min(groups, kHybridDispatchWidth);
-        args[bin * 3u + 1u] = max(1u, (groups + kHybridDispatchWidth - 1u) / kHybridDispatchWidth);
-        args[bin * 3u + 2u] = 1u;
+        if (!(dualSw && bin == kHybridSoftwareDualArgsSlot)) {
+            args[bin * 3u] = min(groups, kHybridDispatchWidth);
+            args[bin * 3u + 1u] = max(1u, (groups + kHybridDispatchWidth - 1u) / kHybridDispatchWidth);
+            args[bin * 3u + 2u] = 1u;
+        }
+        if (splitHw && bin == kHybridHardwareBin) {
+            uint ovArgs = kHybridBinCount * 3u + 3u + 4u + 3u;
+            uint ovGroups = streamOverflow ? overflowCount : 0u;
+            args[ovArgs] = min(ovGroups, kHybridDispatchWidth);
+            args[ovArgs + 1u] = max(1u, (ovGroups + kHybridDispatchWidth - 1u) / kHybridDispatchWidth);
+            args[ovArgs + 2u] = 1u;
+        }
+        if (dualSw && bin == kHybridSoftwareBin) {
+            uint dualGroups = (count + 1u) >> 1u;
+            args[kHybridSoftwareDualArgsSlot * 3u] = min(dualGroups, kHybridDispatchWidth);
+            args[kHybridSoftwareDualArgsSlot * 3u + 1u] = max(1u, (dualGroups + kHybridDispatchWidth - 1u) / kHybridDispatchWidth);
+            args[kHybridSoftwareDualArgsSlot * 3u + 2u] = 1u;
+        }
         if (push.skipEmptyLateRaster != 0u && bin == kHybridSoftwareBin) {
             uint clearArgs = kHybridBinCount * 3u;
             args[clearArgs] = count != 0u ? (push.width + 63u) / 64u : 0u;

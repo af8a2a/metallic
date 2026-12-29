@@ -43,19 +43,28 @@ void classifyStreamCluster(uint3 group, uint lane, GPUDrivenStreamAssetPush push
     uint maxGroupClusters = bins[kHybridBinMaxGroupClustersWord];
     StructuredBuffer<GPUDrivenStreamAssetRasterBindings> raster =
         resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
+    uint classificationFlags = raster[0].classificationFlags;
     // P1 cull guarantees every queued item is eligible for exact classification.
     // Only the P0 comparison entry retains the dependent bindings/instance loads.
     if (checkHardware) {
+        uint resolvedFlags = 0u;
         bool needsCoverage = false;
         if (raster[0].gpuSceneInstanceBuffer != 0xffffffffu) {
             StructuredBuffer<GPUDrivenStreamAssetActiveGroup> groups = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetActiveGroup>>(push.activeGroupBuffer));
-            StructuredBuffer<GPUDrivenPreviewInstance> instances = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewInstance>>(raster[0].gpuSceneInstanceBuffer));
             GPUDrivenStreamAssetActiveGroup activeGrp = groups[record / maxGroupClusters];
-            uint resolvedFlags = resolveStreamGroupInstanceFlags(activeGrp.flags, instances[activeGrp.gpuSceneInstanceIndex].identity.w);
+            if ((activeGrp.flags & (kStreamAssemblyGroupFlagPart | kStreamAssemblyGroupFlagHasMatFlags)) ==
+                (kStreamAssemblyGroupFlagPart | kStreamAssemblyGroupFlagHasMatFlags)) {
+                resolvedFlags = resolveStreamGroupInstanceFlags(activeGrp.flags, 0u);
+            } else {
+                StructuredBuffer<GPUDrivenPreviewInstance> instances = resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewInstance>>(raster[0].gpuSceneInstanceBuffer));
+                resolvedFlags = resolveStreamGroupInstanceFlags(activeGrp.flags, instances[activeGrp.gpuSceneInstanceIndex].identity.w);
+            }
             needsCoverage = (resolvedFlags & kInstanceAlphaCoverage) != 0u;
         }
         if (raster[0].tessellationBuffer != 0xffffffffu || needsCoverage) {
-            if (lane == 0u) { hybridClassifyCluster(bins, kHybridHardwareBin, record, candidate); }
+            if (lane == 0u) {
+                hybridClassifyCluster(bins, resolveStreamHardwareBin(resolvedFlags, classificationFlags), record, candidate);
+            }
             return;
         }
     }
@@ -137,7 +146,27 @@ void classifyStreamCluster(uint3 group, uint lane, GPUDrivenStreamAssetPush push
                 break;
             }
         }
-        if (lane == 0u) { hybridClassifyCluster(bins, hardware ? kHybridHardwareBin : kHybridSoftwareBin, record, candidate); }
+        if (lane == 0u) {
+            uint targetBin = kHybridSoftwareBin;
+            if (hardware) {
+                if ((classificationFlags & kStreamClassificationSplitHardware) != 0u) {
+                    GPUDrivenStreamAssetActiveGroup activeGrp = groups[groupIndex];
+                    uint instFlags = 0u;
+                    if ((activeGrp.flags & (kStreamAssemblyGroupFlagPart | kStreamAssemblyGroupFlagHasMatFlags)) ==
+                        (kStreamAssemblyGroupFlagPart | kStreamAssemblyGroupFlagHasMatFlags)) {
+                        instFlags = resolveStreamGroupInstanceFlags(activeGrp.flags, 0u);
+                    } else if (raster[0].gpuSceneInstanceBuffer != 0xffffffffu) {
+                        StructuredBuffer<GPUDrivenPreviewInstance> instances =
+                            resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewInstance>>(raster[0].gpuSceneInstanceBuffer));
+                        instFlags = resolveStreamGroupInstanceFlags(activeGrp.flags, instances[activeGrp.gpuSceneInstanceIndex].identity.w);
+                    }
+                    targetBin = resolveStreamHardwareBin(instFlags, classificationFlags);
+                } else {
+                    targetBin = kHybridHardwareBin;
+                }
+            }
+            hybridClassifyCluster(bins, targetBin, record, candidate);
+        }
     } else {
         for (uint t = lane; t < triangleCount && !hardware; t += 32u) {
             uint3 tri = streamClassifyTriangle(triangleBaseByte, vertexCount, t, pages);
@@ -150,7 +179,27 @@ void classifyStreamCluster(uint3 group, uint lane, GPUDrivenStreamAssetPush push
         bool waveHardware = WaveActiveAnyTrue(hardware);
         if (WaveIsFirstLane() && waveHardware) { InterlockedOr(g_StreamBinHardware, 1u); }
         GroupMemoryBarrierWithGroupSync();
-        if (lane == 0u) { hybridClassifyCluster(bins, g_StreamBinHardware != 0u ? kHybridHardwareBin : kHybridSoftwareBin, record, candidate); }
+        if (lane == 0u) {
+            uint targetBin = kHybridSoftwareBin;
+            if (g_StreamBinHardware != 0u) {
+                if ((classificationFlags & kStreamClassificationSplitHardware) != 0u) {
+                    GPUDrivenStreamAssetActiveGroup activeGrp = groups[groupIndex];
+                    uint instFlags = 0u;
+                    if ((activeGrp.flags & (kStreamAssemblyGroupFlagPart | kStreamAssemblyGroupFlagHasMatFlags)) ==
+                        (kStreamAssemblyGroupFlagPart | kStreamAssemblyGroupFlagHasMatFlags)) {
+                        instFlags = resolveStreamGroupInstanceFlags(activeGrp.flags, 0u);
+                    } else if (raster[0].gpuSceneInstanceBuffer != 0xffffffffu) {
+                        StructuredBuffer<GPUDrivenPreviewInstance> instances =
+                            resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewInstance>>(raster[0].gpuSceneInstanceBuffer));
+                        instFlags = resolveStreamGroupInstanceFlags(activeGrp.flags, instances[activeGrp.gpuSceneInstanceIndex].identity.w);
+                    }
+                    targetBin = resolveStreamHardwareBin(instFlags, classificationFlags);
+                } else {
+                    targetBin = kHybridHardwareBin;
+                }
+            }
+            hybridClassifyCluster(bins, targetBin, record, candidate);
+        }
     }
 }
 
