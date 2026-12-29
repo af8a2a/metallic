@@ -289,8 +289,7 @@ Result<> MeshletStreamRuntime::cmdPreTraversal(CommandBuffer& commandBuffer, con
     }
     const bool pageTablePatched = pageTableMutationSerial_ != mutationBeforePatches;
     if (pageTablePatched && quiescentCutState_) {
-        quiescentCutState_->valid = false;
-        quiescentCutState_->stableFrames = 0;
+        quiescentCutState_->invalidate();
     }
 
     result = updateParamsBuffer(frame);
@@ -360,6 +359,7 @@ Result<> MeshletStreamRuntime::cmdPreTraversal(CommandBuffer& commandBuffer, con
          quiescentCutState_ &&
          quiescentCutState_->stableFrames >= 2u);
     const bool canReuseQuiescentCut =
+        frame.allowTemporalCutReuse &&
         !hasAnimatedAssemblies &&
         !lodTransitionTelemetry_ &&
         !frame.benchmarkDemandTraversal &&
@@ -447,14 +447,115 @@ Result<> MeshletStreamRuntime::cmdPreTraversal(CommandBuffer& commandBuffer, con
     }
 
     if (!clusterRtxEnabled_) { return result; }
-    result = buildBlasInputs(commandBuffer, checkpoint);
-    if (!result) {
-        return result;
-    }
-    if (checkpoint) { checkpoint("BeforeBlasBuild"); }
-    result = cmdBuildBlas(commandBuffer, checkpoint);
-    if (!result) {
-        return result;
+    // P1-3: Skip redundant RT representation classify/cut + BLAS passes on smooth
+    // zero-change moving frames (bounded by scale-invariant <=min(2.0m, 0.002*R)
+    // translation, <=8.1 deg rotation, and at most 3 consecutive skipped frames).
+    const float rtHysteresisMaxDelta = std::min(
+        2.0f,
+        std::max(finiteOr(drawBounds_.radius(), 1.0f), 1e-3f) * 0.002f);
+    const float rtHysteresisMaxDeltaSq = rtHysteresisMaxDelta * rtHysteresisMaxDelta;
+    auto rtCutWithinHysteresis = [rtHysteresisMaxDeltaSq](const QuiescentCutState::Signature& prev,
+                                                          const QuiescentCutState::Signature& curr) -> bool {
+        if (prev.lodPixelError != curr.lodPixelError ||
+            prev.displacementBound != curr.displacementBound ||
+            prev.enableGpuLodSelection != curr.enableGpuLodSelection ||
+            prev.selectedLodLevel != curr.selectedLodLevel ||
+            prev.rtLodPolicyRevision != curr.rtLodPolicyRevision ||
+            prev.sceneTransformRevision != curr.sceneTransformRevision ||
+            prev.sceneVisibilityRevision != curr.sceneVisibilityRevision ||
+            prev.pageTableMutationSerial != curr.pageTableMutationSerial ||
+            prev.clasPublicationRevision != curr.clasPublicationRevision ||
+            prev.clasBuiltPageCount != curr.clasBuiltPageCount ||
+            prev.streamAssemblyRevision != curr.streamAssemblyRevision ||
+            prev.streamVoxelRevision != curr.streamVoxelRevision ||
+            prev.shadingStateRevision != curr.shadingStateRevision ||
+            prev.sceneMaterialRevision != curr.sceneMaterialRevision ||
+            prev.instanceMetaContentRevision != curr.instanceMetaContentRevision ||
+            prev.gpuSceneInstanceHandle != curr.gpuSceneInstanceHandle ||
+            prev.viewport != curr.viewport ||
+            prev.clipOrtho != curr.clipOrtho ||
+            prev.upProjection[3] != curr.upProjection[3]) {
+            return false;
+        }
+        const float dx = curr.eye[0] - prev.eye[0];
+        const float dy = curr.eye[1] - prev.eye[1];
+        const float dz = curr.eye[2] - prev.eye[2];
+        if (dx * dx + dy * dy + dz * dz > rtHysteresisMaxDeltaSq) { return false; }
+        const float pfx = prev.center[0] - prev.eye[0];
+        const float pfy = prev.center[1] - prev.eye[1];
+        const float pfz = prev.center[2] - prev.eye[2];
+        const float cfx = curr.center[0] - curr.eye[0];
+        const float cfy = curr.center[1] - curr.eye[1];
+        const float cfz = curr.center[2] - curr.eye[2];
+        const float plen = std::sqrt(pfx * pfx + pfy * pfy + pfz * pfz);
+        const float clen = std::sqrt(cfx * cfx + cfy * cfy + cfz * cfz);
+        if (plen <= 1e-6f || clen <= 1e-6f) { return false; }
+        const float cosAngle = (pfx * cfx + pfy * cfy + pfz * cfz) / (plen * clen);
+        return cosAngle >= 0.990f;
+    };
+    const bool canSkipRtBlasHysteresis =
+        frame.allowTemporalCutReuse &&
+        tlasBuilt_ &&
+        *blasCacheInitialized_ &&
+        fallbacksReady &&
+        !hasAnimatedAssemblies &&
+        !lodTransitionTelemetry_ &&
+        !frame.benchmarkDemandTraversal &&
+        !frame.frontierTailDiagnostics &&
+        !frame.persistentFrontierQueue &&
+        !currentFramePrefetch_ &&
+        !pageTablePatched &&
+        currentFrameUploadCount_ == 0 &&
+        currentFrameOrderedUploadCount_ == 0 &&
+        pendingClasPages_.empty() &&
+        pendingDynamicClasPages_.empty() &&
+        !tessellation_ &&
+        !clasSkinning_ &&
+        !hasDynamicGeometry_ &&
+        !pendingDynamicBlasRebuild_ &&
+        !pendingDynamicFallbackBlasRebuild_ &&
+        recentBlasHeader_.blasBuildCount == 0u &&
+        recentBlasHeader_.dirtyInstances == 0u &&
+        recentBlasHeader_.semanticChangeCount == 0u &&
+        recentBlasHeader_.missingClasInstances == 0u &&
+        recentBlasHeader_.storageRejected == 0u &&
+        quiescentCutState_ &&
+        quiescentCutState_->rtCutValid &&
+        quiescentCutState_->rtCutSkippedFrames < 3u &&
+        lastConsumedFeedbackFrame_ != 0u &&
+        rtCutWithinHysteresis(quiescentCutState_->rtCutSignature, currentSignature);
+
+    if (canSkipRtBlasHysteresis) {
+        auto state = quiescentCutState_;
+        const uint32_t nextSkipped = state->rtCutSkippedFrames + 1u;
+        auto commit = std::make_shared<SubmissionTransaction>(
+            [state, nextSkipped]() { state->rtCutSkippedFrames = nextSkipped; },
+            [state]() { state->rtCutValid = false; state->rtCutSkippedFrames = 0; });
+        if (auto added = commandBuffer.addSubmissionTransaction(std::move(commit)); !added) { return added; }
+    } else {
+        result = buildBlasInputs(commandBuffer, checkpoint);
+        if (!result) {
+            return result;
+        }
+        if (checkpoint) { checkpoint("BeforeBlasBuild"); }
+        result = cmdBuildBlas(commandBuffer, checkpoint);
+        if (!result) {
+            return result;
+        }
+        if (quiescentCutState_) {
+            auto state = quiescentCutState_;
+            const uint64_t builtFrame = frameIndex_;
+            const bool allowCache = !hasAnimatedAssemblies && !hasDynamicGeometry_;
+            auto commit = std::make_shared<SubmissionTransaction>(
+                [state, currentSignature, builtFrame, allowCache]() {
+                    state->rtCutSignature = currentSignature;
+                    state->rtCutBuiltFrame = builtFrame;
+                    state->rtCutSkippedFrames = 0;
+                    state->rtCutValid = allowCache;
+                },
+                [state]() { state->rtCutValid = false; state->rtCutSkippedFrames = 0; });
+            if (auto added = commandBuffer.addSubmissionTransaction(std::move(commit)); !added) { return added; }
+        }
     }
     result = cmdBuildTessellation(commandBuffer, frame, checkpoint);
     if (!result) { return result; }
@@ -583,7 +684,7 @@ void MeshletStreamRuntime::setStreamAssemblyView(const StreamAssemblyBindingView
     streamAssemblyView_ = view;
     if (changed) {
         ++streamAssemblyRevision_;
-        if (quiescentCutState_) { quiescentCutState_->valid = false; quiescentCutState_->stableFrames = 0; }
+        if (quiescentCutState_) { quiescentCutState_->invalidate(); }
         if (assemblyRayShadowCache_) { assemblyRayShadowCache_->expandedValid = false; assemblyRayShadowCache_->tlasValid = false; }
     }
     if (view.valid() && view.slotCount > 0u && device_ != nullptr && registry_ != nullptr) {
@@ -778,8 +879,7 @@ void MeshletStreamRuntime::setStreamVoxelView(const StreamVoxelBindingView& view
     if (changed) {
         ++streamVoxelRevision_;
         if (quiescentCutState_) {
-            quiescentCutState_->valid = false;
-            quiescentCutState_->stableFrames = 0;
+            quiescentCutState_->invalidate();
         }
         if (clusterRtxEnabled_) {
             topLevelBuildPending_ = true;
@@ -1487,8 +1587,7 @@ void MeshletStreamRuntime::setSceneMaterialRevision(uint64_t revision)
     if (revision != sceneMaterialRevision_) {
         sceneMaterialRevision_ = revision;
         if (quiescentCutState_) {
-            quiescentCutState_->valid = false;
-            quiescentCutState_->stableFrames = 0;
+            quiescentCutState_->invalidate();
         }
         if (assemblyRayShadowCache_) {
             assemblyRayShadowCache_->tlasValid = false;
@@ -3023,8 +3122,7 @@ Result<> MeshletStreamRuntime::cmdEndDynamicPageWrite(
             fallbackBuild_->retainForDynamicGeometry = true;
         }
         if (quiescentCutState_) {
-            quiescentCutState_->valid = false;
-            quiescentCutState_->stableFrames = 0;
+            quiescentCutState_->invalidate();
         }
         if (assemblyRayShadowCache_) {
             assemblyRayShadowCache_->expandedValid = false;

@@ -711,7 +711,9 @@ Result<> StreamerSubsystem::recordSceneTraversal(PreparedSceneResources& prepare
     RenderGraphExecutionContext::ProfileScope rtCutProfile;
     RenderGraphExecutionContext::ProfileScope tessellationClasProfile;
     const bool profilePrepare = context.properties().value("benchmarkPrepareProfile", false);
-    const auto result = prepared.geometry->cmdPreTraversal(context.commandBuffer(), view,
+    MeshletStreamFrameDesc resolvedView = view;
+    resolvedView.allowTemporalCutReuse = context.properties().value("allowTemporalCutReuse", true);
+    const auto result = prepared.geometry->cmdPreTraversal(context.commandBuffer(), resolvedView,
         [&](std::string_view point) {
             if (point == "BeforeStreamUpdates") { phaseProfile.next("Page updates"); }
             else if (point == "AfterStreamUpdates") { phaseProfile.next("Priority clear"); }

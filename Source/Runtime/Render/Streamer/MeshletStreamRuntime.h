@@ -814,6 +814,10 @@ struct MeshletStreamFrameDesc {
     bool freezeSourceResidency = false;
     // Measure demand against frozen source mappings while still evaluating cuts.
     bool benchmarkDemandTraversal = false;
+    // Allow quiescent static-cut reuse and smooth moving-frame RT/BLAS hysteresis
+    // skipping. RenderGraph callers enable this; raw direct callers default false
+    // to preserve per-frame GPU traversal and RT LOD history token inspection.
+    bool allowTemporalCutReuse = false;
     uint32_t diagnosticBlasResetEpoch = 0;
     uint32_t diagnosticBlasStorageBytes = 0;
     StreamCLASTessellationSettings rtTessellation;
@@ -1459,6 +1463,19 @@ private:
         uint64_t builtFrame = 0;
         uint32_t stableFrames = 0;
         Signature signature{};
+        // P1-3: RT/BLAS hysteresis cache for smooth zero-change moving frames.
+        bool rtCutValid = false;
+        uint64_t rtCutBuiltFrame = 0;
+        uint32_t rtCutSkippedFrames = 0;
+        Signature rtCutSignature{};
+
+        void invalidate()
+        {
+            valid = false;
+            stableFrames = 0;
+            rtCutValid = false;
+            rtCutSkippedFrames = 0;
+        }
     };
     std::shared_ptr<QuiescentCutState> quiescentCutState_ = std::make_shared<QuiescentCutState>();
     struct AssemblyRayShadowCache {

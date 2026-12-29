@@ -888,7 +888,7 @@ void MeshletStreamRuntime::reset()
     distributedPageDemand_ = false;
     currentFrameDistributedDemand_ = true;
     currentFrameQuiescentCutReused_ = false;
-    if (quiescentCutState_) { quiescentCutState_->valid = false; quiescentCutState_->stableFrames = 0; }
+    if (quiescentCutState_) { quiescentCutState_->invalidate(); }
     if (assemblyRayShadowCache_) { *assemblyRayShadowCache_ = {}; }
     rtIndirectArgsBuffer_.reset();
     rtIndirectArgsHandle_ = {};

@@ -157,7 +157,7 @@ METALLIC_STREAM_ASM_PUBLIC struct StreamAssemblyExpandPush
     METALLIC_STREAM_ASM_PUBLIC uint32_t assemblyInstanceCount;
     METALLIC_STREAM_ASM_PUBLIC uint32_t skinBoneCount;
     METALLIC_STREAM_ASM_PUBLIC uint32_t runtimeTransformCapacity;
-    METALLIC_STREAM_ASM_PUBLIC uint32_t phase; // 0 = reset stats/voxels/occluded, 1 = early expand, 2 = publish drawIndirect+occArgs, 3 = late HZB recovery
+    METALLIC_STREAM_ASM_PUBLIC uint32_t phase; // 0 = reset stats/voxels/occluded/expanded, 1 = early expand, 2 = publish drawIndirect+occArgs, 3 = late HZB recovery, 4 = publish expandedArgs
     METALLIC_STREAM_ASM_PUBLIC uint32_t voxelDynamicInstancesBuffer;
     METALLIC_STREAM_ASM_PUBLIC uint32_t voxelStatsBuffer;
     METALLIC_STREAM_ASM_PUBLIC uint32_t voxelDynamicInstanceCapacity;
@@ -167,6 +167,8 @@ METALLIC_STREAM_ASM_PUBLIC struct StreamAssemblyExpandPush
     METALLIC_STREAM_ASM_PUBLIC uint32_t rasterBindingsBuffer;
     METALLIC_STREAM_ASM_PUBLIC uint32_t occludedAssembliesBuffer;
     METALLIC_STREAM_ASM_PUBLIC uint32_t occludedAssemblyCapacity;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t expandedAssembliesBuffer;
+    METALLIC_STREAM_ASM_PUBLIC uint32_t expandedAssemblyCapacity;
 };
 
 // 16 B deterministic mapping from a virtual shadow/RT instance slot to (assemblyInstance, part).
@@ -215,7 +217,7 @@ static_assert(sizeof(StreamAssemblyBoneInfluence) == 8);
 static_assert(sizeof(StreamAssemblyInstance) == 176);
 static_assert(sizeof(StreamAssemblyRuntimeTransform) == 64);
 static_assert(sizeof(StreamAssemblyExpandStats) == 32);
-static_assert(sizeof(StreamAssemblyExpandPush) == 120);
+static_assert(sizeof(StreamAssemblyExpandPush) == 128);
 static_assert(sizeof(StreamAssemblyInstanceSlot) == 16);
 static_assert(sizeof(StreamAssemblyRayShadowPush) == 96);
 } // namespace metallic::render

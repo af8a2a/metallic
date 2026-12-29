@@ -11,12 +11,16 @@
 namespace metallic::render {
 namespace {
 
-constexpr uint32_t kVoxelIndirectBufferWords = 32u;
-constexpr uint64_t kVoxelIndirectDynCullByteOffset    = 0u;
-constexpr uint64_t kVoxelIndirect1x1PerspByteOffset   = 16u;
-constexpr uint64_t kVoxelIndirectMultiPerspByteOffset = 32u;
-constexpr uint64_t kVoxelIndirect1x1OrthoByteOffset   = 48u;
-constexpr uint64_t kVoxelIndirectMultiOrthoByteOffset = 64u;
+constexpr uint32_t kVoxelIndirectBufferWords = 64u;
+constexpr uint64_t kVoxelIndirectDynCullByteOffset      = 0u;
+constexpr uint64_t kVoxelIndirect1x1PerspByteOffset     = 16u;
+constexpr uint64_t kVoxelIndirectMulti0PerspByteOffset  = 32u;
+constexpr uint64_t kVoxelIndirectMulti1PerspByteOffset  = 48u;
+constexpr uint64_t kVoxelIndirectMulti2PerspByteOffset  = 64u;
+constexpr uint64_t kVoxelIndirect1x1OrthoByteOffset     = 80u;
+constexpr uint64_t kVoxelIndirectMulti0OrthoByteOffset  = 96u;
+constexpr uint64_t kVoxelIndirectMulti1OrthoByteOffset  = 112u;
+constexpr uint64_t kVoxelIndirectMulti2OrthoByteOffset  = 128u;
 
 Result<> synchronizeComputeRW(CommandBuffer& commands)
 {
@@ -392,18 +396,24 @@ Result<> StreamVoxelRasterizer::recordRasterize(
         if (auto r = commands.synchronize({.buffers = {&pass2ArgsBarrier, 1}}); !r) { return r; }
     }
 
-    // Step 4 (Pass 2): Flat 1x1 + Single-Copy-DDA Wave32 Multi-Pixel Brick Rasterization.
-    // Inactive camera projection pair has groupCountX == 0 (hardware no-op); 1x1 & Multi overlap barrier-free.
-    auto dispatchPass2 = [&](ComputePipeline& pipe, uint64_t argsOffset) -> Result<> {
+    // Step 4 (Pass 2, P1-2): Front-to-back 2-bucket barrier-free coarse depth rasterization (Near -> Far + 1x1).
+    // Inactive camera projection pair has groupCountX == 0 (hardware no-op). Near bucket launches first into
+    // the warp scheduler to warm pixelBuffer L2 depth for back-layer Far + 1x1 Early-Z without draining SMs
+    // (pixelBuffer depth updates are monotonic reverse-Z InterlockedMax, so barrier-free overlap is exact).
+    auto dispatchPass2 = [&](ComputePipeline& pipe, uint64_t argsOffset, uint32_t bucketPhase) -> Result<> {
+        push.phase = bucketPhase;
         if (auto r = commands.bindExecution(pipe.execution(), &push, sizeof(push)); !r) { return r; }
         auto slice = p.indirectArgs->slice({argsOffset, 12u});
         if (!slice) { return makeError(slice.error()); }
         return commands.dispatchIndirect(*slice);
     };
-    if (auto r = dispatchPass2(*p.raster1x1PerspPipeline, kVoxelIndirect1x1PerspByteOffset); !r) { return r; }
-    if (auto r = dispatchPass2(*p.rasterMultiPerspPipeline, kVoxelIndirectMultiPerspByteOffset); !r) { return r; }
-    if (auto r = dispatchPass2(*p.raster1x1OrthoPipeline, kVoxelIndirect1x1OrthoByteOffset); !r) { return r; }
-    if (auto r = dispatchPass2(*p.rasterMultiOrthoPipeline, kVoxelIndirectMultiOrthoByteOffset); !r) { return r; }
+    // Bucket 0 (Near) launches first into GPU SMs; Bucket 1 (Far) + Pass 2a (1x1) overlap its tail barrier-free.
+    if (auto r = dispatchPass2(*p.rasterMultiPerspPipeline, kVoxelIndirectMulti0PerspByteOffset, 0u); !r) { return r; }
+    if (auto r = dispatchPass2(*p.rasterMultiOrthoPipeline, kVoxelIndirectMulti0OrthoByteOffset, 0u); !r) { return r; }
+    if (auto r = dispatchPass2(*p.rasterMultiPerspPipeline, kVoxelIndirectMulti1PerspByteOffset, 1u); !r) { return r; }
+    if (auto r = dispatchPass2(*p.rasterMultiOrthoPipeline, kVoxelIndirectMulti1OrthoByteOffset, 1u); !r) { return r; }
+    if (auto r = dispatchPass2(*p.raster1x1PerspPipeline, kVoxelIndirect1x1PerspByteOffset, 0u); !r) { return r; }
+    if (auto r = dispatchPass2(*p.raster1x1OrthoPipeline, kVoxelIndirect1x1OrthoByteOffset, 0u); !r) { return r; }
 
     return synchronizeVoxelOutput(commands);
 }
