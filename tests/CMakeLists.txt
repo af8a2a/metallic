@@ -635,6 +635,7 @@ add_metallic_rhi_subsystem_tests(MetallicRHITestsRenderGraph
     rhi/RenderGraphAccelerationStructureTests.cpp
     rhi/SceneAccelerationStructurePassTests.cpp
     rhi/RenderGraphComputeStageTests.cpp
+    rhi/TemporalAATests.cpp
     rhi/RenderingTests.cpp
 )
 

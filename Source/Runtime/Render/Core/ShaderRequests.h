@@ -644,6 +644,11 @@ inline ShaderRequest makeColorResizeShaderRequest()
     return {.module = "Features/PostProcess/ColorResize", .entry = "colorResizeMain"};
 }
 
+inline ShaderRequest makeTemporalAAShaderRequest()
+{
+    return {.module = "Features/PostProcess/TemporalAA", .entry = "temporalAAMain"};
+}
+
 inline ShaderRequest makeEditorDisplayShaderRequest(const char* entry, bool hdr,
     bool scRgbImage, bool sRGBAttachment, const std::string& whiteNits)
 {

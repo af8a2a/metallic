@@ -155,6 +155,7 @@ inline std::vector<ShaderRequest> builtinShaderWarmupRequests(const std::string&
     add("Features/PostProcess/StreamlineDLSSSupport", {"streamlineDlssDepthVertexMain", "streamlineDlssDepthFragmentMain", "streamlineDlssAlphaMain", "streamlineDlssBiasMaskMain"});
     add("Features/PostProcess/UpscalerGuideResolve", {"upscalerGuideResolveMain"});
     requests.push_back(makeColorResizeShaderRequest());
+    requests.push_back(makeTemporalAAShaderRequest());
     add("Features/ReSTIR/RTXDIComposite", {"rtxdiCompositeMain"});
     add("Features/ReSTIR/RTXDIConfidence", {"rtxdiConfidenceMain"});
     add("Features/Samples/BunnyWireframe", {"bunnyWireframeVertexMain", "bunnyWireframeFragmentMain"});
