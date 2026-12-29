@@ -57,41 +57,17 @@ Result<> ScenePathTracePass::declareResourceRequests(
 
 Result<> ScenePathTracePass::execute(RenderGraphExecutionContext& context)
 {
-    std::string splitLog;
-    if (!validateTraversalBackend(context.properties(), splitLog) ||
-        rayPipelineEnabled(context.properties()) != compiledRayPipeline_ ||
-        useVkGltfBsdf(context.properties()) != compiledVkGltf_ ||
-        useSimpleBSDF(context.properties()) != compiledSimpleBSDF_ ||
-        boolProperty(context.properties(), "shaderExecutionReorder", false) != compiledInvocationReorder_ ||
-        boolProperty(context.properties(), "shaderExecutionReorderShadow", true) != compiledInvocationReorderShadow_) {
-        spdlog::error("ScenePathTracePass traversal backend changed without a valid graph recompile: {}", splitLog);
+    std::string log;
+    const auto options = PathTracePlan::parse(context.properties(), planMode(), context.width(), context.height(), log);
+    if (!options) {
+        spdlog::error("ScenePathTracePass: {}", log);
+        return makeError(options.error());
+    }
+    if (*options != compiledPlan_.options) {
+        spdlog::error("ScenePathTracePass path configuration changed without recompiling the graph");
         return makeError(Error::InvalidArgument);
     }
-    if (!validatePrimaryGuideSplit(context.properties(), splitLog)) {
-        spdlog::error("{}", splitLog);
-        return makeError(Error::Unsupported);
-    }
-    if (boolProperty(context.properties(), "splitPrimaryGuides", false) != compiledSplitPrimaryGuides_) {
-        spdlog::error("ScenePathTracePass splitPrimaryGuides changed without recompiling the graph");
-        return makeError(Error::InvalidArgument);
-    }
-    if (!validateWavefrontPathTrace(context.properties(), splitLog)) {
-        spdlog::error("{}", splitLog);
-        return makeError(Error::Unsupported);
-    }
-    if (boolProperty(context.properties(), "wavefrontPathTrace", false) != compiledWavefrontPathTrace_) {
-        spdlog::error("ScenePathTracePass wavefrontPathTrace changed without recompiling the graph");
-        return makeError(Error::InvalidArgument);
-    }
-    if (!validateRayMaterialQueue(context.properties(), splitLog)) {
-        spdlog::error("{}", splitLog);
-        return makeError(Error::Unsupported);
-    }
-    if (boolProperty(context.properties(), "rayMaterialQueue", false) != compiledRayMaterialQueue_) {
-        spdlog::error("ScenePathTracePass rayMaterialQueue changed without recompiling the graph");
-        return makeError(Error::InvalidArgument);
-    }
-    if (compiledRayMaterialQueue_ && pendingRayMaterialStatus_.statusBuffer != nullptr &&
+    if (compiledPlan_.options.rayMaterialQueue() && pendingRayMaterialStatus_.statusBuffer != nullptr &&
         (!pendingRayMaterialStatus_.completion.valid() || pendingRayMaterialStatus_.completion.isComplete())) {
         Buffer* prevStatusBuffer = pendingRayMaterialStatus_.statusBuffer;
         pendingRayMaterialStatus_ = {};
@@ -102,35 +78,6 @@ Result<> ScenePathTracePass::execute(RenderGraphExecutionContext& context)
             spdlog::error("[ScenePathTracePass] {}", statusLog);
             return statusResult;
         }
-    }
-    if (!validateInlineComputeRoot(context.properties(), splitLog)) {
-        spdlog::error("{}", splitLog);
-        return makeError(Error::Unsupported);
-    }
-    if (inlineComputeRootEnabled(context.properties()) != compiledInlineComputeRoot_) {
-        spdlog::error("ScenePathTracePass inlineComputeRoot changed without recompiling the graph");
-        return makeError(Error::InvalidArgument);
-    }
-    if (!validateTrustedSceneParameters(context.properties(), splitLog)) {
-        spdlog::error("{}", splitLog);
-        return makeError(Error::Unsupported);
-    }
-    if (trustedSceneParametersEnabled(context.properties()) != compiledTrustedSceneParameters_) {
-        spdlog::error("ScenePathTracePass trustedSceneParameters changed without recompiling the graph");
-        return makeError(Error::InvalidArgument);
-    }
-    if (boolProperty(context.properties(), "textureFeedbackWave", false) != compiledTextureFeedbackWaveRequested_) {
-        spdlog::error("ScenePathTracePass textureFeedbackWave changed without recompiling the graph");
-        return makeError(Error::InvalidArgument);
-    }
-    if (!validateTextureFeedbackWaveHistogram(context.properties(), splitLog)) {
-        spdlog::error("{}", splitLog);
-        return makeError(Error::Unsupported);
-    }
-    if (boolProperty(context.properties(), "diagnosticTextureFeedbackWaveHistogram", false) !=
-        compiledTextureFeedbackWaveHistogramRequested_) {
-        spdlog::error("ScenePathTracePass diagnosticTextureFeedbackWaveHistogram changed without recompiling the graph");
-        return makeError(Error::InvalidArgument);
     }
     if (errorProgram_.valid()) {
         for (const char* name : {"color", "albedo", "specularAlbedo", "normalRoughness",
@@ -160,9 +107,9 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
     // StreamerSubsystem publishes geometry, material tables and RTAS together;
     // a pass never resolves an authored path midway through this frame.
     if (sceneResources_.revision() != sceneResourceRevision_) {
-        if (!validateMaterialTarget(syncLog)) {
+        if (auto result = compiledPlan_.options.validateMaterialTarget(sceneResources_.materialBinding().get(), syncLog); !result) {
             spdlog::error("{}", syncLog);
-            return makeError(Error::Unsupported);
+            return result;
         }
         sceneResourceRevision_ = sceneResources_.revision();
         resetAccumulation_ = true;
@@ -180,7 +127,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
     }
     MeshletStreamDeferredGPUResourcesView diagnosticStream;
     VisibilityBufferFrameInfo diagnosticInfo{};
-    if (diagnosticUsesVisibilityStream()) {
+    if (compiledPlan_.options.diagnosticVisibilityStream) {
         const auto metadata = context.inputBuffer("rasterInfo");
         const auto* gpuScene = context.subsystem<GPUSceneSubsystem>();
         auto* accelerationStructure = context.inputAccelerationStructure("accelerationStructure");
@@ -206,7 +153,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
         diagnosticStream = *stream;
     }
     if (!environment.valid()) {
-        if (compiledRayMaterialQueue_) {
+        if (compiledPlan_.options.rayMaterialQueue()) {
             if (const auto statusOut = context.outputBuffer("rayMaterialQueueStatus"); statusOut.valid()) {
                 if (void* mapped = statusOut.buffer()->map()) {
                     const RayMaterialQueueFrameStatus empty{};
@@ -218,7 +165,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
         }
         return {};
     }
-    if (!compiledPhysicalAtmosphere_ &&
+    if (!compiledPlan_.physicalAtmosphere &&
         environment.source == environment::EnvironmentSource::PhysicalAtmosphere &&
         device_ != nullptr && graphicsQueue_ != nullptr) {
         if (auto idleResult = device_->waitIdle(); !idleResult) {
@@ -308,8 +255,8 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
     TextureView* const environmentTextureViews[] = {environmentTextureView};
     TextureView* const environmentImportancePdfViews[] = {environmentImportancePdfView};
     TextureView* const punctualPdfViews[] = {lights_.lightPdfView()};
-    const bool useOpenPBR = useOpenPBRBsdf(properties());
-    const bool exportGuides = exportDenoiserGuides(properties());
+    const bool useOpenPBR = compiledPlan_.options.openPBR();
+    const bool exportGuides = compiledPlan_.options.exportGuides;
     TextureHandle albedo = exportGuides ? context.outputTexture("albedo") : TextureHandle{};
     TextureHandle specularAlbedo = exportGuides ? context.outputTexture("specularAlbedo") : TextureHandle{};
     TextureHandle normalRoughness = exportGuides ? context.outputTexture("normalRoughness") : TextureHandle{};
@@ -318,11 +265,11 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
     TextureHandle specularHitDistance = exportGuides ? context.outputTexture("specularHitDistance") : TextureHandle{};
     TextureHandle depth = exportGuides ? context.outputTexture("depth") : TextureHandle{};
 
-    uint32_t cacheMode = cacheMode_;
+    uint32_t cacheMode = compiledPlan_.options.sharc ? kScenePathTraceCacheModeSharc : kScenePathTraceCacheModeOff;
     ComputeKernel* renderProgram = &programs_[static_cast<size_t>(PathTracePermutation::Base)];
     bool wavefrontValid = false;
     bool rayMaterialValid = false;
-    if (compiledWavefrontPathTrace_) {
+    if (compiledPlan_.options.wavefront()) {
         const size_t wfSlot = cacheMode == kScenePathTraceCacheModeSharc ? 1u : 0u;
         if (cacheMode == kScenePathTraceCacheModeSharc &&
             (!wavefrontShadeOpaquePrograms_[1].valid() ||
@@ -337,7 +284,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
             wavefrontShadeOpaquePrograms_[activeSlot].valid() &&
             wavefrontShadeComplexPrograms_[activeSlot].valid();
         renderProgram = &wavefrontShadeOpaquePrograms_[activeSlot];
-    } else if (compiledRayMaterialQueue_) {
+    } else if (compiledPlan_.options.rayMaterialQueue()) {
         rayMaterialValid = rayMaterialQueue_.valid() &&
             std::all_of(rayMaterialPrograms_.begin(), rayMaterialPrograms_.end(),
                 [](const ComputeKernel& program) { return program.valid(); });
@@ -353,14 +300,13 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
             renderProgram = &programs_[static_cast<size_t>(PathTracePermutation::SharcQuery)];
         }
     }
-    cacheMode_ = cacheMode;
 
     if (!color.valid() ||
         color.view() == nullptr ||
         renderProgram == nullptr ||
-        !(compiledWavefrontPathTrace_ ? wavefrontValid :
-            (compiledRayMaterialQueue_ ? rayMaterialValid :
-                (compiledRayPipeline_ ? rayProgram_.valid() : renderProgram->valid()))) ||
+        !(compiledPlan_.options.wavefront() ? wavefrontValid :
+            (compiledPlan_.options.rayMaterialQueue() ? rayMaterialValid :
+                (compiledPlan_.options.rayPipeline() ? rayProgram_.valid() : renderProgram->valid()))) ||
         !sceneResources_.valid() ||
         materialTextureViews[0] == nullptr ||
         environmentTextureView == nullptr ||
@@ -524,7 +470,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
         viewConstants.jitter[0] = view->jitter[0];
         viewConstants.jitter[1] = view->jitter[1];
     }
-    if (diagnosticUsesVisibilityStream()) {
+    if (compiledPlan_.options.diagnosticVisibilityStream) {
         std::memcpy(viewConstants.current.eye, diagnosticInfo.eye, sizeof(viewConstants.current.eye));
         std::memcpy(viewConstants.current.center, diagnosticInfo.center, sizeof(viewConstants.current.center));
         std::memcpy(viewConstants.current.upProjection, diagnosticInfo.upProjection, sizeof(viewConstants.current.upProjection));
@@ -598,7 +544,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
     TextureView* atmosphereSkyViews[]{environment.skyView};
     TextureView* const atmosphereCloudShadowViews[] = {environment.cloudShadowView};
     const auto* prepared = context.preparedScene();
-    const auto streamGeometry = diagnosticUsesVisibilityStream() ? diagnosticStream :
+    const auto streamGeometry = compiledPlan_.options.diagnosticVisibilityStream ? diagnosticStream :
         (prepared && prepared->geometry ? prepared->geometry->deferredGpuResources() : MeshletStreamDeferredGPUResourcesView{});
     RayTracingAccelerationStructure* boundAccelerationStructure = nullptr;
     if (!visibilityDeferred_) {
@@ -713,12 +659,12 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
     bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, materialValues), .buffer = sceneResources_.materialBinding()->valueBuffer()
         ? sceneResources_.materialBinding()->valueBuffer() : sceneResources_.materialBuffer()});
     bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, materialSampler), .sampler = &materialSampler_});
-    if (pathDiagnosticsEnabled()) {
+    if (compiledPlan_.options.pathDiagnostics()) {
         auto diagnostic = context.outputTexture("pathDiagnostics");
         bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(ScenePathDiagnosticResourceParameters, pathDiagnostics),
             .textureView = diagnostic.view()});
     }
-    if (compiledGroomRayTracing_) {
+    if (compiledPlan_.groomRayTracing) {
         const auto* groomSub = context.subsystem<GroomSubsystem>();
         const auto simSegments = context.inputBuffer("simulatedSegments");
         Buffer* groomSegBuf = sceneResources_.materialBuffer();
@@ -738,13 +684,9 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
             groomMatBuf = gsnap.materialsBuffer.get();
             if (auto r = context.commandBuffer().retainResource(gsnap.materialsBuffer); !r) { return r; }
         }
-        if (compiledWavefrontPathTrace_) {
-            bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneWavefrontResourceParameters, groomSegments), .buffer = groomSegBuf});
-            bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneWavefrontResourceParameters, groomMaterials), .buffer = groomMatBuf});
-        } else {
-            bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneGroomResourceParameters, groomSegments), .buffer = groomSegBuf});
-            bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneGroomResourceParameters, groomMaterials), .buffer = groomMatBuf});
-        }
+        const auto layout = compiledPlan_.resourceLayout();
+        bindings.push_back({.binding = layout.groomSegments, .buffer = groomSegBuf});
+        bindings.push_back({.binding = layout.groomMaterials, .buffer = groomMatBuf});
     }
     if (visibilityDeferred_) {
         std::erase_if(bindings, [](const auto& binding) {
@@ -768,7 +710,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
         bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, regirGrid), .buffer = lights_.reGIRBuffer()});
         bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(SceneResourceParameters, lightsPdf), .textureViews = {punctualPdfViews, 1}});
     }
-    if (sceneResources_.materialBinding()->strictlyOpaqueShadows() && !compiledGroomRayTracing_) {
+    if (sceneResources_.materialBinding()->strictlyOpaqueShadows() && !compiledPlan_.groomRayTracing) {
         push.deferredSettings |= kScenePathTraceStrictOpaqueShadows;
     }
     MaterialBinningResult materialBins;
@@ -1036,7 +978,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
                     lightGrid->iesProfiles == nullptr));
         bool fastPathAtmosphereCovers = false;
         if (hasFastPathPrograms && materialBinningEnabled(context.properties()) && !hasValuePrograms() &&
-            !pathDiagnosticsEnabled() &&
+            !compiledPlan_.options.pathDiagnostics() &&
             push.debugView == kScenePathTraceDebugViewFinal && push.debugFlags == 0u &&
             decalBuffers_[0] == nullptr &&
             !writeAlphaBlendMask &&
@@ -1195,7 +1137,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
         if (!result) {
             return result;
         }
-    } else if (compiledWavefrontPathTrace_) {
+    } else if (compiledPlan_.options.wavefront()) {
         auto wfBuffers = acquireWavefrontBuffers(context.commandBuffer(), context.width(), context.height());
         if (!wfBuffers) { return makeError(wfBuffers.error()); }
         auto resources = stageResources(context, push);
@@ -1209,7 +1151,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
         if (!result) { return result; }
         result = context.executeStages(stages, resources.buffers, resources.textures);
         if (!result) { return result; }
-    } else if (compiledRayMaterialQueue_) {
+    } else if (compiledPlan_.options.rayMaterialQueue()) {
         const auto statusOut = context.outputBuffer("rayMaterialQueueStatus");
         const auto binding = sceneResources_.materialBinding();
         if (!statusOut.valid() || statusOut.buffer() == nullptr || !binding || !binding->generation()) {
@@ -1255,7 +1197,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
             completion = frame->completion();
         }
         pendingRayMaterialStatus_ = {.statusBuffer = statusOut.buffer(), .completion = completion};
-    } else if (compiledSplitPrimaryGuides_) {
+    } else if (compiledPlan_.options.splitPrimaryGuides()) {
         auto primaryHits = acquirePrimaryHitsBuffer(context.commandBuffer(), context.width(), context.height());
         if (!primaryHits) { return makeError(primaryHits.error()); }
         bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(ScenePrimarySplitResourceParameters, primaryHits),
@@ -1603,7 +1545,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
         } else {
             stages[stageCount++] = {visibilityDeferred_ ? "Deferred shading" : "Path trace shading", resources.uses,
                 [&](CommandBuffer& commands) -> Result<> {
-                    if (compiledRayPipeline_) {
+                    if (compiledPlan_.options.rayPipeline()) {
                         return dispatchResources(rayProgram_, rayEncoder_, RayTracingDispatchDesc{
                             .commandBuffer = &commands, .bindings = bindings,
                             .pushData = &push, .pushDataSize = sizeof(push),
@@ -1693,7 +1635,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
                         .groupCountZ = 1,
                         .profiler = profiler,
                     });
-                }, compiledRayPipeline_ ? RenderGraphPassKind::RayTracing : RenderGraphPassKind::Compute};
+                }, compiledPlan_.options.rayPipeline() ? RenderGraphPassKind::RayTracing : RenderGraphPassKind::Compute};
             if (visibilityDeferred_ && materialBins.arguments == nullptr && skyFlatProgram_.valid()) {
                 stages[stageCount++] = {"Deferred sky", resources.uses,
                     [&](CommandBuffer& commands) -> Result<> {
@@ -1969,7 +1911,7 @@ ScenePathTracePass::StageResources ScenePathTracePass::stageResources(RenderGrap
             resources.uses.push_back({"toonOverlayLayer", Access::TextureStorageWrite});
         }
     }
-    if (exportDenoiserGuides(context.properties())) {
+    if (compiledPlan_.options.exportGuides) {
         for (const char* name : {"albedo", "specularAlbedo", "normalRoughness", "motionVectors",
             "linearDepth", "specularHitDistance", "depth"}) {
             resources.uses.push_back({name, Access::TextureStorageWrite});
@@ -2004,7 +1946,7 @@ Result<> ScenePathTracePass::prepareHistoryTextures(
     const TextureHandle current = context.temporalTexture("historyCurrent").texture;
     const TextureHandle previous = context.temporalTexture("historyPrevious").texture;
     const bool debugViewEnabled =
-        useOpenPBRBsdf(context.properties()) && push.debugView != kScenePathTraceDebugViewFinal;
+        compiledPlan_.options.openPBR() && push.debugView != kScenePathTraceDebugViewFinal;
     const bool accumulationEnabled = !realtime_ && !debugViewEnabled &&
         boolProperty(context.properties(), "accumulate", true);
     push.enableAccumulation = accumulationEnabled && current.valid() && previous.valid() ? 1u : 0u;
@@ -2088,7 +2030,7 @@ Result<> ScenePathTracePass::executeSharcFrame(
     // Training estimates complete multi-bounce suffixes independently of
     // the full-resolution path's query point and fallback limit.
     updatePush.maxDepth = uintProperty(context.properties(), "sharc.updateMaxDepth", kDefaultSharcUpdateMaxDepth, 1, 32);
-    if (useOpenPBRBsdf(context.properties())) {
+    if (compiledPlan_.options.openPBR()) {
         updatePush.debugView = kScenePathTraceDebugViewFinal;
         updatePush.enableAccumulation = 0;
     }
@@ -2143,12 +2085,12 @@ Result<> ScenePathTracePass::executeSharcFrame(
     appendSharcDispatchBindings(queryBindings);
     Buffer* primaryHits = nullptr;
     WavefrontBufferSet* wfBuffers = nullptr;
-    if (compiledWavefrontPathTrace_) {
+    if (compiledPlan_.options.wavefront()) {
         auto acquired = acquireWavefrontBuffers(commandBuffer, context.width(), context.height());
         if (!acquired) { return makeError(acquired.error()); }
         wfBuffers = *acquired;
         appendWavefrontBindings(updateBindings, *wfBuffers, 1u, 0u);
-    } else if (compiledSplitPrimaryGuides_) {
+    } else if (compiledPlan_.options.splitPrimaryGuides()) {
         auto acquired = acquirePrimaryHitsBuffer(commandBuffer, context.width(), context.height());
         if (!acquired) { return makeError(acquired.error()); }
         primaryHits = *acquired;
@@ -2204,12 +2146,12 @@ Result<> ScenePathTracePass::executeSharcFrame(
     std::vector<std::vector<RenderGraphStageUse>> wfStageUsesStorage;
     std::array<std::vector<ComputeDispatchBinding>, 2> wfPrimaryBindings;
     std::array<std::vector<ComputeDispatchBinding>, 2> wfBindings;
-    if (compiledWavefrontPathTrace_) {
+    if (compiledPlan_.options.wavefront()) {
         result = appendWavefrontStages(context, push, baseBindings, queryBindings,
             wavefrontShadeOpaquePrograms_[1], wavefrontShadeComplexPrograms_[1],
             *wfBuffers, resources, stages, wfStageUsesStorage, wfPrimaryBindings, wfBindings, nullptr);
         if (!result) { return result; }
-    } else if (compiledSplitPrimaryGuides_) {
+    } else if (compiledPlan_.options.splitPrimaryGuides()) {
         result = appendSplitPrimaryStages(context, push, primaryBindings, queryBindings, queryProgram, primaryHits,
             resources, stages, primaryUses, continuationUses, nullptr);
         if (!result) { return result; }
@@ -2279,7 +2221,7 @@ void ScenePathTracePass::appendSharcDispatchBindings(std::vector<ComputeDispatch
 Result<Buffer*> ScenePathTracePass::resolveViewBuffer(RenderGraphExecutionContext& context, const ViewConstants& view,
     uint32_t width, uint32_t height)
 {
-    if (!diagnosticUsesVisibilityStream() &&
+    if (!compiledPlan_.options.diagnosticVisibilityStream &&
         context.viewConstants() != nullptr &&
         context.viewConstantsBuffer() != nullptr &&
         context.viewConstantsBuffer()->desc().size >= sizeof(ViewConstants) &&

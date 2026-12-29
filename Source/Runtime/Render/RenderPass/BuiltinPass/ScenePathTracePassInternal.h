@@ -26,6 +26,7 @@
 #include "Runtime/Render/RenderGraph/RenderGraphAccessPlan.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/PathTracePlan.h"
 #include "Runtime/Render/SceneLightResources.h"
 #include "Runtime/Render/ScreenSpaceShadows.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapLights.h"
@@ -485,18 +486,24 @@ bool deferredAtmosphereFastPathCoversScene(
 bool allMaterialsTerrainOnly(std::span<const SceneMaterialData> materials);
 bool anyMaterialsHaveTerrainLayers(std::span<const SceneMaterialData> materials);
 
+const RenderGraphProperties* numericProperty(const RenderGraphProperties& properties, const char* key);
+uint32_t uintProperty(
+    const RenderGraphProperties& properties,
+    const char* key,
+    uint32_t fallback,
+    uint32_t minimum,
+    uint32_t maximum);
+std::string stringProperty(
+    const RenderGraphProperties& properties,
+    const char* key,
+    std::string_view fallback);
+uint32_t debugViewFromProperties(const RenderGraphProperties& properties);
+
 } // namespace scene_path_trace_detail
 
 class ScenePathTracePass final : public ComputePass {
 public:
-    bool diagnosticUsesVisibilityStream() const
-    {
-        return boolProperty(properties(), "diagnosticUseVisibilityStream", false);
-    }
-    bool pathDiagnosticsEnabled() const
-    {
-        return properties().contains("diagnosticPixels");
-    }
+    bool diagnosticUsesVisibilityStream() const { return PathTracePlan::readVisibilityStream(properties()); }
     SceneStreamingRequirements sceneResourcesRequired(const RenderGraphCompileContext&) const override
     {
         const bool ownsGeometry = !visibilityDeferred_ && !diagnosticUsesVisibilityStream();
@@ -527,7 +534,9 @@ public:
         : realtime_(realtime), visibilityDeferred_(visibilityDeferred) {}
     RenderGraphPassKind kind() const override
     {
-        return rayPipelineEnabled(properties()) ? RenderGraphPassKind::RayTracing : RenderGraphPassKind::Compute;
+        return planMode() == PathTracePlan::Mode::PathTrace &&
+                PathTracePlan::readBackend(properties()) == PathTracePlan::Traversal::RayPipeline
+            ? RenderGraphPassKind::RayTracing : RenderGraphPassKind::Compute;
     }
     bool supportsAsyncQueue() const override
     {
@@ -543,7 +552,7 @@ public:
     }
     bool supportsFrameOverlap() const override
     {
-        return cacheMode_ == kScenePathTraceCacheModeOff && !compiledRayMaterialQueue_;
+        return !compiledPlan_.options.sharc && !compiledPlan_.options.rayMaterialQueue();
     }
     bool supportsExternalFrameOverlap() const override
     {
@@ -607,29 +616,12 @@ private:
     Result<const ClusterLightGridSnapshot*> buildRayQueryLightGrid(RenderGraphExecutionContext& context,
         const scene::Scene& scene, const scene::LightingSettings& lighting, const ViewConstants& viewConstants,
         uint32_t width, uint32_t height);
-    bool supportsInlineComputeRoot(const RenderGraphProperties& properties) const
+    PathTracePlan::Mode planMode() const
     {
-        return (visibilityDeferred_ || !realtime_) && !rayPipelineEnabled(properties);
+        return visibilityDeferred_ ? PathTracePlan::Mode::VisibilityDeferred :
+            realtime_ ? PathTracePlan::Mode::RealtimeLighting : PathTracePlan::Mode::PathTrace;
     }
-    bool inlineComputeRootEnabled(const RenderGraphProperties& properties) const
-    {
-        // Keep authored graphs from the experiment readable. Supported compute
-        // paths use the direct root by default, with an explicit legacy opt-out.
-        return boolProperty(properties, "inlineComputeRoot",
-            boolProperty(properties, "experimentalInlineComputeRoot", supportsInlineComputeRoot(properties)));
-    }
-    bool validateInlineComputeRoot(const RenderGraphProperties& properties, std::string& log) const;
-    bool trustedSceneParametersEnabled(const RenderGraphProperties& properties) const
-    {
-        return boolProperty(properties, "trustedSceneParameters",
-            !properties.contains("diagnosticPixels") &&
-                supportsInlineComputeRoot(properties) && inlineComputeRootEnabled(properties));
-    }
-    bool validateTrustedSceneParameters(const RenderGraphProperties& properties, std::string& log) const;
-    bool validateTextureFeedbackWaveHistogram(const RenderGraphProperties& properties, std::string& log) const;
-    bool validatePrimaryGuideSplit(const RenderGraphProperties& properties, std::string& log) const;
-    bool validateWavefrontPathTrace(const RenderGraphProperties& properties, std::string& log) const;
-    bool validateRayMaterialQueue(const RenderGraphProperties& properties, std::string& log) const;
+    Result<> compilePlan(const RenderGraphCompileContext& context, const PathTracePlan& plan, std::string& log);
     struct RayMaterialBufferSet
     {
         std::shared_ptr<Buffer> hits;
@@ -781,29 +773,12 @@ private:
     {
         return texture.valid() && texture.texture() != nullptr && texture.view() != nullptr;
     }
-    bool exportDenoiserGuides(const RenderGraphProperties& properties) const
-    {
-        return !realtime_ && boolProperty(properties, "exportDenoiserGuides", false);
-    }
     Result<> prepareHistoryTextures(
         RenderGraphExecutionContext& context,
         TextureView& fallbackView,
         ScenePathTracePush& push,
         TextureView*& outCurrentView,
         TextureView*& outPreviousView);
-    static uint32_t cacheModeFromProperties(const RenderGraphProperties& properties)
-    {
-        const std::string mode = stringProperty(properties, "cacheMode", "sharc");
-        if (mode == "sharc" || mode == "SHaRC") {
-            return kScenePathTraceCacheModeSharc;
-        }
-        return kScenePathTraceCacheModeOff;
-    }
-    bool rayPipelineEnabled(const RenderGraphProperties& properties) const
-    {
-        return !realtime_ && !visibilityDeferred_ && stringProperty(properties, "traversalBackend", "rayQuery") == "rayPipeline";
-    }
-    bool validateTraversalBackend(const RenderGraphProperties& properties, std::string& log) const;
     void clearPrograms();
     Result<> ensureCacheParamsBuffer(Device& device);
     Result<> writeCacheParamsBuffer(CommandBuffer& commandBuffer, const ScenePathTraceCacheParams& params);
@@ -821,36 +796,8 @@ private:
         const SceneSharcMaintenancePush& maintenancePush,
         uint32_t groupCount, Buffer* geometryChanges);
     void appendSharcDispatchBindings(std::vector<ComputeDispatchBinding>& bindings) const;
-    static const RenderGraphProperties* numericProperty(const RenderGraphProperties& properties, const char* key);
-    static uint32_t uintProperty(
-        const RenderGraphProperties& properties,
-        const char* key,
-        uint32_t fallback,
-        uint32_t minimum,
-        uint32_t maximum);
     static bool boolProperty(const RenderGraphProperties& properties, const char* key, bool fallback);
     static float floatProperty(const RenderGraphProperties& properties, const char* key, float fallback);
-    static std::string stringProperty(
-        const RenderGraphProperties& properties,
-        const char* key,
-        std::string_view fallback);
-    bool useOpenPBRBsdf(const RenderGraphProperties& properties) const
-    {
-        const std::string bsdf = stringProperty(properties, "bsdf", "standard");
-        return realtime_ || bsdf == "openpbr" || bsdf == "OpenPBR";
-    }
-    bool useVkGltfBsdf(const RenderGraphProperties& properties) const
-    {
-        return stringProperty(properties, "bsdf", "standard") == "vkGltf";
-    }
-    bool useSimpleBSDF(const RenderGraphProperties& properties) const
-    {
-        return stringProperty(properties, "bsdf", "standard") == "simple";
-    }
-    bool useGltfExperimentBsdf(const RenderGraphProperties& properties) const
-    {
-        return useVkGltfBsdf(properties) || useSimpleBSDF(properties);
-    }
     bool hasValuePrograms() const
     {
         const auto binding = sceneResources_.materialBinding();
@@ -864,8 +811,6 @@ private:
             (!hasValuePrograms() || boolProperty(settings, "programBinning", true));
     }
     void updateMaterialProgramBins();
-    bool validateMaterialTarget(std::string& log) const;
-    static uint32_t debugViewFromProperties(const RenderGraphProperties& properties);
     static float finiteOr(float value, float fallback)
     {
         return std::isfinite(value) ? value : fallback;
@@ -962,19 +907,7 @@ private:
     bool compiledProgramBinning_ = true;
     bool compiledCharacterWrinkles_ = false;
     bool lastDeferredDgcActive_ = false;
-    bool compiledSingleSampleGuides_ = false;
-    bool compiledInlineComputeRoot_ = false;
-    bool compiledTrustedSceneParameters_ = false;
-    bool compiledTextureFeedbackWaveRequested_ = false;
-    bool compiledTextureFeedbackWaveHistogramRequested_ = false;
-    bool compiledSplitPrimaryGuides_ = false;
-    bool compiledWavefrontPathTrace_ = false;
-    bool compiledRayMaterialQueue_ = false;
-    bool compiledRayPipeline_ = false;
-    bool compiledVkGltf_ = false;
-    bool compiledSimpleBSDF_ = false;
-    bool compiledInvocationReorder_ = false;
-    bool compiledInvocationReorderShadow_ = true;
+    PathTracePlan compiledPlan_;
     bool compiledHalfPrecision_ = true;
     bool compiledStochasticFiltering_ = false;
     bool compiledTerrainVirtualTexture_ = false;
@@ -992,12 +925,7 @@ private:
     bool compiledExportLumenPreviousPosition_ = false;
     bool compiledExportLumenSpecular_ = false;
     bool compiledExportLumenDiffuseAlbedo_ = false;
-    bool compiledPhysicalAtmosphere_ = true;
-    bool compiledSceneHasFiber_ = true;
-    bool compiledSceneStrictlyOpaque_ = false;
     bool dynamicMaterialParameters_ = false;
-    bool compiledSceneHasAlphaCoverage_ = true;
-    bool compiledGroomRayTracing_ = false;
     uint64_t lastGroomRevision_ = 0u;
     Result<Buffer*> resolveViewBuffer(RenderGraphExecutionContext& context, const ViewConstants& view,
         uint32_t width, uint32_t height);
@@ -1056,7 +984,6 @@ private:
     ComputeKernel sharcClearProgram_;
     ComputeKernel sharcResolveProgram_;
     std::string compiledShaderKey_;
-    uint32_t cacheMode_ = kScenePathTraceCacheModeOff;
     struct CacheParamsAllocation {
         std::shared_ptr<Buffer> buffer;
         GPUCompletionPoint completion;

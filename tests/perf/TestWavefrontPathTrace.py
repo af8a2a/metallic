@@ -84,10 +84,14 @@ class WavefrontPathTraceContractTests(unittest.TestCase):
         self.assertIn("loadPhysicalAtmosphere(resources, atmosphere)", body)
 
     def test_scene_path_trace_pass_wavefront_wiring_and_validation(self):
-        pass_src = (ROOT / "Source/Runtime/Render/RenderPass/BuiltinPass/ScenePathTracePass.cpp").read_text(encoding="utf-8")
+        builtin = ROOT / "Source/Runtime/Render/RenderPass/BuiltinPass"
+        plan_src = (builtin / "ScenePathTracePassSetup.cpp").read_text(encoding="utf-8")
+        self.assertIn('"wavefrontPathTrace"', plan_src)
+        self.assertIn("wavefrontPathTrace requires OpenPBR path tracing", plan_src)
+        self.assertIn("Schedule::Wavefront", plan_src)
+        pass_src = (builtin / "ScenePathTracePass.cpp").read_text(encoding="utf-8")
         for needle in (
-            '"wavefrontPathTrace"',
-            "validateWavefrontPathTrace(",
+            "options.wavefront()",
             "acquireWavefrontBuffers(",
             "appendWavefrontStages(",
             "Wavefront reset init",

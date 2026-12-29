@@ -15,8 +15,6 @@ import CheckPathTraceExperimentalBackends as audit
 
 FILES_TO_COPY = (
     "Source/Runtime/Render/RenderPass/BuiltinPass/ScenePathTracePassSetup.cpp",
-    "Source/Runtime/Render/RenderPass/BuiltinPass/ScenePathTracePassInternal.h",
-    "Source/Runtime/Render/RenderPass/BuiltinPass/ScenePathTracePass.cpp",
     "Shaders/Modules/ExperimentalRayTraversal.slang",
     "Tools/Perf/PathTraceQueries.py",
     "Tools/Perf/PathTraceTraversal.py",
@@ -66,6 +64,27 @@ class PathTraceExperimentalBackendsAuditTests(unittest.TestCase):
             setup_path.write_text(mutated, encoding="utf-8")
             errors = audit.check(root)
             self.assertTrue(any("traversalBackend runtime setting must default to \"rayQuery\"" in e for e in errors), errors)
+
+    def test_detects_changed_plan_defaults(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pt-exp-audit-") as tmp:
+            root = make_fixture(Path(tmp))
+            setup = root / "Source/Runtime/Render/RenderPass/BuiltinPass/ScenePathTracePassSetup.cpp"
+            source = setup.read_text(encoding="utf-8")
+            for key, default, changed in (
+                ("bsdf", '"standard"', '"simple"'),
+                ("traversalBackend", '"rayQuery"', '"rayPipeline"'),
+                ("shaderExecutionReorder", "false", "true"),
+                ("shaderExecutionReorderShadow", "true", "false"),
+                ("splitPrimaryGuides", "false", "true"),
+                ("wavefrontPathTrace", "false", "true"),
+                ("rayMaterialQueue", "false", "true"),
+            ):
+                with self.subTest(key=key):
+                    mutated = source.replace(f'properties, "{key}", {default})', f'properties, "{key}", {changed})')
+                    self.assertNotEqual(mutated, source)
+                    setup.write_text(mutated, encoding="utf-8")
+                    errors = audit.check_runtime_defaults(root)
+                    self.assertTrue(any(f"PathTracePlan must default {key} to" in e for e in errors), errors)
 
     def test_detects_resurrected_fused_ser_assembly(self) -> None:
         with tempfile.TemporaryDirectory(prefix="pt-exp-audit-") as tmp:

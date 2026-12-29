@@ -3,11 +3,15 @@
 #include "SharedPreviewDevice.h"
 #include "Runtime/Render/Core/ColorSpace.h"
 #include "Runtime/Render/Core/RenderView.h"
+#include "Runtime/Render/Material/MaterialRuntime.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/RenderGraph/RenderGraphExecutionSnapshot.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/PathTracePlan.h"
 #include "Runtime/Scene/SceneDocument.h"
 #include "stb/stb_image_write.h"
 
+#include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -59,6 +63,420 @@ std::filesystem::path writeSharcRoom(const std::filesystem::path& root, float me
     requireSharc(bool(file), "Write SHaRC room scene");
     return path;
 }
+
+render::EnvironmentSettings configureRoom(render::RenderGraphPreviewRenderer& preview, render::RenderView& view,
+    scene::SceneDocument& document, const std::filesystem::path& environmentPath)
+{
+    using namespace render;
+    preview.bindRenderView(&view);
+    preview.bindRuntimeScene(&document);
+    auto environment = document.environment();
+    environment.enabled = true; environment.visible = true; environment.path = environmentPath;
+    environment.intensity = 1.0f; environment.sourceColorSpace = kACEScg;
+    environment.sourceColorSpaceExplicit = true;
+    preview.setEnvironment(environment);
+    auto lighting = document.lighting();
+    lighting.lights.clear(); lighting.autoExposure.enabled = false; lighting.exposureEV100 = 0;
+    requireSharc(preview.setLighting(lighting), "Set lighting");
+    environment::WorldEnvironment world;
+    world.source = environment::EnvironmentSource::HDRI;
+    world.sun.enabled = false; world.moon.enabled = false;
+    requireSharc(preview.setWorldEnvironment(world), "Set world");
+    preview.setRawReadbackEnabled(true);
+    return environment;
+}
+
+using render::builtin_pass::PathTracePlan;
+
+PathTracePlan::Options parsePathTraceOptions(const Json& properties,
+    PathTracePlan::Mode mode = PathTracePlan::Mode::PathTrace)
+{
+    std::string log;
+    const auto parsed = PathTracePlan::parse(properties, mode, 256, 128, log);
+    requireSharc(bool(parsed), log);
+    return *parsed;
+}
+
+TEST(PathTracePlan, ProgramIdentity)
+{
+    using render::SceneShaderProgram;
+    const auto defaults = parsePathTraceOptions(Json::object());
+    EXPECT_EQ(defaults.shaderProgram(false), SceneShaderProgram::PathTrace);
+    EXPECT_TRUE(defaults.sharc && defaults.inlineComputeRoot && defaults.trustedSceneParameters);
+    EXPECT_EQ(defaults.schedule, PathTracePlan::Schedule::Fused);
+    EXPECT_FALSE(defaults.rayPipeline() || defaults.invocationReorder);
+    EXPECT_TRUE(defaults.invocationReorderShadow);
+    EXPECT_EQ(defaults, parsePathTraceOptions({{"samples", 4}, {"maxDepth", 2}, {"cacheMode", "SHaRC"}}));
+
+    Json properties{{"bsdf", "OpenPBR"}, {"cacheMode", "off"}};
+    const auto open = parsePathTraceOptions(properties);
+    EXPECT_NE(open, parsePathTraceOptions({{"bsdf", "standard"}, {"cacheMode", "off"}}));
+    EXPECT_EQ(open.shaderProgram(false), SceneShaderProgram::OpenPBRPathTrace);
+    properties["bsdf"] = "openpbr";
+    EXPECT_EQ(open, parsePathTraceOptions(properties));
+    properties["exportDenoiserGuides"] = true;
+    const auto single = parsePathTraceOptions(properties);
+    EXPECT_TRUE(single.singleSampleGuides);
+    EXPECT_EQ(single.shaderProgram(false), SceneShaderProgram::OpenPBRPathTraceGuides);
+    properties["samples"] = 4;
+    const auto multi = parsePathTraceOptions(properties);
+    EXPECT_FALSE(multi.singleSampleGuides);
+    EXPECT_NE(single, multi);
+    properties["samples"] = 8;
+    EXPECT_EQ(multi, parsePathTraceOptions(properties));
+
+    const auto standardGuides = parsePathTraceOptions({{"exportDenoiserGuides", true}});
+    EXPECT_EQ(standardGuides.shaderProgram(false), SceneShaderProgram::PathTraceGuides);
+    EXPECT_FALSE(standardGuides.sharc || standardGuides.singleSampleGuides);
+    const auto legacy = parsePathTraceOptions({{"experimentalInlineComputeRoot", false}});
+    EXPECT_FALSE(legacy.inlineComputeRoot || legacy.trustedSceneParameters);
+    const auto realtime = parsePathTraceOptions({}, PathTracePlan::Mode::RealtimeLighting);
+    EXPECT_EQ(realtime.shaderProgram(false), SceneShaderProgram::RealtimeLighting);
+    EXPECT_FALSE(realtime.sharc || realtime.inlineComputeRoot);
+    const auto deferred = parsePathTraceOptions({}, PathTracePlan::Mode::VisibilityDeferred);
+    EXPECT_EQ(deferred.shaderProgram(false), SceneShaderProgram::Deferred);
+    EXPECT_EQ(deferred.shaderProgram(true), SceneShaderProgram::DeferredBinned);
+    EXPECT_TRUE(deferred.inlineComputeRoot && deferred.trustedSceneParameters);
+}
+
+TEST(PathTracePlan, ShadowReorderChangesRayGeneration)
+{
+    using namespace render;
+    for (const char* bsdf : {"vkGltf", "simple"}) {
+        Json properties{{"bsdf", bsdf}, {"traversalBackend", "rayPipeline"}, {"cacheMode", "off"},
+            {"shaderExecutionReorder", true}};
+        const auto on = parsePathTraceOptions(properties);
+        properties["shaderExecutionReorderShadow"] = false;
+        const auto off = parsePathTraceOptions(properties);
+        EXPECT_NE(on, off);
+        EXPECT_TRUE(on.rayPipeline() && on.invocationReorder && on.invocationReorderShadow);
+        EXPECT_FALSE(off.invocationReorderShadow || off.inlineComputeRoot);
+        const auto generation = OpenPBRRayPipelineStage::RayGeneration;
+        const auto withShadow = on.rayPipelineRequest(generation, {}, {});
+        const auto withoutShadow = off.rayPipelineRequest(generation, {}, {});
+        const std::pair<std::string, std::string> noShadow{"METALLIC_VKGLTF_SER_NO_SHADOW", "1"};
+        EXPECT_EQ(std::ranges::count(withShadow.defines, noShadow), 0);
+        EXPECT_EQ(std::ranges::count(withoutShadow.defines, noShadow), 1);
+        for (const auto stage : {OpenPBRRayPipelineStage::Miss, OpenPBRRayPipelineStage::ClosestHit, OpenPBRRayPipelineStage::AnyHit}) {
+            EXPECT_EQ(on.rayPipelineRequest(stage, {}, {}), off.rayPipelineRequest(stage, {}, {}));
+        }
+    }
+}
+
+TEST(PathTracePlan, MaterialTargetKeepsCacheWarningAndChecksFiber)
+{
+    using namespace render;
+    std::string log;
+    std::array<SceneMaterialData, 1> materials{};
+    auto surface = MaterialGeneration::create(materials, 1, log);
+    ASSERT_TRUE(surface) << log;
+    MaterialBindingGeneration binding(surface, nullptr);
+    const auto guides = PathTracePlan::parse({{"exportDenoiserGuides", true}}, PathTracePlan::Mode::PathTrace, 256, 128, log);
+    ASSERT_TRUE(guides) << log;
+    EXPECT_FALSE(guides->sharc);
+    ASSERT_TRUE(guides->validateMaterialTarget(&binding, log));
+    EXPECT_TRUE(log.contains("cache disabled")) << log;
+    EXPECT_TRUE(hasError(guides->validateMaterialTarget(nullptr, log), Error::Unsupported));
+
+    materials[0].rtxcrHairBaseColor[3] = 1.0f;
+    auto fiber = MaterialGeneration::create(materials, 2, log);
+    ASSERT_TRUE(fiber) << log;
+    MaterialBindingGeneration hair(fiber, nullptr);
+    EXPECT_TRUE(parsePathTraceOptions({{"bsdf", "openpbr"}}).validateMaterialTarget(&hair, log));
+    for (const char* bsdf : {"vkGltf", "simple"}) {
+        const auto options = parsePathTraceOptions({{"bsdf", bsdf}, {"traversalBackend", "rayPipeline"}, {"cacheMode", "off"}});
+        EXPECT_TRUE(options.validateMaterialTarget(&binding, log));
+        EXPECT_TRUE(hasError(options.validateMaterialTarget(&hair, log), Error::Unsupported));
+        EXPECT_TRUE(log.contains("Fiber")) << log;
+    }
+}
+
+TEST(PathTracePlan, GroomUsesTraversalAndSchedule)
+{
+    scene::SceneDocument document;
+    std::string log;
+    Json properties{{"bsdf", "openpbr"}, {"cacheMode", "off"}, {"rayTracingPipeline", true}};
+    const auto query = parsePathTraceOptions(properties);
+    EXPECT_FALSE(query.useGroom(&document, log).value());
+    scene::GroomInstance groom;
+    groom.id = 1;
+    groom.assetPath = std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/Strands/NativeGroom.strands.json";
+    ASSERT_TRUE(document.setGroomInstance(groom));
+    EXPECT_TRUE(query.useGroom(&document, log).value());
+    properties["rayTracingPipeline"] = false;
+    properties["traversalBackend"] = "rayPipeline";
+    const auto pipeline = parsePathTraceOptions(properties);
+    EXPECT_FALSE(pipeline.useGroom(&document, log).value());
+    properties["traversalBackend"] = "rayQuery";
+    EXPECT_EQ(query, parsePathTraceOptions(properties));
+    properties["rayMaterialQueue"] = true;
+    const auto queue = parsePathTraceOptions(properties);
+    EXPECT_TRUE(hasError(queue.useGroom(&document, log), render::Error::Unsupported));
+    properties["rayMaterialQueue"] = false;
+    properties["exportDenoiserGuides"] = true;
+    properties["splitPrimaryGuides"] = true;
+    EXPECT_FALSE(parsePathTraceOptions(properties).useGroom(&document, log).value());
+    properties["splitPrimaryGuides"] = false;
+    properties["wavefrontPathTrace"] = true;
+    EXPECT_TRUE(parsePathTraceOptions(properties).useGroom(&document, log).value());
+    ASSERT_TRUE(document.removeGroomInstance(groom.id));
+    EXPECT_FALSE(query.useGroom(&document, log).value());
+}
+
+TEST(PathTracePlan, ResourceLayouts)
+{
+    using Layout = PathTracePlan::Layout;
+    const auto layout = [](const Json& properties, bool groom = false) {
+        return PathTracePlan{.options = parsePathTraceOptions(properties), .groomRayTracing = groom}.resourceLayout();
+    };
+    const auto scene = layout(Json::object());
+    EXPECT_EQ(scene.type, Layout::Scene);
+    EXPECT_EQ(scene.size, 416u);
+    const auto groom = layout(Json::object(), true);
+    EXPECT_EQ(groom.type, Layout::Groom);
+    EXPECT_EQ(groom.size, 424u);
+    EXPECT_EQ(groom.groomSegments.offset(), 416u);
+    EXPECT_EQ(groom.groomMaterials.offset(), 420u);
+    const auto split = layout({{"bsdf", "openpbr"}, {"splitPrimaryGuides", true}, {"exportDenoiserGuides", true}});
+    EXPECT_EQ(split.type, Layout::PrimarySplit);
+    EXPECT_EQ(split.size, groom.size);
+    EXPECT_FALSE(split.groomSegments.valid());
+    Json diagnosticProperties{{"bsdf", "openpbr"}, {"cacheMode", "off"}, {"maxDepth", 3},
+        {"accumulate", false}, {"diagnosticPixels", {{1u, 2u}}}};
+    const auto diagnostic = layout(diagnosticProperties);
+    EXPECT_EQ(diagnostic.type, Layout::Diagnostic);
+    EXPECT_EQ(diagnostic.size, groom.size);
+    EXPECT_FALSE(diagnostic.groomSegments.valid());
+    const auto selected = parsePathTraceOptions(diagnosticProperties);
+    diagnosticProperties["diagnosticPixels"] = {{2u, 1u}};
+    EXPECT_NE(selected, parsePathTraceOptions(diagnosticProperties));
+    diagnosticProperties["diagnosticPixels"] = nullptr;
+    std::string log;
+    const auto invalid = PathTracePlan::parse(diagnosticProperties, PathTracePlan::Mode::PathTrace, 256, 128, log);
+    EXPECT_TRUE(render::hasError(invalid, render::Error::InvalidArgument));
+    const Json wavefront{{"bsdf", "openpbr"}, {"exportDenoiserGuides", true}, {"wavefrontPathTrace", true}};
+    EXPECT_FALSE(layout(wavefront).groomSegments.valid());
+    const auto waveGroom = layout(wavefront, true);
+    EXPECT_EQ(waveGroom.type, Layout::Wavefront);
+    EXPECT_EQ(waveGroom.size, 448u);
+    EXPECT_EQ(waveGroom.groomSegments.offset(), 440u);
+    EXPECT_EQ(waveGroom.groomMaterials.offset(), 444u);
+    const auto queue = layout({{"bsdf", "openpbr"}, {"cacheMode", "off"}, {"rayMaterialQueue", true}});
+    EXPECT_EQ(queue.type, Layout::RayMaterialQueue);
+    EXPECT_EQ(queue.size, 464u);
+}
+
+TEST(PathTracePlan, PrepareRejectsInvalidSchedules)
+{
+    using namespace render;
+    auto pass = builtin_pass::createScenePathTracePass();
+    const auto reject = [&](const Json& properties, std::string_view reason) {
+        pass->setProperties(properties);
+        std::string log;
+        EXPECT_TRUE(hasError(pass->prepare({}, log), Error::Unsupported)) << properties.dump();
+        EXPECT_TRUE(log.contains(reason)) << log;
+        log.clear();
+        EXPECT_TRUE(hasError(pass->compile({}, log), Error::Unsupported)) << properties.dump();
+        EXPECT_TRUE(log.contains(reason)) << log;
+    };
+    Json wavefront{{"bsdf", "openpbr"}, {"exportDenoiserGuides", true}, {"wavefrontPathTrace", true}, {"samples", 4}};
+    reject(wavefront, "wavefrontPathTrace");
+    wavefront["samples"] = 1;
+    wavefront["splitPrimaryGuides"] = true;
+    reject(wavefront, "wavefrontPathTrace");
+    reject({{"traversalBackend", "unknown"}}, "traversalBackend");
+    reject({{"shaderExecutionReorderShadow", false}}, "shaderExecutionReorderShadow");
+    reject({{"bsdf", "openpbr"}, {"traversalBackend", "rayPipeline"}}, "cacheMode=off");
+    reject({{"bsdf", "openpbr"}, {"rayMaterialQueue", true}, {"cacheMode", "off"},
+        {"rayMaterialQueueCapacity", 4194241}}, "rayMaterialQueueCapacity");
+}
+
+TEST(PathTracePlan, ShippedGraphs)
+{
+    size_t count = 0;
+    for (const auto* folder : {"Pipelines", "LookDev/MaterialSystem"}) {
+        const auto root = std::filesystem::path(PROJECT_SOURCE_DIR) / folder;
+        for (const auto& file : std::filesystem::recursive_directory_iterator(root)) {
+            if (!file.path().filename().string().ends_with(".metallic_graph.json")) { continue; }
+            SCOPED_TRACE(file.path().string());
+            const auto graph = Json::parse(std::ifstream(file.path()));
+            for (const auto& node : graph.at("nodes")) {
+                if (node.at("type") != "ScenePathTracePass") { continue; }
+                ++count;
+                const auto& properties = node.at("properties");
+                const auto options = parsePathTraceOptions(properties);
+                EXPECT_FALSE(options.rayPipeline() || options.invocationReorder);
+                EXPECT_EQ(options.schedule, PathTracePlan::Schedule::Fused);
+                EXPECT_EQ(options.openPBR(), properties.value("bsdf", "standard") == "openpbr");
+                EXPECT_EQ(options.sharc, properties.value("cacheMode", "sharc") == "sharc");
+                EXPECT_EQ(options.exportGuides, properties.value("exportDenoiserGuides", false));
+                EXPECT_EQ(options.singleSampleGuides, options.exportGuides && properties.value("samples", 1) == 1);
+
+                auto pass = render::builtin_pass::createScenePathTracePass();
+                pass->setProperties(properties);
+                EXPECT_EQ(pass->kind(), render::RenderGraphPassKind::Compute);
+                const auto reflection = pass->reflect({});
+                EXPECT_EQ(reflection.findField("albedo", render::RenderGraphFieldVisibility::Output) != nullptr,
+                    options.exportGuides);
+                const auto settings = pass->runtimeSettings();
+                const auto samples = std::ranges::find(settings, "samples", &render::RenderGraphRuntimeSetting::key);
+                ASSERT_NE(samples, settings.end());
+                EXPECT_EQ(samples->rebuildGraph, options.exportGuides && options.openPBR());
+            }
+        }
+    }
+    EXPECT_GT(count, 0u);
+    ::testing::Test::RecordProperty("pathTraceNodeCount", static_cast<int>(count));
+}
+
+class PathTraceSwitchTest : public RHITest
+{
+public:
+    enum class Switch { BSDF, ShadowSER, GroomTraversal };
+    explicit PathTraceSwitchTest(Switch selection = Switch::BSDF) : selection_(selection)
+    {
+        name = selection == Switch::BSDF ? "path_trace_plan_bsdf_switch" :
+            selection == Switch::ShadowSER ? "path_trace_plan_shadow_ser_switch" : "path_trace_plan_groom_traversal";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        try {
+            const auto root = std::filesystem::absolute(context.outputDirectory / name);
+            std::filesystem::create_directories(root);
+            const auto scenePath = writeSharcRoom(root, 0.0f, 0.6f);
+            scene::SceneDocument document;
+            requireSharc(document.load(scenePath), document.lastLoadResult().error);
+            const bool ser = selection_ == Switch::ShadowSER;
+            const bool groom = selection_ == Switch::GroomTraversal;
+            if (groom) {
+                scene::GroomInstance instance;
+                instance.id = 1;
+                instance.assetPath = std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset/Strands/NativeGroom.strands.json";
+                requireSharc(document.setGroomInstance(instance), "Attach test groom");
+            }
+            constexpr uint32_t size = 32;
+            const auto environmentPath = root / "Room.hdr";
+            const std::vector<float> source(16 * 8 * 3, 1.0f);
+            requireSharc(stbi_write_hdr(environmentPath.string().c_str(), 16, 8, 3, source.data()) != 0, "Write HDRI");
+            const auto configure = [&](RenderGraphPreviewRenderer& renderer, RenderView& view) {
+                view.setRenderResolution(size, size);
+                view.setCameraProperties({{"eye", {0,0,3.8}}, {"center", {0,0,-1}}, {"up", {0,1,0}},
+                    {"fovDegrees", 40}, {"znear", 0.001}, {"zfar", 100}});
+                configureRoom(renderer, view, document, environmentPath);
+                renderer.setExecutionCaptureEnabled(true);
+            };
+            RenderView view;
+            RenderGraphPreviewRenderer preview;
+            const auto initialized = initializeSharedPreview(preview, context.enableValidation, true, false);
+            if (hasError(initialized, Error::Unsupported)) { return RHITestResult::skip("Requires ray query and bindless"); }
+            requireSharc(bool(initialized), "Initialize preview");
+            const auto& caps = preview.device()->capabilities();
+            if ((ser || groom) && !caps.rayTracingPipeline) { return RHITestResult::skip("Requires ray tracing pipeline"); }
+            if (ser && !caps.rayTracingInvocationReorder) {
+                return RHITestResult::skip("Requires invocation reorder");
+            }
+            configure(preview, view);
+            RenderGraph graph;
+            auto* node = graph.addNode("ScenePathTracePass", "PathTrace");
+            requireSharc(node != nullptr, "Create path tracer");
+            node->properties = {{"path", scenePath.string()}, {"bsdf", ser ? "vkGltf" : groom ? "openpbr" : "standard"},
+                {"traversalBackend", ser ? "rayPipeline" : "rayQuery"}, {"shaderExecutionReorder", ser},
+                {"cacheMode", "off"}, {"exportDenoiserGuides", false}, {"accumulate", false},
+                {"samples", 1}, {"maxDepth", 3}, {"outputLinear", true}, {"diagnosticSampleFrame", 7}};
+            const uint32_t id = node->id;
+            graph.markOutput("PathTrace.color");
+            using Kind = RenderGraphPassKind;
+            const auto initialKind = ser ? Kind::RayTracing : Kind::Compute;
+            const auto renderFrame = [&](RenderGraphPreviewRenderer& renderer, RenderGraph& input, Kind kind, const char* capture) {
+                const auto rendered = renderer.render(input, size, size, "PathTrace.color");
+                requireSharc(bool(rendered), renderer.lastLog());
+                const auto snapshot = renderer.executionSnapshot();
+                requireSharc(snapshot && std::ranges::any_of(snapshot->passes, [&](const auto& pass) {
+                    return pass.name == "PathTrace" && pass.kind == kind &&
+                        std::ranges::any_of(pass.stages, [&](const auto& stage) {
+                            return stage.name == "Path trace shading" && stage.kind == kind;
+                        });
+                }), "Unexpected traversal pass or shading stage");
+                requireSharc(renderer.readbackFormat() == Format::RGBA32Sfloat &&
+                    renderer.readbackBytes().size() == size * size * 4 * sizeof(float), "Missing HDR output");
+                const auto& bytes = renderer.readbackBytes();
+                std::array<float, size * size * 4> rgba;
+                std::memcpy(rgba.data(), bytes.data(), bytes.size());
+                requireSharc(std::ranges::all_of(rgba, [](float v) { return std::isfinite(v); }), "Non-finite HDR");
+                std::ofstream raw(root / capture, std::ios::binary);
+                raw.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+                requireSharc(bool(raw), "Write path switch capture");
+                return bytes;
+            };
+            const auto freshFrame = [&](RenderGraph& input, Kind kind, const char* capture) {
+                RenderView referenceView;
+                RenderGraphPreviewRenderer reference;
+                requireSharc(bool(reference.initializeWithDevice(*preview.device())), "Initialize reference");
+                configure(reference, referenceView);
+                return renderFrame(reference, input, kind, capture);
+            };
+            if (ser) {
+                // Cold and warm RT pipelines showed different rounding on fresh executors.
+                // Prime both variants before the byte-exact round trip.
+                RenderGraph warmup = graph;
+                freshFrame(warmup, Kind::RayTracing, "cold-on.rgba32f");
+                requireSharc(warmup.setNodeRuntimeProperty(id, "shaderExecutionReorderShadow", false), "Prime shadow SER");
+                freshFrame(warmup, Kind::RayTracing, "cold-off.rgba32f");
+            }
+            // Keep all static properties fixed to exercise compiled-pass reuse.
+            const auto initial = renderFrame(preview, graph, initialKind, "initial.rgba32f");
+            requireSharc(renderFrame(preview, graph, initialKind, "repeat.rgba32f") == initial,
+                "Unchanged path failed repeatability");
+            const auto change = [&](bool original) {
+                bool changed;
+                if (ser) {
+                    changed = graph.setNodeRuntimeProperty(id, "shaderExecutionReorderShadow", original);
+                } else if (groom) {
+                    changed = graph.setNodeRuntimeProperty(id, "traversalBackend", original ? "rayQuery" : "rayPipeline");
+                } else {
+                    changed = graph.setNodeRuntimeProperty(id, "bsdf", original ? "standard" : "openpbr");
+                }
+                requireSharc(changed && graph.dirty(), "Path switch did not invalidate the graph");
+                const auto kind = groom && !original ? Kind::RayTracing : initialKind;
+                const auto switched = renderFrame(preview, graph, kind, original ? "restored.rgba32f" : "target.rgba32f");
+                const auto fresh = freshFrame(graph, kind, original ? "fresh-restored.rgba32f" : "fresh-target.rgba32f");
+                requireSharc(switched == fresh, "Switched path differs from a fresh executor");
+                return switched;
+            };
+            const auto target = change(false);
+            if (selection_ == Switch::BSDF) {
+                requireSharc(target != initial, "Scene does not distinguish Standard from OpenPBR");
+            }
+            const auto restored = change(true);
+            requireSharc(restored == initial, "Restored path differs from its initial frame");
+            return RHITestResult::pass("Runtime switch and round trip match fresh linear HDR byte for byte");
+        } catch (const std::exception& exception) {
+            return RHITestResult::fail(exception.what());
+        }
+    }
+
+private:
+    Switch selection_;
+};
+
+class PathTraceShadowSerSwitchTest final : public PathTraceSwitchTest
+{
+public:
+    PathTraceShadowSerSwitchTest() : PathTraceSwitchTest(Switch::ShadowSER) {}
+};
+
+class PathTraceGroomTraversalTest final : public PathTraceSwitchTest
+{
+public:
+    PathTraceGroomTraversalTest() : PathTraceSwitchTest(Switch::GroomTraversal) {}
+};
+
+METALLIC_REGISTER_RHI_TEST(PathTraceGroomTraversalTest);
+METALLIC_REGISTER_RHI_TEST(PathTraceSwitchTest);
+METALLIC_REGISTER_RHI_TEST(PathTraceShadowSerSwitchTest);
 
 class OpenPBRSharcTest : public RHITest
 {
@@ -152,21 +570,7 @@ public:
                 view.setCameraProperties(node->properties.at("camera"));
                 node->properties.erase("camera");
                 RenderGraphPreviewRenderer preview;
-                preview.bindRenderView(&view);
-                preview.bindRuntimeScene(&document);
-                auto environment = document.environment();
-                environment.enabled = true; environment.visible = true; environment.path = environmentPath;
-                environment.intensity = 1.0f; environment.sourceColorSpace = kACEScg;
-                environment.sourceColorSpaceExplicit = true;
-                preview.setEnvironment(environment);
-                auto lighting = document.lighting();
-                lighting.lights.clear(); lighting.autoExposure.enabled = false; lighting.exposureEV100 = 0;
-                requireSharc(preview.setLighting(lighting), "Set lighting");
-                environment::WorldEnvironment world;
-                world.source = environment::EnvironmentSource::HDRI;
-                world.sun.enabled = false; world.moon.enabled = false;
-                requireSharc(preview.setWorldEnvironment(world), "Set world");
-                preview.setRawReadbackEnabled(true);
+                auto environment = configureRoom(preview, view, document, environmentPath);
                 preview.setExecutionCaptureEnabled(true);
                 const auto initialized = initializeSharedPreview(preview, context.enableValidation, true, false);
                 if (hasError(initialized, Error::Unsupported)) { return RHITestResult::skip("SHaRC requires ray query and bindless"); }

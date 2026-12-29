@@ -2,7 +2,7 @@
 
 - **Status (`bsdf: "simple"`)**: **关闭默认晋升 / 保留为可选诊断对照**（Tier C 独立模型，已在公开 `HitObject` API 上通过 100% 逐字节等价与编译/PSO 复测）
 - **Status (`EXT SER` on `SimpleBSDF` / `vkGltf`)**: **保留为可选诊断（不取消 shadow SER 默认；`shaderExecutionReorderShadow=false` 保留为显式对照开关）**
-- **Default**: `bsdf = "standard"`, `traversalBackend = "rayQuery"`, `shaderExecutionReorder = false`, `shaderExecutionReorderShadow = true` (`Source/Runtime/Render/RenderPass/BuiltinPass/ScenePathTracePassSetup.cpp:314-320`, `ScenePathTracePassInternal.h:827-835`)
+- **Default**: `bsdf = "standard"`, `traversalBackend = "rayQuery"`, `shaderExecutionReorder = false`, `shaderExecutionReorderShadow = true` ([`PathTracePlan::parse`](../Source/Runtime/Render/RenderPass/BuiltinPass/ScenePathTracePassSetup.cpp))
 - **Promote / Reopen Criteria**:
   - *`SimpleBSDF` wrapper*: Do not promote as a default (`vkGltf`/`SimpleBSDF` remain Tier C distinct models, not OpenPBR replacements). Reopen wrapper-overhead investigation only if direct vs generic GPU pass timing is required for a future non-OpenPBR RT workload.
   - *Shadow SER decision (AC3 — CLOSED)*: Completed via 2026-12-14 single-cycle 4-block ABBA (`Tools/Perf/SERShadowPolicyAB.py`) on current public Slang `HitObject` API — keep `shaderExecutionReorderShadow = true` default when SER is enabled (`MainOnly` regresses `Mixed4` by `+30.85%` vs `Full`), retaining `shaderExecutionReorderShadow = false` as an explicit diagnostic switch.

@@ -504,6 +504,8 @@ public:
 
 class PathTraceCacheReadbackPass final : public render::UnsafePass {
 public:
+    static constexpr const char* kHistoryName = "PathTrace.accumulation";
+
     render::RenderPassReflection reflect(const render::RenderGraphCompileContext& context) const override
     {
         render::RenderPassReflection reflection;
@@ -517,7 +519,7 @@ public:
         if (auto commandResult = (context.outputBuffer("data").buffer())->slice().and_then([&](const auto& bufferSlice) { return context.commandBuffer().copyTextureToBuffer({.texture = context.inputTexture("color").texture(),
             .buffer = bufferSlice, .width = context.width(), .height = context.height()}); }); !commandResult) { return commandResult; }
         const auto current = context.historyResources()->texture(
-            "ScenePathTracePass.PathTrace.accumulation", render::HistorySlot::Current);
+            kHistoryName, render::HistorySlot::Current);
         if (!current.texture) { return render::makeError(render::Error::InvalidArgument); }
         render::TextureBarrierDesc historyBarrier{.texture = current.texture,
             .oldLayout = render::TextureLayout::General, .newLayout = render::TextureLayout::TransferSource,
@@ -547,6 +549,7 @@ RHITestResult runPathTraceCacheStages(RHITestContext& context)
     auto result = render::createDevice({.applicationName = "Path trace cache stages",
         .enableValidation = context.enableValidation, .enableBindlessDescriptorHeap = true,
         .enableRayTracingAccelerationStructure = true, .enableRayQuery = true,
+        .enableClusterAccelerationStructure = true,
         .validationSink = {[](void* target, const render::ValidationMessage& message) noexcept {
             // General loader diagnostics are still logged; count command validation here.
             if ((message.severity == render::ValidationSeverity::Error) &&
@@ -556,7 +559,7 @@ RHITestResult runPathTraceCacheStages(RHITestContext& context)
         }, &validationErrors}, .backendExtensions = metallic::render::vulkan::VulkanDeviceExtensions{.preferUnifiedImageLayouts = false}})
         .transform([&](auto value) { device = std::move(value); });
     if (render::hasError(result, render::Error::Unsupported)) {
-        return RHITestResult::skip("cache stages require ray query and bindless resources");
+        return RHITestResult::skip("cache stages require ray query, CLAS and bindless resources");
     }
     if (!result) { return RHITestResult::fail("cache-stage device creation failed"); }
     const auto outcome = [&]() -> RHITestResult {
@@ -595,7 +598,7 @@ RHITestResult runPathTraceCacheStages(RHITestContext& context)
         if (log.find("cache disabled") != std::string::npos) {
             return RHITestResult::fail(std::string(mode) + " test silently disabled its cache: " + log);
         }
-        const std::string historyName = "ScenePathTracePass.PathTrace.accumulation";
+        const std::string historyName = PathTraceCacheReadbackPass::kHistoryName;
         const auto hasStage = [&](std::string_view stage) {
             for (const auto& node : executor.executionStats().nodes) {
                 if (node.name != "PathTrace") { continue; }

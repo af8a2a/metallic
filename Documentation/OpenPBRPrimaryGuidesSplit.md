@@ -1,7 +1,7 @@
 # OpenPBR Primary-Guides Split Experiment (`splitPrimaryGuides`)
 
 - **Status**: **保留为可选诊断（尚未满足默认转正条件）**
-- **Default**: `splitPrimaryGuides = false` (`Source/Runtime/Render/RenderPass/BuiltinPass/ScenePathTracePass.cpp:53, 541, 971`, `ScenePathTracePassSetup.cpp:699-708`)
+- **Default**: `splitPrimaryGuides = false` ([`PathTracePlan::parse`](../Source/Runtime/Render/RenderPass/BuiltinPass/ScenePathTracePassSetup.cpp))
 - **Promote / Reopen Criteria**:
   1. Update `Tools/Perf/PrimaryGuidesSplit.py` to cover both `cacheMode = "off"` and `cacheMode = "sharc"` on the post-`9a98dacb` compacted implementation.
   2. Pass Tier A correctness under [PathTracingNumericalEquivalencePolicy.md](PathTracingNumericalEquivalencePolicy.md) (HDR `2e-5 + 2e-5 * |ref|`, raw-byte-exact 7 guides, temporal/camera-motion captures, 0 Vulkan validation errors across `mapped` and `native`).
@@ -11,7 +11,7 @@
 
 ## Live Code Boundary (`origin/modernization`, post-`9a98dacb`)
 
-- **Supported configuration (`ScenePathTracePassSetup.cpp:697-709`)**: Opt-in standalone OpenPBR compute ray-query path tracing with `exportDenoiserGuides = true`, `samples = 1`, and `cacheMode = "off" | "sharc"`. Incompatible combinations (e.g., `rayPipeline`, `wavefrontPathTrace`, `rayMaterialQueue`, `samples > 1`) fail explicitly.
+- **Supported configuration (`PathTracePlan::parse`)**: Opt-in standalone OpenPBR compute ray-query path tracing with `exportDenoiserGuides = true`, `samples = 1`, and `cacheMode = "off" | "sharc"`. Incompatible combinations (e.g., `rayPipeline`, `wavefrontPathTrace`, `rayMaterialQueue`, `samples > 1`) fail explicitly.
 - **Compacted two-stage execution (`9a98dacb` R4-A)**:
   - `Shaders/Features/PathTracing/OpenPBRPrimaryGuides.slang:22-41` (`[numthreads(8, 8, 1)]`): evaluates primary hit + guides, shades and writes sky misses directly, and appends active surface hits via subgroup wave-ballot compaction (`appendOpenPbrActivePrimaryHit` in `Shaders/Modules/OpenPBRPrimaryHit.slang:25-49`).
   - `Shaders/Features/PathTracing/OpenPBRPathContinuation.slang:14-19` & `Shaders/Modules/OpenPBRPathTracing/OpenPBRPathContinuation.slang:33-56` (`[numthreads(64, 1, 1)]`): indirect 1D continuation dispatch over active surface hits only.

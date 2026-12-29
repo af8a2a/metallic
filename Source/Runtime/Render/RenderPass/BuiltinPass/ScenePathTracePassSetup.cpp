@@ -101,7 +101,7 @@ bool anyMaterialsHaveTerrainLayers(std::span<const SceneMaterialData> materials)
 
 RenderPassReflection ScenePathTracePass::reflect(const RenderGraphCompileContext&) const
 {
-    const bool exportGuides = exportDenoiserGuides(properties());
+    const bool exportGuides = PathTracePlan::readExportGuides(properties(), planMode());
     RenderPassReflection reflection;
     if (diagnosticUsesVisibilityStream()) {
         reflection.addAccelerationStructureInput("accelerationStructure", "Visibility producer's current CLAS TLAS")
@@ -175,12 +175,12 @@ RenderPassReflection ScenePathTracePass::reflect(const RenderGraphCompileContext
     // scene pre-exposure multiplier propagated via RenderGraphResource::hdrPreExposure.
     color.format = (visibilityDeferred_ && boolProperty(properties(), "preExposedHdr", false))
         ? Format::RGBA16Sfloat : Format::RGBA32Sfloat;
-    if (pathDiagnosticsEnabled()) {
+    if (PathTracePlan::readDiagnosticPixels(properties())) {
         auto& diagnostic = reflection.addTextureOutput("pathDiagnostics", "Selected path samples; uint fields bitcast into RGBA32float")
             .texture2D().storageWrite();
         diagnostic.format = Format::RGBA32Sfloat;
     }
-    if (!realtime_ && !visibilityDeferred_ && boolProperty(properties(), "rayMaterialQueue", false)) {
+    if (planMode() == PathTracePlan::Mode::PathTrace && PathTracePlan::readRayMaterialQueue(properties())) {
         auto& queueStatus = reflection.addBufferOutput("rayMaterialQueueStatus",
             "M8 RayMaterialQueue frame-level classification status")
             .buffer(sizeof(RayMaterialQueueFrameStatus), sizeof(uint32_t))
@@ -273,7 +273,7 @@ bool ScenePathTracePass::shouldAllocateTemporalField(
     std::string_view fieldName) const
 {
     if (fieldName == "historyPrevious" || fieldName == "historyCurrent") {
-        const bool debugViewEnabled = useOpenPBRBsdf(properties) &&
+        const bool debugViewEnabled = PathTracePlan::readBsdf(properties, planMode()) == PathTracePlan::BSDF::OpenPBR &&
             debugViewFromProperties(properties) != kScenePathTraceDebugViewFinal;
         return !realtime_ && !debugViewEnabled && boolProperty(properties, "accumulate", true);
     }
@@ -284,7 +284,7 @@ void ScenePathTracePass::prepareResourceMetadata(RenderGraphExecutionContext& co
 {
     if (auto* color = context.output("color")) {
         const auto debug = debugViewFromProperties(context.properties());
-        const bool displayDebug = useOpenPBRBsdf(context.properties()) &&
+        const bool displayDebug = PathTracePlan::readBsdf(context.properties(), planMode()) == PathTracePlan::BSDF::OpenPBR &&
             debug != kScenePathTraceDebugViewFinal;
         color->colorEncoding = !displayDebug ? DisplayColorEncoding::SceneLinear :
             (debug == kScenePathTraceDebugViewBaseColor || debug == kScenePathTraceDebugViewShadowTransmittance
@@ -446,14 +446,12 @@ std::vector<RenderGraphRuntimeSetting> ScenePathTracePass::runtimeSettings() con
             16,
             false),
     };
-    // Sample count selects the one-ray or general OpenPBR guide program.
+    const bool specializeSamples = PathTracePlan::specializesGuideSamples(
+        PathTracePlan::readBsdf(properties(), planMode()), PathTracePlan::readExportGuides(properties(), planMode()));
     for (auto& setting : settings) {
         if (setting.key == "shaderExecutionReorder" || setting.key == "shaderExecutionReorderShadow" ||
-            setting.key == "rayMaterialQueue") { setting.rebuildGraph = true; }
-    }
-    if ((useOpenPBRBsdf(properties()) || useGltfExperimentBsdf(properties())) && exportDenoiserGuides(properties())) {
-        for (auto& setting : settings) {
-            if (setting.key == "samples") { setting.rebuildGraph = true; }
+            setting.key == "rayMaterialQueue" || (setting.key == "samples" && specializeSamples)) {
+            setting.rebuildGraph = true;
         }
     }
     settings.push_back(runtimeFloatSetting("lodPixelError", "LOD Error (display px)", 1.5f, 0.05f, 16.0f));
@@ -496,12 +494,8 @@ Result<> ScenePathTracePass::materializeMaterialIncludes(
 
 Result<> ScenePathTracePass::prepare(const RenderGraphCompileContext& context, std::string& log)
 {
-    if (!validateTraversalBackend(properties(), log)) { return makeError(Error::Unsupported); }
-    if (!validateInlineComputeRoot(properties(), log)) { return makeError(Error::Unsupported); }
-    if (!validateTrustedSceneParameters(properties(), log)) { return makeError(Error::Unsupported); }
-    if (!validateTextureFeedbackWaveHistogram(properties(), log)) { return makeError(Error::Unsupported); }
-    if (!validatePrimaryGuideSplit(properties(), log)) { return makeError(Error::Unsupported); }
-    if (!validateRayMaterialQueue(properties(), log)) { return makeError(Error::Unsupported); }
+    const auto options = PathTracePlan::parse(properties(), planMode(), context.width, context.height, log);
+    if (!options) { return makeError(options.error()); }
     if (context.preparedScene) { preparedScene_ = context.preparedScene; }
     // Materialize generated material includes during the serial prepare() phase
     // before RenderGraphExecutor launches parallel pass compile() tasks, so
@@ -517,52 +511,12 @@ Result<> ScenePathTracePass::prepare(const RenderGraphCompileContext& context, s
     // Brand-new passes have not compiled yet; let RenderGraphExecutor run
     // compile() in its parallel TaskGraph + deferPipelineCacheSaves scope.
     if (compiledShaderKey_.empty()) { return {}; }
-    if (usesCameraAtmosphere() && (!shadowedSkyKernel_.valid() || !skyDispatchKernel_.valid())) { return compile(context, log); }
-    if (inlineComputeRootEnabled(properties()) != compiledInlineComputeRoot_ ||
-        trustedSceneParametersEnabled(properties()) != compiledTrustedSceneParameters_ ||
-        boolProperty(properties(), "textureFeedbackWave", false) != compiledTextureFeedbackWaveRequested_ ||
-        boolProperty(properties(), "diagnosticTextureFeedbackWaveHistogram", false) != compiledTextureFeedbackWaveHistogramRequested_) {
-        return compile(context, log);
+    const auto plan = PathTracePlan::resolve(*options, context, log);
+    if (!plan) { return makeError(plan.error()); }
+    if (*plan != compiledPlan_ || (usesCameraAtmosphere() && (!shadowedSkyKernel_.valid() || !skyDispatchKernel_.valid()))) {
+        return compilePlan(context, *plan, log);
     }
-    if (rayPipelineEnabled(properties()) != compiledRayPipeline_ ||
-        useVkGltfBsdf(properties()) != compiledVkGltf_ ||
-        useSimpleBSDF(properties()) != compiledSimpleBSDF_ ||
-        boolProperty(properties(), "shaderExecutionReorder", false) != compiledInvocationReorder_ ||
-        boolProperty(properties(), "shaderExecutionReorderShadow", true) != compiledInvocationReorderShadow_) { return compile(context, log); }
-    if (boolProperty(properties(), "splitPrimaryGuides", false) != compiledSplitPrimaryGuides_ ||
-        boolProperty(properties(), "wavefrontPathTrace", false) != compiledWavefrontPathTrace_ ||
-        boolProperty(properties(), "rayMaterialQueue", false) != compiledRayMaterialQueue_) {
-        return compile(context, log);
-    }
-    uint32_t requestedCache = realtime_ ? kScenePathTraceCacheModeOff : cacheModeFromProperties(properties());
-    if (exportDenoiserGuides(properties()) && !useOpenPBRBsdf(properties())) {
-        requestedCache = kScenePathTraceCacheModeOff;
-    }
-    if (requestedCache != cacheMode_) { return compile(context, log); }
-    const bool singleSampleGuides = !realtime_ && !visibilityDeferred_ &&
-        (useOpenPBRBsdf(properties()) || useGltfExperimentBsdf(properties())) && exportDenoiserGuides(properties()) &&
-        uintProperty(properties(), "samples", kDefaultPathTraceSamples, 1, kMaxPathTraceSamples) == 1;
-    if (singleSampleGuides != compiledSingleSampleGuides_) { return compile(context, log); }
-    const bool currentPhysicalAtmosphere =
-        (context.runtimeScene == nullptr && context.world() == nullptr) ||
-        resolveWorldEnvironment(context.runtimeScene, context.world()).source ==
-            environment::EnvironmentSource::PhysicalAtmosphere;
-    if (currentPhysicalAtmosphere != compiledPhysicalAtmosphere_) { return compile(context, log); }
-    const scene::Scene* recompileScene =
-        context.renderWorld != nullptr ? context.renderWorld->scene() : context.runtimeScene;
-    const bool currentGroomRT = !visibilityDeferred_ && !realtime_ &&
-        !boolProperty(properties(), "rayTracingPipeline", false) &&
-        !pathDiagnosticsEnabled() &&
-        !boolProperty(properties(), "splitPrimaryGuides", false) &&
-        GroomSubsystem::peekSceneSegmentCount(recompileScene) > 0u;
-    if (currentGroomRT != compiledGroomRayTracing_) { return compile(context, log); }
-    if (const auto binding = sceneResources_.materialBinding()) {
-        if ((binding->hasFiberMaterials() || currentGroomRT) != compiledSceneHasFiber_ ||
-            (!context.dynamicMaterialParameters && binding->strictlyOpaqueSurface() && !currentGroomRT) != compiledSceneStrictlyOpaque_ ||
-            binding->hasAlphaCoverage() != compiledSceneHasAlphaCoverage_) {
-            return compile(context, log);
-        }
-    }
+    const scene::Scene* recompileScene = context.renderWorld != nullptr ? context.renderWorld->scene() : context.runtimeScene;
     const auto* recompileRigSub = context.subsystem<CharacterRigSubsystem>();
     const bool currentCharacterWrinkles = visibilityDeferred_ && recompileRigSub != nullptr &&
         (recompileRigSub->status().loaded || recompileRigSub->dynamicWrinklesBuffer(recompileScene) != nullptr);
@@ -588,7 +542,7 @@ Result<> ScenePathTracePass::prepare(const RenderGraphCompileContext& context, s
             compiledExportLumenPreviousPosition_ != boolProperty(properties(), "exportLumenPreviousPosition", false) ||
             compiledExportLumenDiffuseAlbedo_ != boolProperty(properties(), "exportLumenDiffuseAlbedo", false) ||
             compiledExportLumenSpecular_ != boolProperty(properties(), "exportLumenSpecular", false))) {
-        return compile(context, log);
+        return compilePlan(context, *plan, log);
     }
     return {};
 }
@@ -760,82 +714,325 @@ Result<const ClusterLightGridSnapshot*> ScenePathTracePass::buildRayQueryLightGr
     return rayLightGrid_.snapshot(rayLightScene_);
 }
 
-bool ScenePathTracePass::validateInlineComputeRoot(const RenderGraphProperties& properties, std::string& log) const
+PathTracePlan::BSDF PathTracePlan::readBsdf(const RenderGraphProperties& properties, Mode mode)
 {
-    if (inlineComputeRootEnabled(properties) && !supportsInlineComputeRoot(properties)) {
-        log += "inlineComputeRoot requires the compute path tracer or visibility-buffer Deferred\n";
-        return false;
-    }
-    return true;
+    const std::string bsdf = stringProperty(properties, "bsdf", "standard");
+    if (bsdf == "vkGltf") { return BSDF::VkGltf; }
+    if (bsdf == "simple") { return BSDF::Simple; }
+    if (mode != Mode::PathTrace || bsdf == "openpbr" || bsdf == "OpenPBR") { return BSDF::OpenPBR; }
+    return BSDF::Standard;
 }
 
-bool ScenePathTracePass::validateTrustedSceneParameters(const RenderGraphProperties& properties, std::string& log) const
+PathTracePlan::Traversal PathTracePlan::readBackend(const RenderGraphProperties& properties)
 {
-    if (trustedSceneParametersEnabled(properties) &&
-        (properties.contains("diagnosticPixels") ||
-            !supportsInlineComputeRoot(properties) || !inlineComputeRootEnabled(properties))) {
-        log += "trustedSceneParameters requires inlineComputeRoot on the compute path tracer or visibility-buffer Deferred without path diagnostics\n";
-        return false;
-    }
-    return true;
+    const auto backend = stringProperty(properties, "traversalBackend", "rayQuery");
+    if (backend == "rayQuery") { return Traversal::RayQuery; }
+    if (backend == "rayPipeline") { return Traversal::RayPipeline; }
+    return Traversal::Invalid;
 }
 
-bool ScenePathTracePass::validateTextureFeedbackWaveHistogram(const RenderGraphProperties& properties, std::string& log) const
+bool PathTracePlan::readExportGuides(const RenderGraphProperties& properties, Mode mode)
 {
-    if (!boolProperty(properties, "diagnosticTextureFeedbackWaveHistogram", false)) { return true; }
-    if (visibilityDeferred_ || !supportsInlineComputeRoot(properties) ||
-        !boolProperty(properties, "textureFeedbackWave", false)) {
-        log += "diagnosticTextureFeedbackWaveHistogram requires textureFeedbackWave on the compute path tracer\n";
-        return false;
-    }
-    return true;
+    return mode == Mode::PathTrace && boolProperty(&properties, "exportDenoiserGuides", false);
 }
 
-bool ScenePathTracePass::validatePrimaryGuideSplit(const RenderGraphProperties& properties, std::string& log) const
+bool PathTracePlan::specializesGuideSamples(BSDF bsdf, bool exportGuides)
 {
-    if (!boolProperty(properties, "splitPrimaryGuides", false)) { return true; }
+    return exportGuides && bsdf != BSDF::Standard;
+}
+
+const RenderGraphProperties* PathTracePlan::readDiagnosticPixels(const RenderGraphProperties& properties)
+{
+    const auto it = properties.find("diagnosticPixels");
+    return it == properties.end() ? nullptr : &*it;
+}
+
+bool PathTracePlan::readRayMaterialQueue(const RenderGraphProperties& properties)
+{
+    return boolProperty(&properties, "rayMaterialQueue", false);
+}
+
+bool PathTracePlan::readVisibilityStream(const RenderGraphProperties& properties)
+{
+    return boolProperty(&properties, "diagnosticUseVisibilityStream", false);
+}
+
+SceneShaderProgram PathTracePlan::Options::shaderProgram(bool classified) const
+{
+    if (mode == Mode::VisibilityDeferred) {
+        return classified ? SceneShaderProgram::DeferredBinned : SceneShaderProgram::Deferred;
+    }
+    if (mode == Mode::RealtimeLighting) { return SceneShaderProgram::RealtimeLighting; }
+    if (openPBR()) {
+        return exportGuides ? SceneShaderProgram::OpenPBRPathTraceGuides : SceneShaderProgram::OpenPBRPathTrace;
+    }
+    return exportGuides ? SceneShaderProgram::PathTraceGuides : SceneShaderProgram::PathTrace;
+}
+
+ShaderRequest PathTracePlan::Options::rayPipelineRequest(OpenPBRRayPipelineStage stage,
+    const SceneShaderOptions& shaderOptions, std::span<const SlangMacroDefine> defines) const
+{
+    if (openPBR()) {
+        return makeOpenPBRRayPipelineShaderRequest(shaderProgram(false), shaderOptions, defines, stage);
+    }
+    auto request = bsdf == BSDF::Simple
+        ? makeSimpleBSDFRayPipelineShaderRequest(exportGuides, singleSampleGuides, invocationReorder, stage, invocationReorderShadow)
+        : makeVkGltfRayPipelineShaderRequest(exportGuides, singleSampleGuides, invocationReorder, stage, invocationReorderShadow);
+    appendMaterialCoverageShaderRequest(request, shaderOptions);
+    return request;
+}
+
+Result<PathTracePlan::Options> PathTracePlan::parse(const RenderGraphProperties& properties, Mode mode,
+    uint32_t width, uint32_t height, std::string& log)
+{
+    Options options;
+    options.mode = mode;
+    options.bsdf = readBsdf(properties, mode);
+    const bool standalone = mode == Mode::PathTrace;
+    options.traversal = readBackend(properties);
+    options.invocationReorder = boolProperty(&properties, "shaderExecutionReorder", false);
+    options.invocationReorderShadow = boolProperty(&properties, "shaderExecutionReorderShadow", true);
+    const bool split = boolProperty(&properties, "splitPrimaryGuides", false);
+    const bool wavefront = boolProperty(&properties, "wavefrontPathTrace", false);
+    const bool materialQueue = readRayMaterialQueue(properties);
     const std::string cacheMode = stringProperty(properties, "cacheMode", "sharc");
-    if (realtime_ || visibilityDeferred_ || !useOpenPBRBsdf(properties) ||
-        !exportDenoiserGuides(properties) ||
-        uintProperty(properties, "samples", kDefaultPathTraceSamples, 1, kMaxPathTraceSamples) != 1 ||
-        (cacheMode != "off" && cacheMode != "sharc")) {
-        log += "splitPrimaryGuides requires OpenPBR path tracing, exportDenoiserGuides=true, samples=1 and cacheMode=off|sharc\n";
-        return false;
+    const bool requestsSharc = cacheMode == "sharc" || cacheMode == "SHaRC";
+    options.exportGuides = readExportGuides(properties, mode);
+    options.singleSampleGuides = specializesGuideSamples(options.bsdf, options.exportGuides) &&
+        uintProperty(properties, "samples", kDefaultPathTraceSamples, 1, kMaxPathTraceSamples) == 1;
+    options.sharc = standalone && requestsSharc && (!options.exportGuides || options.openPBR());
+    if (requestsSharc && options.exportGuides && !options.openPBR()) {
+        log += "ScenePathTracePass radiance cache with denoiser guides requires OpenPBR; cache disabled\n";
     }
-    return true;
-}
+    options.diagnosticVisibilityStream = readVisibilityStream(properties);
 
-bool ScenePathTracePass::validateRayMaterialQueue(const RenderGraphProperties& properties, std::string& log) const
-{
-    if (!boolProperty(properties, "rayMaterialQueue", false)) { return true; }
-    if (realtime_ || visibilityDeferred_ || !useOpenPBRBsdf(properties) ||
-        rayPipelineEnabled(properties) ||
-        exportDenoiserGuides(properties) ||
-        boolProperty(properties, "splitPrimaryGuides", false) ||
-        boolProperty(properties, "wavefrontPathTrace", false) ||
-        cacheModeFromProperties(properties) != kScenePathTraceCacheModeOff ||
-        debugViewFromProperties(properties) != kScenePathTraceDebugViewFinal ||
-        pathDiagnosticsEnabled()) {
-        log += "rayMaterialQueue requires standalone OpenPBR rayQuery path tracing with cacheMode=off, debugView=final, exportDenoiserGuides=false, splitPrimaryGuides=false, wavefrontPathTrace=false and no path diagnostics\n";
-        return false;
+    if (const auto* diagnosticPixels = readDiagnosticPixels(properties)) {
+        const auto& pixels = *diagnosticPixels;
+        if (!standalone || !options.openPBR() || options.rayPipeline() || requestsSharc ||
+            boolProperty(&properties, "accumulate", true) || options.exportGuides ||
+            debugViewFromProperties(properties) != kScenePathTraceDebugViewFinal ||
+            uintProperty(properties, "maxDepth", kDefaultPathTraceMaxDepth, 1, kMaxPathTraceMaxDepth) > 3u ||
+            !pixels.is_array() || pixels.empty() || pixels.size() > options.diagnosticPixels.size() ||
+            width < 104u || height < 16u * pixels.size()) {
+            log = "Path diagnostics require standalone OpenPBR ray-query, final view, cache/accumulation/guides off, <=3 vertices and 1..8 pixels";
+            return makeError(Error::InvalidArgument);
+        }
+        for (const auto& pixel : pixels) {
+            if (!pixel.is_array() || pixel.size() != 2u || !pixel[0].is_number_unsigned() || !pixel[1].is_number_unsigned() ||
+                pixel[0].get<uint64_t>() >= width || pixel[1].get<uint64_t>() >= height) {
+                log = "Path diagnostic pixel is outside the render extent";
+                return makeError(Error::InvalidArgument);
+            }
+            if (std::count(pixels.begin(), pixels.end(), pixel) != 1) {
+                log = "Path diagnostic pixels must be unique";
+                return makeError(Error::InvalidArgument);
+            }
+            options.diagnosticPixels[options.diagnosticPixelCount++] = {pixel[0].get<uint32_t>(), pixel[1].get<uint32_t>()};
+        }
     }
-    if (properties.is_object()) {
+    if (options.diagnosticVisibilityStream && (!standalone || requestsSharc ||
+            boolProperty(&properties, "accumulate", true) || options.exportGuides)) {
+        log = "Visibility-stream diagnostics require standalone path tracing with cache, accumulation and guides disabled";
+        return makeError(Error::InvalidArgument);
+    }
+
+    if (!options.invocationReorderShadow && !options.invocationReorder) {
+        log += "shaderExecutionReorderShadow=false requires shaderExecutionReorder=true\n";
+        return makeError(Error::Unsupported);
+    }
+    if ((options.gltfExperiment() && !options.rayPipeline()) ||
+        (options.invocationReorder && !options.gltfExperiment())) {
+        log += "vkGltf/simple BSDF and SER require the experimental rayPipeline backend; SER requires vkGltf or simple\n";
+        return makeError(Error::Unsupported);
+    }
+    if (options.gltfExperiment() && stringProperty(properties, "debugView", "final") != "final") {
+        log += "vkGltf/simple experiments currently support debugView=final only\n";
+        return makeError(Error::Unsupported);
+    }
+    if (options.traversal != Traversal::RayQuery && (!options.rayPipeline() || !standalone || options.bsdf == BSDF::Standard ||
+            requestsSharc || split || wavefront || materialQueue)) {
+        log += "traversalBackend=rayPipeline requires OpenPBR, vkGltf or simple path tracing, cacheMode=off, splitPrimaryGuides=false, wavefrontPathTrace=false and rayMaterialQueue=false\n";
+        return makeError(Error::Unsupported);
+    }
+
+    const bool supportsInlineRoot = mode != Mode::RealtimeLighting && !options.rayPipeline();
+    // Preserve authored graphs that still use the experimental property name.
+    options.inlineComputeRoot = boolProperty(&properties, "inlineComputeRoot",
+        boolProperty(&properties, "experimentalInlineComputeRoot", supportsInlineRoot));
+    options.trustedSceneParameters = boolProperty(&properties, "trustedSceneParameters",
+        !options.pathDiagnostics() && supportsInlineRoot && options.inlineComputeRoot);
+    if (options.inlineComputeRoot && !supportsInlineRoot) {
+        log += "inlineComputeRoot requires the compute path tracer or visibility-buffer Deferred\n";
+        return makeError(Error::Unsupported);
+    }
+    if (options.trustedSceneParameters && (options.pathDiagnostics() || !supportsInlineRoot || !options.inlineComputeRoot)) {
+        log += "trustedSceneParameters requires inlineComputeRoot on the compute path tracer or visibility-buffer Deferred without path diagnostics\n";
+        return makeError(Error::Unsupported);
+    }
+    options.textureFeedbackWaveRequested = boolProperty(&properties, "textureFeedbackWave", false);
+    options.textureFeedbackWaveHistogram = boolProperty(&properties, "diagnosticTextureFeedbackWaveHistogram", false);
+    if (options.textureFeedbackWaveHistogram && (!standalone || !supportsInlineRoot || !options.textureFeedbackWaveRequested)) {
+        log += "diagnosticTextureFeedbackWaveHistogram requires textureFeedbackWave on the compute path tracer\n";
+        return makeError(Error::Unsupported);
+    }
+
+    const bool supportsGuideSchedule = options.openPBR() && options.singleSampleGuides &&
+        (cacheMode == "off" || cacheMode == "sharc");
+    if (split && !supportsGuideSchedule) {
+        log += "splitPrimaryGuides requires OpenPBR path tracing, exportDenoiserGuides=true, samples=1 and cacheMode=off|sharc\n";
+        return makeError(Error::Unsupported);
+    }
+    if (wavefront && (!supportsGuideSchedule || split)) {
+        log += "wavefrontPathTrace requires OpenPBR path tracing, exportDenoiserGuides=true, samples=1, splitPrimaryGuides=false and cacheMode=off|sharc\n";
+        return makeError(Error::Unsupported);
+    }
+    if (materialQueue) {
+        if (!standalone || !options.openPBR() || options.rayPipeline() || options.exportGuides || split || wavefront ||
+            requestsSharc || debugViewFromProperties(properties) != kScenePathTraceDebugViewFinal || options.pathDiagnostics()) {
+            log += "rayMaterialQueue requires standalone OpenPBR rayQuery path tracing with cacheMode=off, debugView=final, exportDenoiserGuides=false, splitPrimaryGuides=false, wavefrontPathTrace=false and no path diagnostics\n";
+            return makeError(Error::Unsupported);
+        }
         if (const auto iter = properties.find("rayMaterialQueueCapacity"); iter != properties.end()) {
             if (!iter->is_number_integer() && !iter->is_number_unsigned()) {
                 log += "rayMaterialQueueCapacity must be a non-negative integer\n";
-                return false;
+                return makeError(Error::Unsupported);
             }
             if (iter->is_number_integer() && iter->get<int64_t>() < 0) {
                 log += "rayMaterialQueueCapacity must be non-negative\n";
-                return false;
+                return makeError(Error::Unsupported);
             }
             if (iter->get<uint64_t>() > 65535ull * 64ull) {
                 log += "rayMaterialQueueCapacity exceeds RayMaterialQueue dispatch bound (4194240)\n";
-                return false;
+                return makeError(Error::Unsupported);
             }
         }
     }
+    options.schedule = split ? Schedule::SplitPrimaryGuides : wavefront ? Schedule::Wavefront :
+        materialQueue ? Schedule::RayMaterialQueue : Schedule::Fused;
+    return options;
+}
+
+Result<> PathTracePlan::Options::validateMaterialTarget(const MaterialBindingGeneration* binding, std::string& log) const
+{
+    if (!binding) {
+        log = "Missing material generation";
+        return makeError(Error::Unsupported);
+    }
+    if (!openPBR() && binding->values() && binding->values()->programCount() != 0) {
+        log = "Custom Value programs currently require OpenPBR PT or VBuffer shading";
+        return makeError(Error::Unsupported);
+    }
+    const auto& generation = *binding->generation();
+    if (gltfExperiment() && std::any_of(generation.parameters().begin(), generation.parameters().end(),
+            [](const SceneMaterialData& material) { return uint32_t(material.textureParams[2]) != uint32_t(MaterialProgramId::OpenPBRComposite); })) {
+        log = "vkGltf/simple experiments require builtin surface materials; Fiber and custom closures are unsupported";
+        return makeError(Error::Unsupported);
+    }
+    const auto target = mode == Mode::VisibilityDeferred ? MaterialEvaluationTarget::VisibilityBuffer :
+        MaterialEvaluationTarget::RayHitWithFiber;
+    // supports() clears its diagnostic output, including on success.
+    std::string diagnostics;
+    if (!generation.supports(target, diagnostics)) {
+        log = std::move(diagnostics);
+        return makeError(Error::Unsupported);
+    }
+    return {};
+}
+
+Result<bool> PathTracePlan::Options::useGroom(const scene::Scene* scene, std::string& log) const
+{
+    // Only inspect strand assets for routes that consume or explicitly reject them.
+    if (mode != Mode::PathTrace || rayPipeline() || splitPrimaryGuides() ||
+        (pathDiagnostics() && diagnosticVisibilityStream)) {
+        return false;
+    }
+    if (GroomSubsystem::peekSceneSegmentCount(scene) == 0u) { return false; }
+    if (pathDiagnostics()) {
+        log = "Standalone path diagnostics do not include groom ray tracing";
+        return makeError(Error::InvalidArgument);
+    }
+    if (rayMaterialQueue()) {
+        log = "rayMaterialQueue does not support procedural Groom curve segments";
+        return makeError(Error::Unsupported);
+    }
     return true;
+}
+
+Result<PathTracePlan> PathTracePlan::resolve(const Options& options, const RenderGraphCompileContext& context,
+    std::string& log)
+{
+    if (context.device == nullptr || context.graphicsQueue == nullptr) {
+        log = "ScenePathTracePass requires a device and graphics queue";
+        return makeError(Error::InvalidArgument);
+    }
+    const auto& caps = context.device->capabilities();
+    if (options.wavefront() && !caps.computeSubgroupBallotArithmetic) {
+        log = "wavefrontPathTrace requires computeSubgroupBallotArithmetic capability";
+        return makeError(Error::Unsupported);
+    }
+    if (options.mode != Mode::VisibilityDeferred && (!caps.rayTracingAccelerationStructure || !caps.rayQuery)) {
+        log = "ScenePathTracePass requires rayTracingAccelerationStructure and rayQuery capabilities";
+        return makeError(Error::Unsupported);
+    }
+    if (options.rayPipeline() && !caps.rayTracingPipeline) {
+        log += "Ray-pipeline path tracing requires the rayTracingPipeline capability\n";
+        return makeError(Error::Unsupported);
+    }
+    if (options.invocationReorder && !caps.rayTracingInvocationReorder) {
+        log += "SER requires enabled VK_EXT_ray_tracing_invocation_reorder\n";
+        return makeError(Error::Unsupported);
+    }
+
+    // A requested diagnostic wave permutation is effective only on supported compute paths.
+    const bool feedbackWave = options.textureFeedbackWaveRequested && options.mode == Mode::PathTrace &&
+        !options.rayPipeline() && caps.shaderMaximalReconvergence && caps.computeSubgroupBallotArithmetic;
+    if (options.textureFeedbackWaveHistogram && !feedbackWave) {
+        log = "diagnosticTextureFeedbackWaveHistogram requires textureFeedbackWave, shaderMaximalReconvergence, and computeSubgroupBallotArithmetic";
+        return makeError(Error::Unsupported);
+    }
+    if (!context.preparedScene || !context.preparedScene->snapshot ||
+        !context.preparedScene->snapshot->pathTraceResources) {
+        log = "Scene resources were not prepared by StreamerSubsystem";
+        return makeError(Error::InvalidArgument);
+    }
+    const scene::Scene* scene = context.renderWorld != nullptr ? context.renderWorld->scene() : context.runtimeScene;
+    const auto binding = context.preparedScene->snapshot->pathTraceResources->materialBinding();
+    if (auto result = options.validateMaterialTarget(binding.get(), log); !result) { return makeError(result.error()); }
+    const auto groom = options.useGroom(scene, log);
+    if (!groom) { return makeError(groom.error()); }
+    return PathTracePlan{
+        .options = options,
+        .textureFeedbackWave = feedbackWave,
+        .physicalAtmosphere = (context.runtimeScene == nullptr && context.world() == nullptr) ||
+            resolveWorldEnvironment(context.runtimeScene, context.world()).source == environment::EnvironmentSource::PhysicalAtmosphere,
+        .groomRayTracing = *groom,
+        .sceneHasFiber = binding->hasFiberMaterials() || *groom,
+        // An editable world may acquire transmission after the first upload.
+        .sceneStrictlyOpaque = !context.dynamicMaterialParameters && binding->strictlyOpaqueSurface() && !*groom,
+        .sceneHasAlphaCoverage = binding->hasAlphaCoverage(),
+    };
+}
+
+PathTracePlan::ResourceLayout PathTracePlan::resourceLayout() const
+{
+    if (options.mode != Mode::PathTrace) { return {Layout::Realtime, sizeof(SceneRealtimeResourceParameters)}; }
+    if (options.pathDiagnostics()) { return {Layout::Diagnostic, sizeof(ScenePathDiagnosticResourceParameters)}; }
+    if (options.splitPrimaryGuides()) { return {Layout::PrimarySplit, sizeof(ScenePrimarySplitResourceParameters)}; }
+    if (options.wavefront()) {
+        ResourceLayout layout{Layout::Wavefront, sizeof(SceneWavefrontResourceParameters)};
+        if (groomRayTracing) {
+            layout.groomSegments = METALLIC_RESOURCE_MEMBER(SceneWavefrontResourceParameters, groomSegments);
+            layout.groomMaterials = METALLIC_RESOURCE_MEMBER(SceneWavefrontResourceParameters, groomMaterials);
+        }
+        return layout;
+    }
+    if (options.rayMaterialQueue()) { return {Layout::RayMaterialQueue, sizeof(SceneRayMaterialResourceParameters)}; }
+    if (groomRayTracing) {
+        return {Layout::Groom, sizeof(SceneGroomResourceParameters),
+            METALLIC_RESOURCE_MEMBER(SceneGroomResourceParameters, groomSegments),
+            METALLIC_RESOURCE_MEMBER(SceneGroomResourceParameters, groomMaterials)};
+    }
+    return {Layout::Scene, sizeof(SceneResourceParameters)};
 }
 
 void ScenePathTracePass::registerMaterialExecutable(ComputeKernel* kernel, std::shared_ptr<const MaterialExecutableArtifact> artifact)
@@ -860,36 +1057,6 @@ const ComputeResourceEncoder& ScenePathTracePass::encoderFor(const ComputeKernel
     // An unregistered executable fails resource encoding without recording work.
     static const ComputeResourceEncoder invalid;
     return invalid;
-}
-
-bool ScenePathTracePass::validateTraversalBackend(const RenderGraphProperties& properties, std::string& log) const
-{
-    const std::string backend = stringProperty(properties, "traversalBackend", "rayQuery");
-    const bool gltfExperiment = useGltfExperimentBsdf(properties);
-    const bool reorder = boolProperty(properties, "shaderExecutionReorder", false);
-    const bool shadowReorder = boolProperty(properties, "shaderExecutionReorderShadow", true);
-    if (!shadowReorder && !reorder) {
-        log += "shaderExecutionReorderShadow=false requires shaderExecutionReorder=true\n";
-        return false;
-    }
-    if ((gltfExperiment || reorder) && (backend != "rayPipeline" || (reorder && !gltfExperiment))) {
-        log += "vkGltf/simple BSDF and SER require the experimental rayPipeline backend; SER requires vkGltf or simple\n";
-        return false;
-    }
-    if (gltfExperiment && stringProperty(properties, "debugView", "final") != "final") {
-        log += "vkGltf/simple experiments currently support debugView=final only\n";
-        return false;
-    }
-    if (backend == "rayQuery") { return true; }
-    if (backend != "rayPipeline" || realtime_ || visibilityDeferred_ || (!useOpenPBRBsdf(properties) && !gltfExperiment) ||
-        cacheModeFromProperties(properties) != kScenePathTraceCacheModeOff ||
-        boolProperty(properties, "splitPrimaryGuides", false) ||
-        boolProperty(properties, "wavefrontPathTrace", false) ||
-        boolProperty(properties, "rayMaterialQueue", false)) {
-        log += "traversalBackend=rayPipeline requires OpenPBR, vkGltf or simple path tracing, cacheMode=off, splitPrimaryGuides=false, wavefrontPathTrace=false and rayMaterialQueue=false\n";
-        return false;
-    }
-    return true;
 }
 
 Result<> ScenePathTracePass::ensureCacheParamsBuffer(Device& device)
@@ -986,7 +1153,7 @@ Result<> ScenePathTracePass::ensureSharcBuffers(Device& device, uint32_t entryCo
     return {};
 }
 
-const RenderGraphProperties* ScenePathTracePass::numericProperty(const RenderGraphProperties& properties, const char* key)
+const RenderGraphProperties* scene_path_trace_detail::numericProperty(const RenderGraphProperties& properties, const char* key)
 {
     if (!properties.is_object()) { return nullptr; }
     // Runtime dotted settings are nested objects; old graph assets may use
@@ -1004,7 +1171,7 @@ const RenderGraphProperties* ScenePathTracePass::numericProperty(const RenderGra
     return value != properties.end() && value->is_number() ? &*value : nullptr;
 }
 
-uint32_t ScenePathTracePass::uintProperty(
+uint32_t scene_path_trace_detail::uintProperty(
     const RenderGraphProperties& properties,
     const char* key,
     uint32_t fallback,
@@ -1029,14 +1196,7 @@ uint32_t ScenePathTracePass::uintProperty(
 
 bool ScenePathTracePass::boolProperty(const RenderGraphProperties& properties, const char* key, bool fallback)
 {
-    if (!properties.is_object()) {
-        return fallback;
-    }
-    auto iter = properties.find(key);
-    if (iter == properties.end() || !iter->is_boolean()) {
-        return fallback;
-    }
-    return iter->get<bool>();
+    return builtin_pass::boolProperty(&properties, key, fallback);
 }
 
 float ScenePathTracePass::floatProperty(const RenderGraphProperties& properties, const char* key, float fallback)
@@ -1048,7 +1208,7 @@ float ScenePathTracePass::floatProperty(const RenderGraphProperties& properties,
     return finiteOr(iter->get<float>(), fallback);
 }
 
-std::string ScenePathTracePass::stringProperty(
+std::string scene_path_trace_detail::stringProperty(
     const RenderGraphProperties& properties,
     const char* key,
     std::string_view fallback)
@@ -1108,25 +1268,7 @@ void ScenePathTracePass::updateMaterialProgramBins()
     materialProgramBinGeneration_ = generation->classificationSerial();
 }
 
-bool ScenePathTracePass::validateMaterialTarget(std::string& log) const
-{
-    if (hasValuePrograms() && !useOpenPBRBsdf(properties())) {
-        log = "Custom Value programs currently require OpenPBR PT or VBuffer shading";
-        return false;
-    }
-    const auto generation = sceneResources_.materialGeneration();
-    if (!generation) { log = "Missing material generation"; return false; }
-    if (useGltfExperimentBsdf(properties()) && std::any_of(generation->parameters().begin(), generation->parameters().end(),
-            [](const SceneMaterialData& material) { return uint32_t(material.textureParams[2]) != uint32_t(MaterialProgramId::OpenPBRComposite); })) {
-        log = "vkGltf/simple experiments require builtin surface materials; Fiber and custom closures are unsupported";
-        return false;
-    }
-    const auto target = visibilityDeferred_ ? MaterialEvaluationTarget::VisibilityBuffer :
-        MaterialEvaluationTarget::RayHitWithFiber;
-    return generation->supports(target, log);
-}
-
-uint32_t ScenePathTracePass::debugViewFromProperties(const RenderGraphProperties& properties)
+uint32_t scene_path_trace_detail::debugViewFromProperties(const RenderGraphProperties& properties)
 {
     const std::string view = stringProperty(properties, "debugView", "final");
     if (view == "geometryNormal") {

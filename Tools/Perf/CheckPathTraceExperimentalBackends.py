@@ -41,8 +41,6 @@ def _read_text(root: Path, rel: str, errors: list[str]) -> str | None:
 def check_runtime_defaults(root: Path) -> list[str]:
     errors: list[str] = []
     setup = _read_text(root, "Source/Runtime/Render/RenderPass/BuiltinPass/ScenePathTracePassSetup.cpp", errors)
-    internal = _read_text(root, "Source/Runtime/Render/RenderPass/BuiltinPass/ScenePathTracePassInternal.h", errors)
-    pass_cpp = _read_text(root, "Source/Runtime/Render/RenderPass/BuiltinPass/ScenePathTracePass.cpp", errors)
 
     if setup is not None:
         required_setup = (
@@ -50,38 +48,30 @@ def check_runtime_defaults(root: Path) -> list[str]:
              'bsdf runtime setting must default to "standard"'),
             (r'runtimeEnumSetting\("traversalBackend",\s*"Path Tracing Backend",\s*"rayQuery"',
              'traversalBackend runtime setting must default to "rayQuery"'),
-            (r'runtimeBoolSetting\("shaderExecutionReorder",[^;]*,\s*false\b',
+            (r'runtimeBoolSetting\("shaderExecutionReorder",\s*"[^"]*",\s*false\b',
              'shaderExecutionReorder runtime setting must default to false'),
-            (r'runtimeBoolSetting\("shaderExecutionReorderShadow",[^;]*,\s*true\b',
+            (r'runtimeBoolSetting\("shaderExecutionReorderShadow",\s*"[^"]*",\s*true\b',
              'shaderExecutionReorderShadow runtime setting must default to true'),
-            (r'runtimeBoolSetting\("rayMaterialQueue",[^;]*,\s*false\b',
+            (r'runtimeBoolSetting\("rayMaterialQueue",\s*"[^"]*",\s*false\b',
              'rayMaterialQueue runtime setting must default to false'),
+            (r'stringProperty\(properties,\s*"bsdf",\s*"standard"\)',
+             'PathTracePlan must default bsdf to "standard"'),
             (r'stringProperty\(properties,\s*"traversalBackend",\s*"rayQuery"\)',
-             'validateTraversalBackend must default traversalBackend to "rayQuery"'),
-            (r'boolProperty\(properties,\s*"shaderExecutionReorder",\s*false\)',
-             'validateTraversalBackend must default shaderExecutionReorder to false'),
-            (r'boolProperty\(properties,\s*"shaderExecutionReorderShadow",\s*true\)',
-             'validateTraversalBackend must default shaderExecutionReorderShadow to true'),
-            (r'boolProperty\(properties,\s*"splitPrimaryGuides",\s*false\)',
-             'validatePrimaryGuideSplit must default splitPrimaryGuides to false'),
+             'PathTracePlan must default traversalBackend to "rayQuery"'),
+            (r'boolProperty\(&properties,\s*"shaderExecutionReorder",\s*false\)',
+             'PathTracePlan must default shaderExecutionReorder to false'),
+            (r'boolProperty\(&properties,\s*"shaderExecutionReorderShadow",\s*true\)',
+             'PathTracePlan must default shaderExecutionReorderShadow to true'),
+            (r'boolProperty\(&properties,\s*"splitPrimaryGuides",\s*false\)',
+             'PathTracePlan must default splitPrimaryGuides to false'),
+            (r'boolProperty\(&properties,\s*"wavefrontPathTrace",\s*false\)',
+             'PathTracePlan must default wavefrontPathTrace to false'),
+            (r'boolProperty\(&properties,\s*"rayMaterialQueue",\s*false\)',
+             'PathTracePlan must default rayMaterialQueue to false'),
         )
         for pattern, message in required_setup:
             if not re.search(pattern, setup):
                 errors.append(f"ScenePathTracePassSetup.cpp: {message}")
-
-    if internal is not None:
-        if not re.search(r'stringProperty\(properties,\s*"traversalBackend",\s*"rayQuery"\)\s*==\s*"rayPipeline"', internal):
-            errors.append('ScenePathTracePassInternal.h: rayPipelineEnabled must default traversalBackend to "rayQuery"')
-        if not re.search(r'stringProperty\(properties,\s*"bsdf",\s*"standard"\)\s*==\s*"vkGltf"', internal):
-            errors.append('ScenePathTracePassInternal.h: useVkGltfBsdf must default bsdf to "standard"')
-        if not re.search(r'stringProperty\(properties,\s*"bsdf",\s*"standard"\)\s*==\s*"simple"', internal):
-            errors.append('ScenePathTracePassInternal.h: useSimpleBSDF must default bsdf to "standard"')
-
-    if pass_cpp is not None:
-        if not re.search(r'boolProperty\(properties\(\),\s*"shaderExecutionReorder",\s*false\)', pass_cpp):
-            errors.append("ScenePathTracePass.cpp: shaderExecutionReorder must default to false")
-        if not re.search(r'boolProperty\(properties\(\),\s*"splitPrimaryGuides",\s*false\)', pass_cpp):
-            errors.append("ScenePathTracePass.cpp: splitPrimaryGuides must default to false")
 
     return errors
 
