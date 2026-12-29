@@ -44,6 +44,7 @@ struct NsightGraphicsCaptureConfig {
     std::filesystem::path gpuTraceMetricsConfig;
     bool enableReplayCollection = false;
     bool disableVulkanWriteWatch = false;
+    bool nonPortable = false;
 };
 
 struct NsightGraphicsCaptureRequest {
