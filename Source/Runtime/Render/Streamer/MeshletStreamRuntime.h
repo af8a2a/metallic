@@ -1153,7 +1153,7 @@ private:
     Result<> initializePageTableIfNeeded(CommandBuffer& commandBuffer);
     Result<> applyPageTablePatches(CommandBuffer& commandBuffer);
     Result<> clearRequestBuffer(CommandBuffer& commandBuffer);
-    PipelineStageBits streamShaderStages() const;
+    PipelineStageBits streamShaderStages(const CommandBuffer& commands) const;
     Result<> dispatchTraversal(CommandBuffer& commandBuffer, uint32_t threadCount, uint32_t traversalPhase,
         SyncScope trailingConsumer = {
             PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization,
@@ -1194,6 +1194,7 @@ private:
     uint64_t sceneTransformRevision_ = 0;
     uint64_t sceneVisibilityRevision_ = 0;
     uint64_t sceneResourceIdentity_ = 0;
+    std::shared_ptr<SubmissionTransaction> instanceUpload_;
     std::vector<uint32_t> runtimeRenderNodeIndices_;
     std::vector<uint32_t> gpuSceneInstanceMapping_;
     std::vector<uint32_t> rasterInstanceCandidates_;

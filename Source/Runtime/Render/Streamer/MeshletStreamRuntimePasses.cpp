@@ -837,6 +837,7 @@ void MeshletStreamRuntime::reset()
     sceneTransformRevision_ = 0;
     sceneVisibilityRevision_ = 0;
     sceneResourceIdentity_ = 0;
+    instanceUpload_.reset();
     runtimeRenderNodeIndices_.clear();
     gpuSceneInstanceMapping_.clear();
     rasterInstanceCandidates_.clear();

@@ -1,4 +1,5 @@
 #include "VulkanRHIInternal.h"
+#include "VulkanDiagnosticCheckpoints.h"
 
 namespace metallic::render {
 
@@ -10,6 +11,13 @@ using vulkan::toVkPipelineStages;
 using vulkan::scopeInfo;
 
 namespace detail {
+
+void CommandBufferImpl::checkpoint(const char* name) const
+{
+    if (device->cmdSetCheckpoint) {
+        device->cmdSetCheckpoint(commandBuffer, vulkan::diagnosticCheckpoints.record(queueFamilyIndex, name));
+    }
+}
 
 CommandPoolImpl::~CommandPoolImpl()
 {
@@ -227,12 +235,13 @@ void CommandBuffer::beginDebugLabel(const DebugLabelDesc& desc)
 {
     if (!validCommandRecording(impl_.get(), recording_) ||
         impl_->device == nullptr ||
-        impl_->device->cmdBeginDebugUtilsLabel == nullptr ||
         desc.name == nullptr ||
         desc.name[0] == '\0') {
         return;
     }
 
+    impl_->checkpoint(desc.name);
+    if (!impl_->device->cmdBeginDebugUtilsLabel) { return; }
     VkDebugUtilsLabelEXT label{
         .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT,
         .pLabelName = desc.name,
@@ -614,6 +623,7 @@ Result<> CommandBuffer::copyBuffer(const BufferSlice& source, const BufferSlice&
     };
     const VkCopyDeviceMemoryInfoKHR copyInfo{.sType = VK_STRUCTURE_TYPE_COPY_DEVICE_MEMORY_INFO_KHR,
         .regionCount = 1, .pRegions = &copyRegion};
+    impl_->checkpoint("Copy buffer");
     impl_->device->functions.vkCmdCopyMemoryKHR(impl_->commandBuffer, &copyInfo);
     return {};
 }

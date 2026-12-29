@@ -1,5 +1,6 @@
 #define VMA_IMPLEMENTATION
 #include "VulkanRHIInternal.h"
+#include "VulkanDiagnosticCheckpoints.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
 #include "Runtime/Render/Core/NativeShaderWarmup.h"
 
@@ -870,29 +871,15 @@ VulkanExtensionSet queryDeviceExtensions(VkPhysicalDevice physicalDevice)
     return VulkanExtensionSet::from(enumerateDeviceExtensions(physicalDevice));
 }
 
-void configureAftermathDiagnostics(VulkanEnabledFeatureChain& chain, const VulkanDeviceFeatureSelection& selection)
+void configureAftermathDiagnostics(VulkanEnabledFeatureChain& chain, vulkan::AftermathCheckpoints checkpoints)
 {
 #if defined(VK_NV_device_diagnostics_config)
     if (const char* shaderDebugInfo = std::getenv("METALLIC_AFTERMATH_SHADER_DEBUG_INFO");
         shaderDebugInfo != nullptr && std::strcmp(shaderDebugInfo, "1") == 0) {
         chain.diagnosticsConfigCreateInfo.flags |= VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_SHADER_DEBUG_INFO_BIT_NV;
     }
-    const bool nsightAftermath = selection.aftermath && vulkan::toolingHooks().captureInjected();
-    // TODO(Nsight Aftermath): Restore automatic checkpoints after an updated
-    // capture runtime passes the injected Sponza OMM/BLAS compaction test.
-    // Nsight 2026.3.1 + driver 616.64 faults with Error_DMA_PageFault here. See
-    // Documentation/NsightKhrOpacityMicromapInvestigation.md.
-    bool automaticCheckpoints = !nsightAftermath;
-    if (const char* checkpoints = std::getenv("METALLIC_AFTERMATH_AUTOMATIC_CHECKPOINTS")) {
-        if (std::strcmp(checkpoints, "0") == 0) { automaticCheckpoints = false; }
-        if (std::strcmp(checkpoints, "1") == 0) { automaticCheckpoints = true; }
-    }
-    if (!automaticCheckpoints) {
+    if (checkpoints != vulkan::AftermathCheckpoints::Automatic) {
         chain.diagnosticsConfigCreateInfo.flags &= ~VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_AUTOMATIC_CHECKPOINTS_BIT_NV;
-    }
-    if (nsightAftermath && !automaticCheckpoints) {
-        spdlog::warn("[Vulkan] Aftermath automatic checkpoints disabled during Nsight Graphics injection "
-            "to avoid the RTAS GPU page fault");
     }
 #endif
 }
@@ -2570,7 +2557,10 @@ Result<std::unique_ptr<Device>> createDevice(const DeviceDesc& desc)
     }
 
     VulkanEnabledFeatureChain enabledFeatureChain(selectedFeatures);
-    configureAftermathDiagnostics(enabledFeatureChain, selectedFeatures);
+    const bool captureInjected = selectedFeatures.aftermath && vulkan::toolingHooks().captureInjected();
+    const auto checkpoints = vulkan::selectAftermathCheckpoints(selectedFeatures.aftermath, captureInjected,
+        std::getenv("METALLIC_AFTERMATH_AUTOMATIC_CHECKPOINTS"));
+    configureAftermathDiagnostics(enabledFeatureChain, checkpoints);
     if (vulkanOptions.shaderPrintf) {
         enabledFeatureChain.features.features.fragmentStoresAndAtomics = VK_TRUE;
         enabledFeatureChain.features.features.vertexPipelineStoresAndAtomics = VK_TRUE;
@@ -2716,6 +2706,13 @@ Result<std::unique_ptr<Device>> createDevice(const DeviceDesc& desc)
     }
 
     volkLoadDeviceTable(&deviceImpl->functions, deviceImpl->device);
+    if (checkpoints == vulkan::AftermathCheckpoints::Explicit) {
+        deviceImpl->cmdSetCheckpoint = deviceImpl->functions.vkCmdSetCheckpointNV;
+        if (!deviceImpl->cmdSetCheckpoint) {
+            spdlog::error("[Vulkan] Aftermath requires vkCmdSetCheckpointNV during Nsight Graphics injection");
+            return makeError(Error::Unsupported);
+        }
+    }
     tVkDeviceMs = elapsedMs(tVkDeviceStart);
     const auto tPostVkDeviceStart = CreateClock::now();
     if (vulkanOptions.shaderPrintf) { vulkanOptions.shaderPrintf->deviceConfigured = true; }
@@ -2964,6 +2961,17 @@ Result<std::unique_ptr<Device>> createDevice(const DeviceDesc& desc)
     } else if (deviceImpl->streamlineInitialized && desc.enableStreamline) {
         spdlog::warn("NVIDIA Streamline initialized, but the selected Vulkan device is missing required extensions.");
     }
+#if defined(VK_NV_device_diagnostics_config)
+    if (selectedFeatures.aftermath) {
+        const auto flags = enabledFeatureChain.diagnosticsConfigCreateInfo.flags;
+        spdlog::info("[Vulkan] Nsight Aftermath enabled: captureInjected={} automaticCheckpoints={} resourceTracking={} shaderDebugInfo={} explicitCheckpoints={}",
+            captureInjected,
+            (flags & VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_AUTOMATIC_CHECKPOINTS_BIT_NV) != 0,
+            (flags & VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_RESOURCE_TRACKING_BIT_NV) != 0,
+            (flags & VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_SHADER_DEBUG_INFO_BIT_NV) != 0,
+            deviceImpl->cmdSetCheckpoint != nullptr);
+    }
+#endif
     if (desc.enableAftermath &&
         vulkan::toolingHooks().diagnosticsInitialized() &&
         !selectedFeatures.aftermath) {

@@ -274,6 +274,10 @@ public:
             return;
         }
 
+        if (options_.enableAftermath && !render::vulkan::deviceCapabilities(*device_).aftermath) {
+            skipReason_ = "Requested Nsight Aftermath diagnostics are unavailable";
+            return;
+        }
         graphicsQueue_ = device_->getQueue(render::QueueType::Graphics);
         if (graphicsQueue_ == nullptr) {
             setupFailure_ = "no graphics queue is available";
@@ -833,8 +837,11 @@ int main(int argc, char** argv)
     render::profiling::NsightGraphicsCapture nsightCapture;
     if (options.enableNsightCapture && !GTEST_FLAG_GET(list_tests)) {
         std::string error;
+        // Nsight write-watch adds a host import to dedicated allocations,
+        // which violates VUID-VkMemoryAllocateInfo-pNext-02806 under validation.
         if (!nsightCapture.initializeBeforeGraphics(
-                {.outputDirectory = options.outputDirectory / "nsight", .showHud = false}, error)) {
+                {.outputDirectory = options.outputDirectory / "nsight", .showHud = false,
+                    .disableVulkanWriteWatch = options.enableValidation}, error)) {
             spdlog::error("RHI Nsight Graphics capture initialization failed: {}", error);
             return 1;
         }

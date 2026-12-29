@@ -360,6 +360,7 @@ Result<> CommandBuffer::writeRayTracingAccelerationStructureCompactedSize(
 
     const VkAccelerationStructureKHR nativeAccelerationStructure =
         accelerationStructure.impl_->accelerationStructure;
+    impl_->checkpoint("Query compacted AS size");
     impl_->device->functions.vkCmdWriteAccelerationStructuresPropertiesKHR(
         impl_->commandBuffer,
         1,
@@ -391,6 +392,7 @@ Result<> CommandBuffer::traceRays(uint32_t width, uint32_t height, uint32_t dept
     }
     const auto& pipeline = *impl_->currentRayTracingPipeline;
     if (pipeline.usesBindlessHeap && !impl_->currentBindlessHeap) { return makeError(Error::InvalidArgument); }
+    impl_->checkpoint("Trace rays");
     impl_->device->functions.vkCmdTraceRaysKHR(impl_->commandBuffer,
         &pipeline.rayGenerationRegion, &pipeline.missRegion, &pipeline.hitRegion, &pipeline.callableRegion,
         width, height, depth);
@@ -673,6 +675,9 @@ Result<> CommandBuffer::buildRayTracingAccelerationStructure(
     }
     const auto retained = retainBuildResources();
     if (!retained) { return retained; }
+    const bool update = buildInfo.mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+    impl_->checkpoint(buildInfo.type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR
+        ? (update ? "Update TLAS" : "Build TLAS") : (update ? "Update BLAS" : "Build BLAS"));
     impl_->device->functions.vkCmdBuildAccelerationStructuresKHR(
         impl_->commandBuffer,
         1,
@@ -747,6 +752,7 @@ Result<> CommandBuffer::compactRayTracingAccelerationStructure(
         .dst = destination.impl_->accelerationStructure,
         .mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR,
     };
+    impl_->checkpoint("Compact acceleration structure");
     impl_->device->functions.vkCmdCopyAccelerationStructureKHR(impl_->commandBuffer, &copyInfo);
 
     const VkMemoryBarrier2 afterCopyBarrier{
@@ -939,6 +945,7 @@ Result<> CommandBuffer::buildClusterAccelerationStructureTriangles(
         .pMemoryBarriers = &inputBarrier,
     };
     vulkan::recordBarrier(impl_->device->functions, impl_->device->device, impl_->commandBuffer, inputDependency);
+    impl_->checkpoint("Build triangle CLAS");
     impl_->device->functions.vkCmdBuildClusterAccelerationStructureIndirectNV(impl_->commandBuffer, &commands);
 
     const VkMemoryBarrier2 outputBarrier{
@@ -1137,6 +1144,8 @@ Result<> CommandBuffer::buildClusterAccelerationStructureTrianglesIndirect(
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &barrier,
     };
     vulkan::recordBarrier(impl_->device->functions, impl_->device->device, impl_->commandBuffer, dependency);
+    impl_->checkpoint(buildTemplate ? "Build CLAS template" :
+        instantiate ? "Instantiate CLAS template" : "Build triangle CLAS indirect");
     impl_->device->functions.vkCmdBuildClusterAccelerationStructureIndirectNV(impl_->commandBuffer, &commands);
     // CLAS contents feed BLAS builds; addresses/sizes may first be read by a
     // compute compaction pass. Both consumers observe this command's outputs.
@@ -1244,6 +1253,8 @@ Result<> CommandBuffer::moveClusterAccelerationStructures(const ClusterAccelerat
             commands.scratchData, sources.front(), destinations.front(), totalBytes,
             scratch->size(), sizes.updateScratchSize);
     }
+    impl_->checkpoint(desc.objectType == ClusterAccelerationStructureObjectType::BottomLevel
+        ? "Move cluster BLAS" : "Move triangle CLAS");
     impl_->device->functions.vkCmdBuildClusterAccelerationStructureIndirectNV(impl_->commandBuffer, &commands);
     barrier.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
     barrier.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
@@ -1301,6 +1312,8 @@ Result<> CommandBuffer::moveClusterAccelerationStructuresIndirect(const ClusterA
         .dstAddressesArray = {desc.destinationAddressBuffer.deviceAddress(), sizeof(uint64_t), arrayBytes},
         .srcInfosArray = {desc.sourceAddressBuffer.deviceAddress(), sizeof(uint64_t), arrayBytes},
         .srcInfosCount = desc.objectCountBuffer.deviceAddress()};
+    impl_->checkpoint(desc.objectType == ClusterAccelerationStructureObjectType::BottomLevel
+        ? "Move cluster BLAS indirect" : "Move triangle CLAS indirect");
     impl_->device->functions.vkCmdBuildClusterAccelerationStructureIndirectNV(impl_->commandBuffer, &commands);
     barrier.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
     barrier.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
@@ -1404,6 +1417,7 @@ Result<> CommandBuffer::buildClusterAccelerationStructureBottomLevels(
         .pMemoryBarriers = &inputBarrier,
     };
     vulkan::recordBarrier(impl_->device->functions, impl_->device->device, impl_->commandBuffer, inputDependency);
+    impl_->checkpoint("Build cluster BLAS");
     impl_->device->functions.vkCmdBuildClusterAccelerationStructureIndirectNV(impl_->commandBuffer, &commands);
 
     const VkMemoryBarrier2 outputBarrier{
@@ -1539,6 +1553,7 @@ Result<> CommandBuffer::buildPartitionedAccelerationStructure(
         .pMemoryBarriers = &inputBarrier,
     };
     vulkan::recordBarrier(impl_->device->functions, impl_->device->device, impl_->commandBuffer, inputDependency);
+    impl_->checkpoint("Build partitioned TLAS");
     impl_->device->functions.vkCmdBuildPartitionedAccelerationStructuresNV(impl_->commandBuffer, &buildInfo);
 
     if (desc.graphManagedSynchronization) { return {}; }

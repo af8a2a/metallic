@@ -548,6 +548,7 @@ public:
             {"groom_pathtracing_lss_dlss_rr.metallic_graph.json", "DLSSRR.color"},
             {"groom_realtime_strands.metallic_graph.json", {"Resolve.color", FocusDepth::Surface}},
             {"groom_realtime_strands_dlss.metallic_graph.json", {"FringeComposite.color", FocusDepth::StrandsAndTransparency}},
+            {"groom_realtime_strands_hwrt_lumen.metallic_graph.json", {"Resolve.color", FocusDepth::Strands, true}},
             {"groom_realtime_strands_lumen.metallic_graph.json", {"Resolve.color", FocusDepth::Strands, true}},
             {"groom_realtime_strands_lumen_dlss.metallic_graph.json", {"FringeComposite.color", FocusDepth::StrandsAndTransparency, true}},
             {"groom_realtime_strands_lumen_dlss_nr.metallic_graph.json", {"FringeComposite.color", FocusDepth::StrandsAndTransparency, true, true}},
@@ -626,7 +627,12 @@ public:
             return RHITestResult::fail("Not all expected pipeline assets were checked");
         }
         for (const render::RenderSampleDesc& desc : render::listBuiltInRenderSamples()) {
-            const auto expected = expectedSources.find(std::filesystem::path(desc.graphPath).filename().string());
+            // Both local material-validation catalogs clone the VBuffer LookDev
+            // template under a per-scene filename. Check the same presentation.
+            const auto filename = std::filesystem::path(desc.graphPath).filename().string();
+            const bool localLookDev = filename == "LookDev.metallic_graph.json" &&
+                (desc.category == "Studio LookDev" || desc.category == "Painter Validation");
+            const auto expected = expectedSources.find(localLookDev ? "lookdev_vbuffer.metallic_graph.json" : filename);
             const std::string_view expectedPreview =
                 (expected != expectedSources.end() && expected->second.postDisplayNR) ? "DLSSNR.color" : "FinalBlit.color";
             render::RenderSampleLoadResult sample;
