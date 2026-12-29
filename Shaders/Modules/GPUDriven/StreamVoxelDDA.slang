@@ -12,6 +12,8 @@ public static const uint kStreamVoxelInvalidIndex  = METALLIC_STREAM_VOXEL_INVAL
 public static const uint kStreamVoxelInstFlagVisible = METALLIC_STREAM_VOXEL_INST_FLAG_VISIBLE;
 public static const uint kStreamVoxelInstFlagAssemblyProxy = METALLIC_STREAM_VOXEL_INST_FLAG_ASSEMBLY_PROXY;
 public static const uint kStreamVoxelClusterFlagHasUvDensity = METALLIC_STREAM_VOXEL_CLUSTER_FLAG_HAS_UV_DENSITY;
+public static const uint kStreamVoxelClusterFlagBrickMatOverride = METALLIC_STREAM_VOXEL_CLUSTER_FLAG_BRICK_MAT_OVERRIDE;
+public static const uint kStreamVoxelBrickFlagMatOverride = METALLIC_STREAM_VOXEL_BRICK_FLAG_MAT_OVERRIDE;
 public static const uint kStreamVoxelDynamicInstBit = METALLIC_STREAM_VOXEL_DYNAMIC_INST_BIT;
 public static const uint kStreamVoxelRayInstanceIdBit = METALLIC_STREAM_VOXEL_RAY_INSTANCE_BIT;
 public static const uint kStreamVoxelRayDynamicBit    = METALLIC_STREAM_VOXEL_RAY_DYNAMIC_BIT;
@@ -79,11 +81,30 @@ public uint2 streamVoxelForwardOccupancyBits(uint2 reverseBrickBits)
 
 public uint streamVoxelPrefixSum64(uint2 reverseBrickBits, uint voxelIndex)
 {
-    uint2 occ = streamVoxelForwardOccupancyBits(reverseBrickBits);
-    uint mask = (1u << (voxelIndex & 31u)) - 1u;
-    uint offset = countbits(occ.x & (voxelIndex < 32u ? mask : 0xffffffffu));
-    offset += countbits(occ.y & (voxelIndex < 32u ? 0u : mask));
-    return offset;
+    // Direct top-k bit count on reverseBrickBits (zero reversebits() instructions).
+    // voxelIdx=0 lives at MSB (bit 31) of reverseBrickBits.y, voxelIdx=32 at MSB of reverseBrickBits.x.
+    uint localBit = voxelIndex & 31u;
+    uint invShift = 31u - localBit;
+    if (voxelIndex < 32u) {
+        return countbits((reverseBrickBits.y >> 1u) >> invShift);
+    }
+    return countbits(reverseBrickBits.y) + countbits((reverseBrickBits.x >> 1u) >> invShift);
+}
+
+// Exact bit-derived tight occupied sub-box [occMin, occMax] inside a non-empty 4x4x4 brick (~12 ALU ops, 0 memory).
+public void streamVoxelOccupiedBounds(uint2 reverseBrickBits, out uint3 outMin, out uint3 outMax)
+{
+    uint2 fwd = streamVoxelForwardOccupancyBits(reverseBrickBits);
+    uint xy16 = (fwd.x | (fwd.x >> 16u) | fwd.y | (fwd.y >> 16u)) & 0xffffu;
+    uint x4 = (xy16 | (xy16 >> 4u) | (xy16 >> 8u) | (xy16 >> 12u)) & 0xfu;
+    uint xMin = firstbitlow(x4);
+    uint xMax = firstbithigh(x4) + 1u;
+    uint yMin = firstbitlow(xy16) >> 2u;
+    uint yMax = (firstbithigh(xy16) >> 2u) + 1u;
+    uint zMin = (fwd.x != 0u) ? (firstbitlow(fwd.x) >> 4u) : ((firstbitlow(fwd.y) >> 4u) + 2u);
+    uint zMax = (fwd.y != 0u) ? ((firstbithigh(fwd.y) >> 4u) + 3u) : ((firstbithigh(fwd.x) >> 4u) + 1u);
+    outMin = uint3(xMin, yMin, zMin);
+    outMax = uint3(xMax, yMax, zMax);
 }
 
 public float3 streamVoxelUnpackNormal(uint packed)
@@ -124,19 +145,21 @@ public float2 streamVoxelIntersectBox(float3 ro, float3 invDir, float3 bMin, flo
 }
 
 // Branchless 4x4x4 64-bit Occupancy Brick DDA (UE6 Voxel.ush::StepDDA + NaniteRasterizer.usf::ProcessBrickPixel).
-// Ray is expressed in Brick-local voxel coordinates [0, brickMax] (each voxel is a unit cube [0,1]^3).
-// When softEdgeNoise in [0, 1] is provided (temporal far-LOD foliage proxies), grazing rays through the
-// outer cube corners stochastically continue through the brick to soften square silhouettes under TAA/DLSS.
-public bool streamVoxelTraceBrickDDACoverage(
+// Tight occupied bounds [occMin, occMax] reject empty outer brick slabs immediately,
+// compact u8 coverageBufferHandle cuts coverage working set 16x (16.5 MB -> 1.0 MB),
+// and IGN hash is evaluated lazily only on non-opaque occupied voxel hits.
+public bool streamVoxelTraceBrickDDACoverageBounds(
     float3 rayOrigin,
     float3 rayDir,
     uint2 reverseBrickBits,
-    uint3 brickMax,
+    uint3 occMin,
+    uint3 occMax,
     float bias,
-    float baseIgn,
+    float2 ignCoord,
     bool useSoftEdge,
     uint attrBase,
     uint attrCount,
+    uint coverageBufferHandle,
     uint attributesBufferHandle,
     out uint outVoxelIndex,
     out float outHitT)
@@ -149,7 +172,7 @@ public bool streamVoxelTraceBrickDDACoverage(
     float3 safeDir = asfloat(asuint(max(abs(rayDir), float3(eps, eps, eps))) | (asuint(rayDir) & 0x80000000u));
     float3 invDir = 1.0 / safeDir;
 
-    float2 hitInterval = streamVoxelIntersectBox(rayOrigin, invDir, float3(0.0), float3(brickMax));
+    float2 hitInterval = streamVoxelIntersectBox(rayOrigin, invDir, float3(occMin), float3(occMax));
     if (hitInterval.x >= hitInterval.y) {
         return false;
     }
@@ -163,7 +186,7 @@ public bool streamVoxelTraceBrickDDACoverage(
 
     // UE6 Voxel.ush::StartDDA: track only uint voxelIdx + tCurr + tNext (no int3 voxel in loop -> -3 VGPRs).
     float3 pos = rayOrigin + safeDir * tCurr;
-    int3 initVoxel = clamp(int3(floor(pos)), int3(0, 0, 0), int3(brickMax) - int3(1, 1, 1));
+    int3 initVoxel = clamp(int3(floor(pos)), int3(occMin), int3(occMax) - int3(1, 1, 1));
     bool3 isPos = safeDir >= 0.0;
     int3 indexStep = select(isPos, int3(1, 4, 16), int3(-1, -4, -16));
     uint voxelIdx = uint(initVoxel.x + initVoxel.y * 4 + initVoxel.z * 16);
@@ -171,6 +194,10 @@ public bool streamVoxelTraceBrickDDACoverage(
     float3 nextBound = float3(initVoxel) + select(isPos, float3(1.0, 1.0, 1.0), float3(0.0, 0.0, 0.0));
     float3 tNext = (nextBound - rayOrigin) * invDir;
     float3 tDelta = abs(invDir);
+
+    // Lazily evaluate invDirLenSq and IGN only on first occupied voxel hit (zero cost on empty-voxel miss rays).
+    float invDirLenSq = 0.0;
+    float baseIgn = -1.0;
 
     // At most 3 + 3 + 3 + 1 = 10 voxel traversals inside a 4x4x4 brick.
     // Keep rolled (no [unroll]) to minimize register pressure and I-cache footprint.
@@ -182,39 +209,48 @@ public bool streamVoxelTraceBrickDDACoverage(
             bool accepted = true;
             if (useSoftEdge || attrBase != 0xffffffffu) {
                 float acceptProb = 1.0;
-                if (attrBase != 0xffffffffu && attributesBufferHandle != 0xffffffffu) {
+                if (attrBase != 0xffffffffu) {
                     uint attrIdx = attrBase + streamVoxelPrefixSum64(reverseBrickBits, voxelIdx);
                     if (attrIdx < attrCount) {
-                        let attributes = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelAttribute>>(attributesBufferHandle));
-                        uint covU16 = attributes[attrIdx].packedMeta & 0xffffu;
-                        // Fast-path: solid bark trunks, rocks, and dense interior cores (cov >= 0.992) stay opaque.
-                        if (covU16 < 65000u) {
-                            acceptProb = float(covU16) * (1.0 / 65535.0);
+                        if (coverageBufferHandle != 0xffffffffu) {
+                            let coverage = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(coverageBufferHandle));
+                            uint covU8 = (coverage[attrIdx >> 2u] >> ((attrIdx & 3u) << 3u)) & 0xffu;
+                            if (covU8 < 255u) {
+                                acceptProb = float(covU8) * (1.0 / 255.0);
+                            }
+                        } else if (attributesBufferHandle != 0xffffffffu) {
+                            let attributes = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelAttribute>>(attributesBufferHandle));
+                            uint covU16 = attributes[attrIdx].packedMeta & 0xffffu;
+                            if (covU16 < 65000u) {
+                                acceptProb = float(covU16) * (1.0 / 65535.0);
+                            }
                         }
                     }
                 }
                 if (useSoftEdge) {
+                    if (invDirLenSq == 0.0) {
+                        invDirLenSq = 1.0 / max(dot(safeDir, safeDir), 1e-12);
+                    }
                     float3 vCenter = float3(
                         float(voxelIdx & 3u),
                         float((voxelIdx >> 2u) & 3u),
                         float(voxelIdx >> 4u)) + 0.5;
                     float3 toCenter = vCenter - rayOrigin;
-                    float invDirLenSq = 1.0 / max(dot(safeDir, safeDir), 1e-12);
-                    float tProj = dot(toCenter, safeDir) * invDirLenSq;
-                    float3 diff = (rayOrigin + safeDir * tProj) - vCenter;
-                    float rDistSq = dot(diff, diff);
+                    float cd = dot(toCenter, safeDir);
+                    float rDistSq = dot(toCenter, toCenter) - cd * (cd * invDirLenSq);
                     if (rDistSq > 0.1936) {
                         // sqrt-free quadratic rDistSq falloff matching ((0.74 - sqrt(rDistSq)) / 0.30)^2.
-                        // Combine via min() rather than multiply so sparse foliage voxels (cov < 1.0)
-                        // are not double-thinned at grazing cube corners.
                         float edgeProb = saturate((0.5476 - rDistSq) * 2.8248588);
                         acceptProb = min(acceptProb, edgeProb * edgeProb);
                     }
                 }
                 if (acceptProb < 0.999) {
-                    // Cranley-Patterson golden-ratio shift of IGN preserves blue-noise spatial
-                    // stratification per voxel while decorrelating consecutive DDA steps along a ray.
-                    float stepNoise = frac(baseIgn + float(voxelIdx) * 0.61803398875 + float(iter) * 0.38196601125);
+                    if (baseIgn < 0.0) {
+                        baseIgn = frac(52.9829189 * frac(dot(ignCoord, float2(0.06711056, 0.00583715))));
+                    }
+                    // Cranley-Patterson golden-ratio shift per unique voxelIdx (0..63) decorrelates every
+                    // visited voxel along a ray while staying invariant to tight [occMin, occMax] entry offset.
+                    float stepNoise = frac(baseIgn + float(voxelIdx) * 0.61803398875);
                     accepted = stepNoise <= acceptProb;
                 }
             }
@@ -243,6 +279,95 @@ public bool streamVoxelTraceBrickDDACoverage(
         if (voxelIdx >= 64u) {
             break;
         }
+        tNext.x += bX ? tDelta.x : 0.0;
+        tNext.y += bY ? tDelta.y : 0.0;
+        tNext.z += bZ ? tDelta.z : 0.0;
+    }
+    return false;
+}
+
+public bool streamVoxelTraceBrickDDACoverage(
+    float3 rayOrigin,
+    float3 rayDir,
+    uint2 reverseBrickBits,
+    uint3 brickMax,
+    float bias,
+    float baseIgn,
+    bool useSoftEdge,
+    uint attrBase,
+    uint attrCount,
+    uint attributesBufferHandle,
+    out uint outVoxelIndex,
+    out float outHitT)
+{
+    // Legacy compatibility overload (preserves pre-computed baseIgn callers).
+    outVoxelIndex = 0u;
+    outHitT = 0.0;
+    const float eps = 1e-7;
+    float3 safeDir = asfloat(asuint(max(abs(rayDir), float3(eps, eps, eps))) | (asuint(rayDir) & 0x80000000u));
+    float3 invDir = 1.0 / safeDir;
+    float2 hitInterval = streamVoxelIntersectBox(rayOrigin, invDir, float3(0.0), float3(brickMax));
+    if (hitInterval.x >= hitInterval.y) { return false; }
+    float tCurr = hitInterval.x + bias;
+    float tEnd = hitInterval.y - bias;
+    if (tCurr >= tEnd) {
+        tCurr = 0.5 * (hitInterval.x + hitInterval.y);
+        tEnd = hitInterval.y - max((hitInterval.y - hitInterval.x) * 1e-5, 1e-6);
+    }
+    float3 pos = rayOrigin + safeDir * tCurr;
+    int3 initVoxel = clamp(int3(floor(pos)), int3(0, 0, 0), int3(brickMax) - int3(1, 1, 1));
+    bool3 isPos = safeDir >= 0.0;
+    int3 indexStep = select(isPos, int3(1, 4, 16), int3(-1, -4, -16));
+    uint voxelIdx = uint(initVoxel.x + initVoxel.y * 4 + initVoxel.z * 16);
+    float3 nextBound = float3(initVoxel) + select(isPos, float3(1.0, 1.0, 1.0), float3(0.0, 0.0, 0.0));
+    float3 tNext = (nextBound - rayOrigin) * invDir;
+    float3 tDelta = abs(invDir);
+    float invDirLenSq = useSoftEdge ? (1.0 / max(dot(safeDir, safeDir), 1e-12)) : 0.0;
+    for (uint iter = 0u; iter < 10u; ++iter) {
+        uint word = voxelIdx < 32u ? reverseBrickBits.y : reverseBrickBits.x;
+        if (int(word << (voxelIdx & 31u)) < 0) {
+            bool accepted = true;
+            if (useSoftEdge || attrBase != 0xffffffffu) {
+                float acceptProb = 1.0;
+                if (attrBase != 0xffffffffu && attributesBufferHandle != 0xffffffffu) {
+                    uint attrIdx = attrBase + streamVoxelPrefixSum64(reverseBrickBits, voxelIdx);
+                    if (attrIdx < attrCount) {
+                        let attributes = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelAttribute>>(attributesBufferHandle));
+                        uint covU16 = attributes[attrIdx].packedMeta & 0xffffu;
+                        if (covU16 < 65000u) { acceptProb = float(covU16) * (1.0 / 65535.0); }
+                    }
+                }
+                if (useSoftEdge) {
+                    float3 vCenter = float3(float(voxelIdx & 3u), float((voxelIdx >> 2u) & 3u), float(voxelIdx >> 4u)) + 0.5;
+                    float3 toCenter = vCenter - rayOrigin;
+                    float cd = dot(toCenter, safeDir);
+                    float rDistSq = dot(toCenter, toCenter) - cd * (cd * invDirLenSq);
+                    if (rDistSq > 0.1936) {
+                        float edgeProb = saturate((0.5476 - rDistSq) * 2.8248588);
+                        acceptProb = min(acceptProb, edgeProb * edgeProb);
+                    }
+                }
+                if (acceptProb < 0.999) {
+                    float stepNoise = frac(baseIgn + float(voxelIdx) * 0.61803398875 + float(iter) * 0.38196601125);
+                    accepted = stepNoise <= acceptProb;
+                }
+            }
+            if (accepted) {
+                float tNextMin = min(tNext.x, min(tNext.y, tNext.z));
+                outVoxelIndex = voxelIdx;
+                outHitT = lerp(tCurr, min(tNextMin, hitInterval.y), 0.15);
+                return true;
+            }
+        }
+        float tYZ = min(tNext.y, tNext.z);
+        float tStep = min(tNext.x, tYZ);
+        tCurr = tStep;
+        if (tCurr >= tEnd) { break; }
+        bool bX = tNext.x <= tYZ;
+        bool bY = !bX && (tNext.y <= tNext.z);
+        bool bZ = !bX && !bY;
+        voxelIdx = uint(int(voxelIdx) + (bX ? indexStep.x : (bY ? indexStep.y : indexStep.z)));
+        if (voxelIdx >= 64u) { break; }
         tNext.x += bX ? tDelta.x : 0.0;
         tNext.y += bY ? tDelta.y : 0.0;
         tNext.z += bZ ? tDelta.z : 0.0;

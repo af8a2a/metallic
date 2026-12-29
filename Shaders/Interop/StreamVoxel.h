@@ -26,7 +26,12 @@ namespace metallic::render {
 #define METALLIC_STREAM_VOXEL_INST_FLAG_ASSEMBLY_PROXY (1u << 1u)
 
 // StreamVoxelCluster::flags
-#define METALLIC_STREAM_VOXEL_CLUSTER_FLAG_HAS_UV_DENSITY (1u << 0u)
+#define METALLIC_STREAM_VOXEL_CLUSTER_FLAG_HAS_UV_DENSITY     (1u << 0u)
+#define METALLIC_STREAM_VOXEL_CLUSTER_FLAG_BRICK_MAT_OVERRIDE (1u << 1u)
+
+// StreamVoxelBrick::packedStartPos1 bit 31: set when first voxel overrides cluster.materialIndex
+// (valid iff cluster.flags has METALLIC_STREAM_VOXEL_CLUSTER_FLAG_BRICK_MAT_OVERRIDE).
+#define METALLIC_STREAM_VOXEL_BRICK_FLAG_MAT_OVERRIDE 0x80000000u
 
 // StreamVoxelAttribute::packedMeta flags (bits [0..15]=coverage u16, [16..23]=flags, [24..31]=coherence u8)
 #define METALLIC_STREAM_VOXEL_ATTR_FLAG_DOUBLE_SIDED (1u << 16u)
@@ -183,7 +188,7 @@ METALLIC_STREAM_VOXEL_PUBLIC struct StreamVoxelRasterPush
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t visibleInstanceCapacity; // Capacity of visibleInstancesBuffer
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t bin1x1Capacity;          // Capacity of bin1x1Buffer
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t binMultiCapacity;        // Capacity of binMultiBuffer
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved9;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t coverageBuffer;          // Optional packed u8 coverage sidecar (4 voxels/uint32, UINT32_MAX falls back to attributesBuffer)
 };
 
 // 48 B VSM shadow work quad for one (VoxelInstance, 4x4x4 Brick, VSM Physical Page).

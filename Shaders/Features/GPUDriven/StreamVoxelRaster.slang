@@ -8,23 +8,26 @@ using Metallic.GPUDriven;
 
 [[vk::push_constant]] ConstantBuffer<StreamVoxelRasterPush> gPush;
 
-// indirectArgsBuffer (64 uints = 256 B) layout (P1-2: 3-bucket Near/Mid/Far coarse depth sorting):
+// indirectArgsBuffer (64 uints = 256 B) layout (P2: 4-bucket Near0/Near1/Mid/Far barrier-free coarse depth ordering):
 static const uint kVoxelIndirectDynCullOffset       = 0u;  // [0..2]   Pass 1 dynamic CullCompact
 static const uint kVoxelIndirect1x1PerspOffset      = 4u;  // [4..6]   Pass 2a 1x1 Perspective
-static const uint kVoxelIndirectMulti0PerspOffset   = 8u;  // [8..10]  Pass 2b Multi Bucket 0 (Near) Persp
-static const uint kVoxelIndirectMulti1PerspOffset   = 12u; // [12..14] Pass 2b Multi Bucket 1 (Mid)  Persp
-static const uint kVoxelIndirectMulti2PerspOffset   = 16u; // [16..18] Pass 2b Multi Bucket 2 (Far)  Persp
-static const uint kVoxelIndirect1x1OrthoOffset      = 20u; // [20..22] Pass 2a 1x1 Ortho
-static const uint kVoxelIndirectMulti0OrthoOffset   = 24u; // [24..26] Pass 2b Multi Bucket 0 (Near) Ortho
-static const uint kVoxelIndirectMulti1OrthoOffset   = 28u; // [28..30] Pass 2b Multi Bucket 1 (Mid)  Ortho
-static const uint kVoxelIndirectMulti2OrthoOffset   = 32u; // [32..34] Pass 2b Multi Bucket 2 (Far)  Ortho
-static const uint kVoxelCounterVisInstWord          = 36u;
-static const uint kVoxelCounterBin1x1Word           = 37u;
-static const uint kVoxelCounterBinMulti0Word        = 38u;
-static const uint kVoxelCounterBinMulti1Word        = 39u;
-static const uint kVoxelCounterBinMulti2Word        = 40u;
-static const uint kVoxelFrameIgnOffsetWord          = 41u;
-static const uint kVoxelFrameIsOrthoWord            = 42u;
+static const uint kVoxelIndirectMulti0PerspOffset   = 8u;  // [8..10]  Pass 2b Multi Bucket 0 (Near0) Persp
+static const uint kVoxelIndirectMulti1PerspOffset   = 12u; // [12..14] Pass 2b Multi Bucket 1 (Near1) Persp
+static const uint kVoxelIndirectMulti2PerspOffset   = 16u; // [16..18] Pass 2b Multi Bucket 2 (Mid)   Persp
+static const uint kVoxelIndirectMulti3PerspOffset   = 20u; // [20..22] Pass 2b Multi Bucket 3 (Far)   Persp
+static const uint kVoxelIndirect1x1OrthoOffset      = 24u; // [24..26] Pass 2a 1x1 Ortho
+static const uint kVoxelIndirectMulti0OrthoOffset   = 28u; // [28..30] Pass 2b Multi Bucket 0 (Near0) Ortho
+static const uint kVoxelIndirectMulti1OrthoOffset   = 32u; // [32..34] Pass 2b Multi Bucket 1 (Near1) Ortho
+static const uint kVoxelIndirectMulti2OrthoOffset   = 36u; // [36..38] Pass 2b Multi Bucket 2 (Mid)   Ortho
+static const uint kVoxelIndirectMulti3OrthoOffset   = 40u; // [40..42] Pass 2b Multi Bucket 3 (Far)   Ortho
+static const uint kVoxelCounterVisInstWord          = 44u;
+static const uint kVoxelCounterBin1x1Word           = 45u;
+static const uint kVoxelCounterBinMulti0Word        = 46u;
+static const uint kVoxelCounterBinMulti1Word        = 47u;
+static const uint kVoxelCounterBinMulti2Word        = 48u;
+static const uint kVoxelCounterBinMulti3Word        = 49u;
+static const uint kVoxelFrameIgnOffsetWord          = 50u;
+static const uint kVoxelFrameIsOrthoWord            = 51u;
 static const uint kVoxelBinFlagSoftEdge             = 0x80000000u;
 static const uint kVoxelBinFlagCoverage             = 0x40000000u;
 
@@ -45,11 +48,31 @@ groupshared uint   gHzbMipOffset[16];
 groupshared uint   gHzbMipW[16];
 groupshared uint   gHzbMipH[16];
 
-// Pass 2b (Wave-32 Brick-to-Pixel Work Redistribution, 32 threads/wave) shared state (896 B LDS; zero gWorkEnd!).
-// 128-slot ring buffer guarantees subsequent writes (max +94 ahead) never alias active 32-element drain reads,
-// eliminating the post-drain GroupMemoryBarrierWithGroupSync while staying 100% SPIR-V memory-model legal.
-groupshared uint3 gBrickData[32];
-groupshared uint  gQueueLaneAndPx[128];
+// Pass 2b (2x Wave-32 Brick-to-Pixel Work Redistribution, 64 threads/CTA = 2 independent waves/CTA).
+// Breaking NVIDIA's 24-CTA/SM cap doubles SM occupancy (24 -> 48 warps/SM) while each 32-lane wave
+// keeps gWaveInst (64 B -> frees 16 VGPRs!) and gBrickData (384 B -> frees 3 VGPRs!) plus its own
+// 128-slot ring buffer in LDS (1920 B/CTA total, subgroup-only sync = zero cross-warp stall).
+groupshared StreamVoxelVisibleInstance gWaveInst[2];
+groupshared uint3 gBrickData[2][32];
+groupshared uint  gQueueLaneAndPx[2][128];
+
+uint voxelSubgroupId()
+{
+    return spirv_asm {
+        OpCapability GroupNonUniform;
+        result:$$uint = OpLoad builtin(SubgroupId:uint);
+    };
+}
+
+void voxelSubgroupWorkgroupBarrier()
+{
+    // Scope::Subgroup (3), MemorySemantics::AcquireRelease | WorkgroupMemory (0x108).
+    // Synchronizes only the 32 lanes inside this wave (compiles to WARPSYNC on NVIDIA) so
+    // Wave 0 and Wave 1 never stall or deadlock each other on divergent pixel counts.
+    spirv_asm {
+        OpControlBarrier $(3u) $(3u) $(0x108u);
+    };
+}
 
 // Shared 8x8 tiled pixelBuffer address from HybridClusterBins.slang (exact match with triangle SW raster & resolve).
 uint voxelPixelAddress(uint2 pixel, uint width, uint height)
@@ -97,9 +120,11 @@ float4 foldViewportToPixelClip(float4 clip, float2 halfVp)
     return float4(clip.xy * halfVp + clip.w * halfVp, clip.z, clip.w);
 }
 
-bool voxelRectHzbOccludedFast(
-    float2 rectMin,
-    float2 rectMax,
+// Exact conservative integer-pixel HZB occlusion test matching HZBSPD's ceil-divided mip pyramid.
+// Eliminates +-0.5 px float padding and ceil(log2) over-coarsening -> 2-4x tighter HZB footprint per brick.
+bool voxelPixelRectHzbOccluded(
+    uint2 minPx,
+    uint2 maxPx,
     float maxReverseZ,
     uint hzbBufferHandle,
     uint hzbMipCount)
@@ -108,22 +133,18 @@ bool voxelRectHzbOccludedFast(
         return false;
     }
     uint clampedMips = min(hzbMipCount, 16u);
-    float maxExtent = max(rectMax.x - rectMin.x, rectMax.y - rectMin.y);
-    uint mipLevel = min(
-        clampedMips - 1u,
-        maxExtent > 1.0 ? uint(ceil(log2(maxExtent))) : 0u);
+    uint maxExtent = max(maxPx.x - minPx.x, maxPx.y - minPx.y);
+    uint mipLevel = min(clampedMips - 1u, maxExtent > 0u ? firstbithigh(maxExtent) : 0u);
     uint mipWidth = gHzbMipW[mipLevel];
     uint mipHeight = gHzbMipH[mipLevel];
-    float mipScale = exp2(-float(mipLevel));
-    uint2 minTexel = min(uint2(rectMin * mipScale), uint2(mipWidth - 1u, mipHeight - 1u));
-    uint2 maxTexel = min(uint2(rectMax * mipScale), uint2(mipWidth - 1u, mipHeight - 1u));
+    uint2 minTexel = min(minPx >> mipLevel, uint2(mipWidth - 1u, mipHeight - 1u));
+    uint2 maxTexel = min(maxPx >> mipLevel, uint2(mipWidth - 1u, mipHeight - 1u));
     if (any(maxTexel - minTexel > 1u) && (mipLevel + 1u) < clampedMips) {
         ++mipLevel;
         mipWidth = gHzbMipW[mipLevel];
         mipHeight = gHzbMipH[mipLevel];
-        mipScale *= 0.5;
-        minTexel = min(uint2(rectMin * mipScale), uint2(mipWidth - 1u, mipHeight - 1u));
-        maxTexel = min(uint2(rectMax * mipScale), uint2(mipWidth - 1u, mipHeight - 1u));
+        minTexel = min(minPx >> mipLevel, uint2(mipWidth - 1u, mipHeight - 1u));
+        maxTexel = min(maxPx >> mipLevel, uint2(mipWidth - 1u, mipHeight - 1u));
     }
     if (any(maxTexel - minTexel > 1u)) {
         return false;
@@ -135,6 +156,19 @@ bool voxelRectHzbOccludedFast(
     float d01 = hzb[mipOffset + maxTexel.y * mipWidth + minTexel.x];
     float d11 = hzb[mipOffset + maxTexel.y * mipWidth + maxTexel.x];
     return conservativeDepthOccluded(maxReverseZ, float4(d00, d10, d01, d11));
+}
+
+bool voxelRectHzbOccludedFast(
+    float2 rectMin,
+    float2 rectMax,
+    float maxReverseZ,
+    uint hzbBufferHandle,
+    uint hzbMipCount)
+{
+    uint2 maxVp = uint2(max(gPush.width, 1u) - 1u, max(gPush.height, 1u) - 1u);
+    uint2 minPx = min(uint2(max(floor(rectMin), float2(0.0, 0.0))), maxVp);
+    uint2 maxPx = min(uint2(max(ceil(rectMax), float2(0.0, 0.0))), maxVp);
+    return voxelPixelRectHzbOccluded(minPx, maxPx, maxReverseZ, hzbBufferHandle, hzbMipCount);
 }
 
 bool voxelInstanceFrustumCulled(float3 worldCenter, float worldRadius, ViewConstants view, out float3 outViewCenter)
@@ -219,15 +253,18 @@ void streamVoxelResetFinalizeMain()
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti0PerspOffset, 0u);
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti1PerspOffset, 0u);
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti2PerspOffset, 0u);
+        writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti3PerspOffset, 0u);
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirect1x1OrthoOffset, 0u);
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti0OrthoOffset, 0u);
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti1OrthoOffset, 0u);
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti2OrthoOffset, 0u);
+        writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti3OrthoOffset, 0u);
         indirectArgs[kVoxelCounterVisInstWord] = 0u;
         indirectArgs[kVoxelCounterBin1x1Word] = 0u;
         indirectArgs[kVoxelCounterBinMulti0Word] = 0u;
         indirectArgs[kVoxelCounterBinMulti1Word] = 0u;
         indirectArgs[kVoxelCounterBinMulti2Word] = 0u;
+        indirectArgs[kVoxelCounterBinMulti3Word] = 0u;
         indirectArgs[kVoxelFrameIgnOffsetWord] = 0u;
         indirectArgs[kVoxelFrameIsOrthoWord] = 0u;
         return;
@@ -243,15 +280,18 @@ void streamVoxelResetFinalizeMain()
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti0PerspOffset, 0u);
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti1PerspOffset, 0u);
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti2PerspOffset, 0u);
+        writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti3PerspOffset, 0u);
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirect1x1OrthoOffset, 0u);
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti0OrthoOffset, 0u);
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti1OrthoOffset, 0u);
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti2OrthoOffset, 0u);
+        writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti3OrthoOffset, 0u);
         indirectArgs[kVoxelCounterVisInstWord] = 0u;
         indirectArgs[kVoxelCounterBin1x1Word] = 0u;
         indirectArgs[kVoxelCounterBinMulti0Word] = 0u;
         indirectArgs[kVoxelCounterBinMulti1Word] = 0u;
         indirectArgs[kVoxelCounterBinMulti2Word] = 0u;
+        indirectArgs[kVoxelCounterBinMulti3Word] = 0u;
         indirectArgs[kVoxelFrameIgnOffsetWord] = 0u;
         indirectArgs[kVoxelFrameIsOrthoWord] = 0u;
         return;
@@ -261,22 +301,28 @@ void streamVoxelResetFinalizeMain()
         let views = resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(gPush.viewConstantsBuffer));
         ViewConstants view = views[0];
         bool isOrtho = view.currentBasis.upHalfFov.w > 0.5;
-        uint bucketCap = gPush.binMultiCapacity / 2u;
+        uint bucketCap = gPush.binMultiCapacity >> 2u;
         uint count1x1 = min(indirectArgs[kVoxelCounterBin1x1Word], gPush.bin1x1Capacity);
         uint countM0 = min(indirectArgs[kVoxelCounterBinMulti0Word], bucketCap);
         uint countM1 = min(indirectArgs[kVoxelCounterBinMulti1Word], bucketCap);
+        uint countM2 = min(indirectArgs[kVoxelCounterBinMulti2Word], bucketCap);
+        uint countM3 = min(indirectArgs[kVoxelCounterBinMulti3Word], bucketCap);
         uint groups1x1 = (count1x1 + 63u) / 64u;
-        uint groupsM0 = (countM0 + 31u) / 32u;
-        uint groupsM1 = (countM1 + 31u) / 32u;
+        uint groupsM0 = (countM0 + 63u) / 64u;
+        uint groupsM1 = (countM1 + 63u) / 64u;
+        uint groupsM2 = (countM2 + 63u) / 64u;
+        uint groupsM3 = (countM3 + 63u) / 64u;
 
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirect1x1PerspOffset, isOrtho ? 0u : groups1x1);
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti0PerspOffset, isOrtho ? 0u : groupsM0);
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti1PerspOffset, isOrtho ? 0u : groupsM1);
-        writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti2PerspOffset, 0u);
+        writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti2PerspOffset, isOrtho ? 0u : groupsM2);
+        writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti3PerspOffset, isOrtho ? 0u : groupsM3);
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirect1x1OrthoOffset, isOrtho ? groups1x1 : 0u);
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti0OrthoOffset, isOrtho ? groupsM0 : 0u);
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti1OrthoOffset, isOrtho ? groupsM1 : 0u);
-        writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti2OrthoOffset, 0u);
+        writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti2OrthoOffset, isOrtho ? groupsM2 : 0u);
+        writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti3OrthoOffset, isOrtho ? groupsM3 : 0u);
         // Only temporally rotate IGN when TAA/DLSS-SR jitter is active (view.frame.z != 0u);
         // in native non-TAA mode keep a deterministic static ordered IGN pattern (zero flicker).
         indirectArgs[kVoxelFrameIgnOffsetWord] = asuint(
@@ -289,7 +335,7 @@ void streamVoxelResetFinalizeMain()
 // Pass 1: Pure Cull + UE6 CONSTANT_DIR_RECT + Wave-Coalesced Flat Binning
 // ============================================================================
 [shader("compute")]
-[numthreads(64, 1, 1)]
+[numthreads(256, 1, 1)]
 void streamVoxelCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex)
 {
     let stats = resolveUniform(ResourceHandle<RWStructuredBuffer<StreamVoxelRasterStats>>(gPush.statsBuffer));
@@ -460,13 +506,15 @@ void streamVoxelCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Group
                 gInstanceUseSoftEdge = isDynamicProxy ? 1u : 0u;
                 gInstanceIsOrtho = isOrtho ? 1u : 0u;
                 gInstanceZNear = zNear;
-                // P1-2: 2-bucket Near / Far coarse depth bucketing computed once per instance on Lane 0.
-                // Front-layer canopies (Bucket 0) saturate SMs and commit pixelBuffer depth behind a single
-                // barrier before back-valley trees (Bucket 1 + 1x1) run DDA, preserving Wave32 uniform-instance locality.
+                // P2: 4-bucket Near0 / Near1 / Mid / Far coarse depth ordering computed once per instance on Lane 0.
+                // Balances the dense front canopy slab into 2 near waves (<105m, 105..145m) + Mid + Far
+                // so foreground trees warm pixelBuffer L2 depth for back-layer Early-Z without pipeline barriers.
                 float frontZ = max(viewCenter.z - worldR, zNear);
                 float spanZ = max(zFar - zNear, 1.0);
-                float splitZ = isOrtho ? (zNear + 0.50 * spanZ) : min(240.0, zNear + 0.25 * spanZ);
-                gInstanceBucket = (frontZ < splitZ) ? 0u : 1u;
+                float s0 = isOrtho ? (zNear + 0.25 * spanZ) : min(105.0, zNear + 0.08 * spanZ);
+                float s1 = isOrtho ? (zNear + 0.50 * spanZ) : min(145.0, zNear + 0.15 * spanZ);
+                float s2 = isOrtho ? (zNear + 0.75 * spanZ) : min(215.0, zNear + 0.28 * spanZ);
+                gInstanceBucket = (frontZ < s0) ? 0u : ((frontZ < s1) ? 1u : ((frontZ < s2) ? 2u : 3u));
                 gVisInstSlot = visSlot;
             }
         }
@@ -489,7 +537,7 @@ void streamVoxelCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Group
     bool useSoftEdge = gInstanceUseSoftEdge != 0u;
     uint effectiveClusterMat = gEffectiveClusterMat;
     uint instanceBucket = gInstanceBucket;
-    uint bucketCap = gPush.binMultiCapacity / 2u;
+    uint bucketCap = gPush.binMultiCapacity >> 2u;
     uint bucketBase = instanceBucket * bucketCap;
     uint bucketCounterWord = kVoxelCounterBinMulti0Word + instanceBucket;
     float revZScale = gInstanceRevZScale;
@@ -502,11 +550,13 @@ void streamVoxelCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Group
     float2 viewport = float2(float(gPush.width), float(gPush.height));
     int2 maxViewportPx = int2(int(gPush.width) - 1, int(gPush.height) - 1);
 
-    // Uniform wave loop (64 threads/instance) halves wasted tail lanes on 70-200 brick UltraFar/Part clusters.
-    for (uint brickBase = 0u; brickBase < cluster.brickCount; brickBase += 64u) {
+    // 256 threads/instance cuts 1,800-5,600 brick close-canopy cluster serial loops by 4x (eliminates Pass 1 stragglers).
+    bool clusterHasBrickMatBit = (cluster.flags & kStreamVoxelClusterFlagBrickMatOverride) != 0u;
+    for (uint brickBase = 0u; brickBase < cluster.brickCount; brickBase += 256u) {
         uint localBrick = brickBase + lane;
         uint brickIdx = cluster.brickOffset + localBrick;
         bool brickSurvives = false;
+        bool brickHasMatOverride = true;
         int2 minPx = int2(0, 0);
         int2 maxPx = int2(-1, -1);
         uint maxCornerKey = 0u;
@@ -517,9 +567,13 @@ void streamVoxelCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Group
             if ((rawBrick.reverseBrickBitsLo | rawBrick.reverseBrickBitsHi) != 0u) {
                 DecodedStreamVoxelBrick brick = decodeStreamVoxelBrick(rawBrick);
                 brickVertOffset = brick.vertOffset;
+                brickHasMatOverride = !clusterHasBrickMatBit ||
+                    ((rawBrick.packedStartPos1 & kStreamVoxelBrickFlagMatOverride) != 0u);
 
-                float3 sp = float3(brick.startPos);
-                float3 bm = float3(brick.brickMax);
+                uint3 occMin, occMax;
+                streamVoxelOccupiedBounds(brick.reverseBrickBits, occMin, occMax);
+                float3 sp = float3(brick.startPos + int3(occMin));
+                float3 bm = float3(occMax - occMin);
                 float3 halfExt = bm * 0.5;
                 float3 center = sp + halfExt;
 
@@ -613,10 +667,8 @@ void streamVoxelCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Group
                                 float d11 = hzb[y1 + uint(maxPx.x)];
                                 occluded = conservativeDepthOccluded(maxCornerDepthBiased, float4(d00, d10, d01, d11));
                             } else {
-                                float2 hzbMin = clamp(float2(minPx) - 0.5, float2(0.0, 0.0), viewport - 1.0);
-                                float2 hzbMax = clamp(float2(maxPx) + 0.5, float2(0.0, 0.0), viewport - 1.0);
-                                occluded = voxelRectHzbOccludedFast(
-                                    hzbMin, hzbMax, maxCornerDepthBiased, gPush.hzbBuffer, gPush.hzbMipCount);
+                                occluded = voxelPixelRectHzbOccluded(
+                                    uint2(minPx), uint2(maxPx), maxCornerDepthBiased, gPush.hzbBuffer, gPush.hzbMipCount);
                             }
                         }
                         if (!occluded) {
@@ -645,7 +697,7 @@ void streamVoxelCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Group
 
         if (vbAllocated) {
             uint brickMat = effectiveClusterMat;
-            if (inst.materialOverrideIndex == kStreamVoxelInvalidIndex && gPush.attributeCount > 0u) {
+            if (brickHasMatOverride && inst.materialOverrideIndex == kStreamVoxelInvalidIndex && gPush.attributeCount > 0u) {
                 uint firstAttrIdx = cluster.attrBaseOffset + brickVertOffset;
                 if (firstAttrIdx < gPush.attributeCount) {
                     uint attrMat = attributes[firstAttrIdx].materialIndex;
@@ -687,20 +739,30 @@ void streamVoxelCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Group
             }
         }
 
-        // Bin 1: compact 16 B multi-pixel bricks (1..32 x 1..32 direct; rare >32px tiled into 16x16).
+        // Bin 1: compact 16 B multi-pixel bricks.
+        // <= 8x8 emitted directly; 9..32 tiled into 8x8 (caps wave length at <= 64 px/item, eliminates
+        // long-pole Pass 2b stragglers, and aligns cleanly with 8x8 tiled pixelBuffer);
+        // rare >32px tiled into 16x16.
         uint tilesX = 0u;
         uint tilesY = 0u;
+        uint tileShift = 3u;
         uint multiItems = 0u;
         uint rectW = 0u;
         uint rectH = 0u;
         if (vbAllocated && !emit1x1) {
             rectW = uint(maxPx.x - minPx.x + 1);
             rectH = uint(maxPx.y - minPx.y + 1);
-            if (rectW <= 32u && rectH <= 32u) {
+            if (rectW <= 8u && rectH <= 8u) {
                 tilesX = 1u;
                 tilesY = 1u;
                 multiItems = 1u;
+            } else if (rectW <= 32u && rectH <= 32u) {
+                tileShift = 3u;
+                tilesX = (rectW + 7u) >> 3u;
+                tilesY = (rectH + 7u) >> 3u;
+                multiItems = tilesX * tilesY;
             } else {
+                tileShift = 4u;
                 tilesX = (rectW + 15u) >> 4u;
                 tilesY = (rectH + 15u) >> 4u;
                 multiItems = tilesX * tilesY;
@@ -715,42 +777,54 @@ void streamVoxelCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Group
             waveMultiBase = WaveReadLaneFirst(waveMultiBase);
         }
         uint myMultiBase = waveMultiBase + WavePrefixSum(multiItems);
-        if (multiItems == 1u) {
-            if (myMultiBase < bucketCap) {
-                // Gate Beer-Lambert coverage to >= 4px transition bricks (individual voxels >= 1px)
-                // where feathery outer twigs are resolvable; <= 3x3 bricks take the zero-attribute-load DDA fast path.
-                uint maxDim = max(rectW, rectH);
-                uint binFlags = ((useSoftEdge && (maxDim > 3u)) ? kVoxelBinFlagCoverage : 0u) |
-                                ((useSoftEdge && (maxDim > 6u)) ? kVoxelBinFlagSoftEdge : 0u);
-                StreamVoxelBinMultiItem item;
-                item.vbIndexRectWFlags = (vbSlot & 0x00ffffffu) | ((rectW - 1u) << 24u) | binFlags;
-                item.visInstRectH = (visInstSlot & 0x00ffffffu) | ((rectH - 1u) << 24u);
-                item.packedMinPixel = (uint(minPx.x) & 0xffffu) | (uint(minPx.y) << 16u);
-                item.maxCornerKey = maxCornerKey;
-                binMulti[bucketBase + myMultiBase] = item;
-            }
-        } else if (multiItems > 1u) {
-            uint cursor = myMultiBase;
-            uint binFlags = useSoftEdge ? (kVoxelBinFlagCoverage | kVoxelBinFlagSoftEdge) : 0u;
-            for (uint ty = 0u; ty < tilesY; ++ty) {
-                int tMinY = minPx.y + int(ty << 4u);
-                int tMaxY = min(tMinY + 15, maxPx.y);
-                uint tH = uint(tMaxY - tMinY + 1);
-                for (uint tx = 0u; tx < tilesX; ++tx) {
-                    int tMinX = minPx.x + int(tx << 4u);
-                    int tMaxX = min(tMinX + 15, maxPx.x);
-                    uint tW = uint(tMaxX - tMinX + 1);
-                    if (cursor < bucketCap) {
-                        StreamVoxelBinMultiItem item;
-                        item.vbIndexRectWFlags = (vbSlot & 0x00ffffffu) | ((tW - 1u) << 24u) | binFlags;
-                        item.visInstRectH = (visInstSlot & 0x00ffffffu) | ((tH - 1u) << 24u);
-                        item.packedMinPixel = (uint(tMinX) & 0xffffu) | (uint(tMinY) << 16u);
-                        item.maxCornerKey = maxCornerKey;
-                        binMulti[bucketBase + cursor] = item;
+        uint laneCovMulti = 0u;
+        uint laneSoftMulti = 0u;
+        if (multiItems > 0u) {
+            uint maxDim = max(rectW, rectH);
+            // Gate Beer-Lambert coverage to >= 4px bricks; gate softEdge silhouette rounding to > 8px bricks
+            // (> 2px/voxel on 4-voxel bricks; <= 8px bricks are already sub-2px and feathered by u8 coverage).
+            uint binFlags = ((useSoftEdge && (maxDim > 3u)) ? kVoxelBinFlagCoverage : 0u) |
+                            ((useSoftEdge && (maxDim > 8u)) ? kVoxelBinFlagSoftEdge : 0u);
+            if ((binFlags & kVoxelBinFlagCoverage) != 0u) { laneCovMulti = multiItems; }
+            if ((binFlags & kVoxelBinFlagSoftEdge) != 0u) { laneSoftMulti = multiItems; }
+            if (tilesX == 1u && tilesY == 1u) {
+                if (myMultiBase < bucketCap) {
+                    StreamVoxelBinMultiItem item;
+                    item.vbIndexRectWFlags = (vbSlot & 0x00ffffffu) | ((rectW - 1u) << 24u) | binFlags;
+                    item.visInstRectH = (visInstSlot & 0x00ffffffu) | ((rectH - 1u) << 24u);
+                    item.packedMinPixel = (uint(minPx.x) & 0xffffu) | (uint(minPx.y) << 16u);
+                    item.maxCornerKey = maxCornerKey;
+                    binMulti[bucketBase + myMultiBase] = item;
+                }
+            } else {
+                uint cursor = myMultiBase;
+                uint tileSpan = (1u << tileShift) - 1u;
+                for (uint ty = 0u; ty < tilesY; ++ty) {
+                    int tMinY = minPx.y + int(ty << tileShift);
+                    int tMaxY = min(tMinY + int(tileSpan), maxPx.y);
+                    uint tH = uint(tMaxY - tMinY + 1);
+                    for (uint tx = 0u; tx < tilesX; ++tx) {
+                        int tMinX = minPx.x + int(tx << tileShift);
+                        int tMaxX = min(tMinX + int(tileSpan), maxPx.x);
+                        uint tW = uint(tMaxX - tMinX + 1);
+                        if (cursor < bucketCap) {
+                            StreamVoxelBinMultiItem item;
+                            item.vbIndexRectWFlags = (vbSlot & 0x00ffffffu) | ((tW - 1u) << 24u) | binFlags;
+                            item.visInstRectH = (visInstSlot & 0x00ffffffu) | ((tH - 1u) << 24u);
+                            item.packedMinPixel = (uint(tMinX) & 0xffffu) | (uint(tMinY) << 16u);
+                            item.maxCornerKey = maxCornerKey;
+                            binMulti[bucketBase + cursor] = item;
+                        }
+                        ++cursor;
                     }
-                    ++cursor;
                 }
             }
+        }
+        uint waveCovMulti = WaveActiveSum(laneCovMulti);
+        uint waveSoftMulti = WaveActiveSum(laneSoftMulti);
+        if ((waveCovMulti | waveSoftMulti) != 0u && WaveIsFirstLane()) {
+            if (waveCovMulti > 0u) { InterlockedAdd(stats[0].reserved0, waveCovMulti); }
+            if (waveSoftMulti > 0u) { InterlockedAdd(stats[0].reserved1, waveSoftMulti); }
         }
     }
 }
@@ -810,20 +884,22 @@ void rasterize1x1Bricks<let bOrtho : bool>(uint3 groupID, uint lane)
             float hitT = 0.0;
             bool didHit = false;
 
-            // Single-voxel 1x1x1 brick fast path: AABB hit == exact voxel 0 hit, skip DDA!
-            if ((brick.brickMax.x | brick.brickMax.y | brick.brickMax.z) == 1u &&
-                int(brick.reverseBrickBits.y) < 0) {
+            uint3 occMin, occMax;
+            streamVoxelOccupiedBounds(brick.reverseBrickBits, occMin, occMax);
+            // Generalized single-voxel brick fast path (any 1x1x1 occupied cell skips DDA completely).
+            if (all((occMax - occMin) == uint3(1u, 1u, 1u))) {
                 const float eps = 1e-7;
                 float3 safeDir = asfloat(asuint(max(abs(rdLocal), float3(eps, eps, eps))) | (asuint(rdLocal) & 0x80000000u));
-                float2 hitInterval = streamVoxelIntersectBox(roLocal, 1.0 / safeDir, float3(0.0), float3(1.0, 1.0, 1.0));
+                float2 hitInterval = streamVoxelIntersectBox(roLocal, 1.0 / safeDir, float3(occMin), float3(occMax));
                 if (hitInterval.x < hitInterval.y) {
-                    hitVoxel = 0u;
+                    hitVoxel = occMin.x + occMin.y * 4u + occMin.z * 16u;
                     hitT = lerp(hitInterval.x, hitInterval.y, 0.15);
                     didHit = true;
                 }
             } else {
-                didHit = streamVoxelTraceBrickDDA(
-                    roLocal, rdLocal, brick.reverseBrickBits, brick.brickMax, inst.baseVec0[3],
+                didHit = streamVoxelTraceBrickDDACoverageBounds(
+                    roLocal, rdLocal, brick.reverseBrickBits, occMin, occMax, inst.baseVec0[3],
+                    float2(0.0, 0.0), false, 0xffffffffu, 0u, 0xffffffffu, 0xffffffffu,
                     hitVoxel, hitT);
             }
 
@@ -875,20 +951,20 @@ void streamVoxelRaster1x1OrthoMain(uint3 groupID : SV_GroupID, uint lane : SV_Gr
 }
 
 // ============================================================================
-// Pass 2b: Single-Copy-DDA Wave-32 Brick-to-Pixel Redistributed Raster
+// Pass 2b: Single-Copy-DDA 2x Wave-32 Brick-to-Pixel Redistributed Raster
 // ============================================================================
 void drainMultiBrickBatch<let bOrtho : bool>(
+    uint waveId,
     uint batchCount,
     uint queueReadOffset,
     uint lane,
     float ignFrameOffset,
     bool waveUniformInst,
-    StreamVoxelVisibleInstance waveInst,
     uint laneVisInstIdx,
     uint laneVbIdx,
     uint2 laneRevBits,
     float3 laneStartPos,
-    uint laneBrickMaxFlags,
+    uint laneOccBoundsFlags,
     uint laneAttrBase,
     StructuredBuffer<StreamVoxelVisibleInstance> visibleInstances,
     RWStructuredBuffer<uint64_t> pixelBuffer,
@@ -896,7 +972,7 @@ void drainMultiBrickBatch<let bOrtho : bool>(
     inout uint laneHits)
 {
     uint readIdx = (queueReadOffset + lane) & 127u;
-    uint packed = gQueueLaneAndPx[readIdx];
+    uint packed = gQueueLaneAndPx[waveId][readIdx];
     uint srcLane = (lane < batchCount) ? (packed & 31u) : 0u;
 
     // Fetch brick payload directly from wave registers via WaveReadLaneAt (zero global re-fetch!).
@@ -907,7 +983,7 @@ void drainMultiBrickBatch<let bOrtho : bool>(
         WaveReadLaneAt(laneStartPos.x, srcLane),
         WaveReadLaneAt(laneStartPos.y, srcLane),
         WaveReadLaneAt(laneStartPos.z, srcLane));
-    uint srcBrickMaxFlags = WaveReadLaneAt(laneBrickMaxFlags, srcLane);
+    uint srcOccBoundsFlags = WaveReadLaneAt(laneOccBoundsFlags, srcLane);
     uint srcAttrBase = WaveReadLaneAt(laneAttrBase, srcLane);
 
     if (lane < batchCount) {
@@ -915,50 +991,69 @@ void drainMultiBrickBatch<let bOrtho : bool>(
         uint py = (packed >> 19u) & 0x1fffu;
         ++laneTested;
 
-        // On ~92% of waves all 32 bricks share 1 instance -> zero per-pixel global load!
-        StreamVoxelVisibleInstance inst = waveUniformInst ? waveInst : visibleInstances[srcVisInstIdx];
+        // Read uniform instance from gWaveInst[waveId] (LDS broadcast -> frees 16 VGPRs across DDA!).
         float fpx = float(px);
         float fpy = float(py);
+        float3 base0, base1, dDx, dDy;
+        float bias, revZScale, revZBias, zNear;
+        if (waveUniformInst) {
+            base0 = float3(gWaveInst[waveId].baseVec0[0], gWaveInst[waveId].baseVec0[1], gWaveInst[waveId].baseVec0[2]);
+            bias  = gWaveInst[waveId].baseVec0[3];
+            base1 = float3(gWaveInst[waveId].baseVec1[0], gWaveInst[waveId].baseVec1[1], gWaveInst[waveId].baseVec1[2]);
+            revZScale = gWaveInst[waveId].baseVec1[3];
+            dDx   = float3(gWaveInst[waveId].dRayDx[0], gWaveInst[waveId].dRayDx[1], gWaveInst[waveId].dRayDx[2]);
+            revZBias = gWaveInst[waveId].dRayDx[3];
+            dDy   = float3(gWaveInst[waveId].dRayDy[0], gWaveInst[waveId].dRayDy[1], gWaveInst[waveId].dRayDy[2]);
+            zNear = gWaveInst[waveId].dRayDy[3];
+        } else {
+            StreamVoxelVisibleInstance inst = visibleInstances[srcVisInstIdx];
+            base0 = float3(inst.baseVec0[0], inst.baseVec0[1], inst.baseVec0[2]);
+            bias  = inst.baseVec0[3];
+            base1 = float3(inst.baseVec1[0], inst.baseVec1[1], inst.baseVec1[2]);
+            revZScale = inst.baseVec1[3];
+            dDx   = float3(inst.dRayDx[0], inst.dRayDx[1], inst.dRayDx[2]);
+            revZBias = inst.dRayDx[3];
+            dDy   = float3(inst.dRayDy[0], inst.dRayDy[1], inst.dRayDy[2]);
+            zNear = inst.dRayDy[3];
+        }
+
         float3 roLocal;
         float3 rdLocal;
         if (!bOrtho) {
-            roLocal = float3(inst.baseVec0[0], inst.baseVec0[1], inst.baseVec0[2]) - srcStartPos;
-            rdLocal = float3(inst.baseVec1[0], inst.baseVec1[1], inst.baseVec1[2]) +
-                      fpx * float3(inst.dRayDx[0], inst.dRayDx[1], inst.dRayDx[2]) +
-                      fpy * float3(inst.dRayDy[0], inst.dRayDy[1], inst.dRayDy[2]);
+            roLocal = base0 - srcStartPos;
+            rdLocal = base1 + fpx * dDx + fpy * dDy;
         } else {
-            roLocal = (float3(inst.baseVec1[0], inst.baseVec1[1], inst.baseVec1[2]) +
-                       fpx * float3(inst.dRayDx[0], inst.dRayDx[1], inst.dRayDx[2]) +
-                       fpy * float3(inst.dRayDy[0], inst.dRayDy[1], inst.dRayDy[2])) - srcStartPos;
-            rdLocal = float3(inst.baseVec0[0], inst.baseVec0[1], inst.baseVec0[2]);
+            roLocal = (base1 + fpx * dDx + fpy * dDy) - srcStartPos;
+            rdLocal = base0;
         }
 
-        uint3 srcBrickMax = uint3(
-            srcBrickMaxFlags & 7u,
-            (srcBrickMaxFlags >> 3u) & 7u,
-            (srcBrickMaxFlags >> 6u) & 7u);
-        bool useSoftEdge = (srcBrickMaxFlags & 0x200u) != 0u;
-        float baseIgn = 0.0;
-        if (useSoftEdge || srcAttrBase != 0xffffffffu) {
-            float2 ignCoord = float2(fpx + ignFrameOffset, fpy + ignFrameOffset);
-            baseIgn = frac(52.9829189 * frac(dot(ignCoord, float2(0.06711056, 0.00583715))));
-        }
+        uint3 srcOccMin = uint3(
+            (srcOccBoundsFlags >> 0u) & 3u,
+            (srcOccBoundsFlags >> 2u) & 3u,
+            (srcOccBoundsFlags >> 4u) & 3u);
+        uint3 srcOccMax = uint3(
+            ((srcOccBoundsFlags >> 6u) & 3u) + 1u,
+            ((srcOccBoundsFlags >> 8u) & 3u) + 1u,
+            ((srcOccBoundsFlags >> 10u) & 3u) + 1u);
+        bool useSoftEdge = (srcOccBoundsFlags & 0x1000u) != 0u;
+        float2 ignCoord = float2(fpx + ignFrameOffset, fpy + ignFrameOffset);
 
         uint hitVoxel = 0u;
         float hitT = 0.0;
-        if (streamVoxelTraceBrickDDACoverage(
-                roLocal, rdLocal, srcRevBits, srcBrickMax, inst.baseVec0[3],
-                baseIgn, useSoftEdge, srcAttrBase, gPush.attributeCount, gPush.attributesBuffer,
+        if (streamVoxelTraceBrickDDACoverageBounds(
+                roLocal, rdLocal, srcRevBits, srcOccMin, srcOccMax, bias,
+                ignCoord, useSoftEdge, srcAttrBase, gPush.attributeCount,
+                gPush.coverageBuffer, gPush.attributesBuffer,
                 hitVoxel, hitT)) {
             float depth = 0.0;
             bool validHit = false;
             if (!bOrtho) {
-                if (hitT > inst.dRayDy[3]) {
-                    depth = saturate(inst.baseVec1[3] / hitT + inst.dRayDx[3]);
+                if (hitT > zNear) {
+                    depth = saturate(revZScale / hitT + revZBias);
                     validHit = true;
                 }
             } else {
-                depth = saturate(inst.baseVec1[3] * hitT + inst.dRayDx[3]);
+                depth = saturate(revZScale * hitT + revZBias);
                 validHit = true;
             }
             if (validHit) {
@@ -973,15 +1068,18 @@ void drainMultiBrickBatch<let bOrtho : bool>(
     }
 }
 
-void rasterizeMultiBricks<let bOrtho : bool>(uint3 groupID, uint lane)
+void rasterizeMultiBricks<let bOrtho : bool>(uint3 groupID)
 {
+    uint waveId = voxelSubgroupId();
+    uint lane = WaveGetLaneIndex();
+
     let indirectArgs = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(gPush.indirectArgsBuffer));
-    uint bucket = min(gPush.phase, 1u);
-    uint bucketCap = gPush.binMultiCapacity / 2u;
+    uint bucket = min(gPush.phase, 3u);
+    uint bucketCap = gPush.binMultiCapacity >> 2u;
     uint bucketBase = bucket * bucketCap;
     uint countMulti = min(indirectArgs[kVoxelCounterBinMulti0Word + bucket], bucketCap);
     uint flatGroup = groupID.x + groupID.y * 65535u;
-    uint itemIdx = flatGroup * 32u + lane;
+    uint itemIdx = flatGroup * 64u + waveId * 32u + lane;
     bool hasBrick = itemIdx < countMulti;
 
     uint numPixels = 0u;
@@ -990,43 +1088,23 @@ void rasterizeMultiBricks<let bOrtho : bool>(uint3 groupID, uint lane)
     uint maxCornerKey = 0u;
     uint laneVisInstIdx = 0u;
     uint laneVbIdx = 0u;
-    uint2 laneRevBits = uint2(0u, 0u);
-    float3 laneStartPos = float3(0.0);
-    uint laneBrickMaxFlags = 0u;
-    uint laneAttrBase = 0xffffffffu;
-
-    let visibleBricks = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelVisibleBrick>>(gPush.visibleBricksBuffer));
-    let bricks = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelBrick>>(gPush.bricksBuffer));
-    let visibleInstances = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelVisibleInstance>>(gPush.visibleInstancesBuffer));
-    let pixelBuffer = resolveUniform(ResourceHandle<RWStructuredBuffer<uint64_t>>(gPush.pixelBuffer));
+    bool laneUseSoftEdge = false;
+    bool laneUseCoverage = false;
 
     if (hasBrick) {
         let binMulti = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelBinMultiItem>>(gPush.binMultiBuffer));
         StreamVoxelBinMultiItem item = binMulti[bucketBase + itemIdx];
         laneVbIdx = item.vbIndexRectWFlags & 0x00ffffffu;
         rectW = ((item.vbIndexRectWFlags >> 24u) & 31u) + 1u;
-        bool useSoftEdge = (item.vbIndexRectWFlags & kVoxelBinFlagSoftEdge) != 0u;
-        bool useCoverage = ((item.vbIndexRectWFlags & kVoxelBinFlagCoverage) != 0u) &&
-                           (gPush.attributesBuffer != 0xffffffffu) &&
-                           (gPush.attributeCount > 0u);
+        laneUseSoftEdge = (item.vbIndexRectWFlags & kVoxelBinFlagSoftEdge) != 0u;
+        laneUseCoverage = ((item.vbIndexRectWFlags & kVoxelBinFlagCoverage) != 0u) &&
+                          (gPush.attributeCount > 0u) &&
+                          (gPush.coverageBuffer != 0xffffffffu || gPush.attributesBuffer != 0xffffffffu);
         laneVisInstIdx = item.visInstRectH & 0x00ffffffu;
         uint rectH = ((item.visInstRectH >> 24u) & 31u) + 1u;
         minPx = int2(int(item.packedMinPixel & 0xffffu), int(item.packedMinPixel >> 16u));
         maxCornerKey = item.maxCornerKey;
         numPixels = rectW * rectH;
-
-        StreamVoxelVisibleBrick vb = visibleBricks[laneVbIdx];
-        DecodedStreamVoxelBrick brick = decodeStreamVoxelBrick(bricks[vb.brickIndex]);
-        laneRevBits = brick.reverseBrickBits;
-        laneStartPos = float3(brick.startPos);
-        laneBrickMaxFlags = (brick.brickMax.x & 7u) |
-                            ((brick.brickMax.y & 7u) << 3u) |
-                            ((brick.brickMax.z & 7u) << 6u) |
-                            (useSoftEdge ? 0x200u : 0u);
-        if (useCoverage) {
-            let clusters = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelCluster>>(gPush.clustersBuffer));
-            laneAttrBase = clusters[vb.clusterIndex].attrBaseOffset + brick.vertOffset;
-        }
     }
 
     uint pixelPrefix = WavePrefixSum(numPixels);
@@ -1035,12 +1113,53 @@ void rasterizeMultiBricks<let bOrtho : bool>(uint3 groupID, uint lane)
         return;
     }
 
-    // Uniform-instance fast path: ~92% of waves belong to 1 instance -> load 64 B ONCE into uniform regs!
+    let visibleBricks = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelVisibleBrick>>(gPush.visibleBricksBuffer));
+    let bricks = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelBrick>>(gPush.bricksBuffer));
+    let visibleInstances = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelVisibleInstance>>(gPush.visibleInstancesBuffer));
+    let pixelBuffer = resolveUniform(ResourceHandle<RWStructuredBuffer<uint64_t>>(gPush.pixelBuffer));
+
+    uint2 laneRevBits = uint2(0u, 0u);
+    float3 laneStartPos = float3(0.0);
+    uint laneOccBoundsFlags = 0u;
+    uint laneAttrBase = 0xffffffffu;
+    uint laneClusterIdx = 0u;
+    uint laneVertOffset = 0u;
+
+    if (hasBrick) {
+        StreamVoxelVisibleBrick vb = visibleBricks[laneVbIdx];
+        DecodedStreamVoxelBrick brick = decodeStreamVoxelBrick(bricks[vb.brickIndex]);
+        uint3 occMin, occMax;
+        streamVoxelOccupiedBounds(brick.reverseBrickBits, occMin, occMax);
+        laneRevBits = brick.reverseBrickBits;
+        laneStartPos = float3(brick.startPos);
+        laneOccBoundsFlags = (occMin.x & 3u) |
+                             ((occMin.y & 3u) << 2u) |
+                             ((occMin.z & 3u) << 4u) |
+                             (((occMax.x - 1u) & 3u) << 6u) |
+                             (((occMax.y - 1u) & 3u) << 8u) |
+                             (((occMax.z - 1u) & 3u) << 10u) |
+                             (laneUseSoftEdge ? 0x1000u : 0u);
+        laneClusterIdx = vb.clusterIndex;
+        laneVertOffset = brick.vertOffset;
+    }
+
+    // Wave-uniform clusters[] load: ~95% of waves belong to 1 cluster -> 30x fewer global cluster loads!
+    if (WaveActiveAnyTrue(laneUseCoverage)) {
+        let clusters = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelCluster>>(gPush.clustersBuffer));
+        uint firstCluster = WaveReadLaneFirst(laneClusterIdx);
+        bool waveUniformCluster = WaveActiveAllTrue(!hasBrick || (laneClusterIdx == firstCluster));
+        uint uniformAttrBase = waveUniformCluster ? clusters[firstCluster].attrBaseOffset : 0u;
+        if (laneUseCoverage) {
+            uint clusterAttrBase = waveUniformCluster ? uniformAttrBase : clusters[laneClusterIdx].attrBaseOffset;
+            laneAttrBase = clusterAttrBase + laneVertOffset;
+        }
+    }
+
+    // Uniform-instance fast path: store 64 B StreamVoxelVisibleInstance ONCE in gWaveInst[waveId] (frees 16 VGPRs!).
     uint firstVisInst = WaveReadLaneFirst(laneVisInstIdx);
     bool waveUniformInst = WaveActiveAllTrue(!hasBrick || (laneVisInstIdx == firstVisInst));
-    StreamVoxelVisibleInstance waveInst = {};
-    if (waveUniformInst) {
-        waveInst = visibleInstances[firstVisInst];
+    if (waveUniformInst && lane == 0u) {
+        gWaveInst[waveId] = visibleInstances[firstVisInst];
     }
 
     // Compact active brick lanes into [0..sourceCount-1] for barrier-free register work distribution.
@@ -1070,11 +1189,10 @@ void rasterizeMultiBricks<let bOrtho : bool>(uint3 groupID, uint lane)
 
     float ignFrameOffset = asfloat(indirectArgs[kVoxelFrameIgnOffsetWord]);
     uint intRcpW = numPixels > 0u ? uint(ceil(32768.0 / float(rectW))) : 0u;
-    uint rectMul = (intRcpW & 0xffffu) | (uint(-int(rectW)) << 16u);
-    uint packedMinPx = (uint(minPx.x) & 0xffffu) | (uint(minPx.y) << 16u);
-
-    gBrickData[lane] = uint3(rectMul, maxCornerKey, packedMinPx);
-    GroupMemoryBarrierWithGroupSync();
+    uint laneRectMul = (intRcpW & 0xffffu) | (uint(-int(rectW)) << 16u);
+    uint lanePackedMinPx = (uint(minPx.x) & 0xffffu) | (uint(minPx.y) << 16u);
+    gBrickData[waveId][lane] = uint3(laneRectMul, maxCornerKey, lanePackedMinPx);
+    voxelSubgroupWorkgroupBarrier();
 
     uint sourceHead = 0u;
     uint queueReadOffset = 0u;
@@ -1083,7 +1201,7 @@ void rasterizeMultiBricks<let bOrtho : bool>(uint3 groupID, uint lane)
     uint laneHits = 0u;
     uint pixelBase = 0u;
 
-    // Single-call-site drain loop: ONLY ONE copy of drainMultiBrickBatch/DDA in SPIR-V -> 24.9 KB kernel, max occupancy!
+    // Single-call-site drain loop: ONLY ONE copy of drainMultiBrickBatch/DDA in SPIR-V; gWaveInst/gBrickData free 19 VGPRs!
     while (pixelBase < totalPixels || queueNumElements > 0u) {
         if (pixelBase < totalPixels) {
             uint pixelIdx = pixelBase + lane;
@@ -1101,7 +1219,7 @@ void rasterizeMultiBricks<let bOrtho : bool>(uint3 groupID, uint lane)
             uint brickLane = WaveReadLaneAt(workSource, slot);
             sourceHead += finished;
 
-            uint3 bData = gBrickData[brickLane];
+            uint3 bData = gBrickData[waveId][brickLane];
             int brickY = int((brickThread * (bData.x & 0xffffu)) >> 15u);
             int brickX = brickY * (int(bData.x) >> 16) + int(brickThread);
             int2 pxPos = int2(int(bData.z & 0xffffu) + brickX, int(bData.z >> 16u) + brickY);
@@ -1117,7 +1235,8 @@ void rasterizeMultiBricks<let bOrtho : bool>(uint3 groupID, uint lane)
                 uint prefixActive = WavePrefixCountBits(active);
                 if (active) {
                     uint taskIdx = queueReadOffset + queueNumElements + prefixActive;
-                    gQueueLaneAndPx[taskIdx & 127u] = brickLane | ((uint(pxPos.x) & 0x3fffu) << 5u) | ((uint(pxPos.y) & 0x1fffu) << 19u);
+                    gQueueLaneAndPx[waveId][taskIdx & 127u] =
+                        brickLane | ((uint(pxPos.x) & 0x3fffu) << 5u) | ((uint(pxPos.y) & 0x1fffu) << 19u);
                 }
                 queueNumElements += WaveActiveCountBits(active);
             }
@@ -1127,11 +1246,11 @@ void rasterizeMultiBricks<let bOrtho : bool>(uint3 groupID, uint lane)
         bool isFinal = (pixelBase >= totalPixels);
         if (queueNumElements >= 32u || (isFinal && queueNumElements > 0u)) {
             uint batchCount = min(queueNumElements, 32u);
-            GroupMemoryBarrierWithGroupSync();
+            voxelSubgroupWorkgroupBarrier();
             drainMultiBrickBatch<bOrtho>(
-                batchCount, queueReadOffset, lane, ignFrameOffset,
-                waveUniformInst, waveInst,
-                laneVisInstIdx, laneVbIdx, laneRevBits, laneStartPos, laneBrickMaxFlags, laneAttrBase,
+                waveId, batchCount, queueReadOffset, lane, ignFrameOffset,
+                waveUniformInst,
+                laneVisInstIdx, laneVbIdx, laneRevBits, laneStartPos, laneOccBoundsFlags, laneAttrBase,
                 visibleInstances, pixelBuffer, laneTested, laneHits);
             queueNumElements -= batchCount;
             queueReadOffset += batchCount;
@@ -1148,15 +1267,15 @@ void rasterizeMultiBricks<let bOrtho : bool>(uint3 groupID, uint lane)
 }
 
 [shader("compute")]
-[numthreads(32, 1, 1)]
-void streamVoxelRasterMultiPerspMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex)
+[numthreads(64, 1, 1)]
+void streamVoxelRasterMultiPerspMain(uint3 groupID : SV_GroupID)
 {
-    rasterizeMultiBricks<false>(groupID, lane);
+    rasterizeMultiBricks<false>(groupID);
 }
 
 [shader("compute")]
-[numthreads(32, 1, 1)]
-void streamVoxelRasterMultiOrthoMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex)
+[numthreads(64, 1, 1)]
+void streamVoxelRasterMultiOrthoMain(uint3 groupID : SV_GroupID)
 {
-    rasterizeMultiBricks<true>(groupID, lane);
+    rasterizeMultiBricks<true>(groupID);
 }

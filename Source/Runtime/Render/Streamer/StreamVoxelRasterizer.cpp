@@ -5,7 +5,12 @@
 #include "Runtime/Render/Core/SlangCompiler.h"
 #include "Runtime/Render/GAPI/RHI.h"
 
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace metallic::render {
@@ -17,10 +22,13 @@ constexpr uint64_t kVoxelIndirect1x1PerspByteOffset     = 16u;
 constexpr uint64_t kVoxelIndirectMulti0PerspByteOffset  = 32u;
 constexpr uint64_t kVoxelIndirectMulti1PerspByteOffset  = 48u;
 constexpr uint64_t kVoxelIndirectMulti2PerspByteOffset  = 64u;
-constexpr uint64_t kVoxelIndirect1x1OrthoByteOffset     = 80u;
-constexpr uint64_t kVoxelIndirectMulti0OrthoByteOffset  = 96u;
-constexpr uint64_t kVoxelIndirectMulti1OrthoByteOffset  = 112u;
-constexpr uint64_t kVoxelIndirectMulti2OrthoByteOffset  = 128u;
+constexpr uint64_t kVoxelIndirectMulti3PerspByteOffset  = 80u;
+constexpr uint64_t kVoxelIndirect1x1OrthoByteOffset     = 96u;
+constexpr uint64_t kVoxelIndirectMulti0OrthoByteOffset  = 112u;
+constexpr uint64_t kVoxelIndirectMulti1OrthoByteOffset  = 128u;
+constexpr uint64_t kVoxelIndirectMulti2OrthoByteOffset  = 144u;
+constexpr uint64_t kVoxelIndirectMulti3OrthoByteOffset  = 160u;
+constexpr uint32_t kVoxelProfileQueryCount              = 9u;
 
 Result<> synchronizeComputeRW(CommandBuffer& commands)
 {
@@ -114,6 +122,18 @@ struct StreamVoxelRasterizer::Impl {
     uint32_t visibleInstanceCapacity = 0u;
     uint32_t bin1x1Capacity = 0u;
     uint32_t binMultiCapacity = 0u;
+
+    // Opt-in sub-stage GPU timestamp + brick/pixel telemetry (METALLIC_PROFILE_VOXEL=1).
+    bool profileEnabled = false;
+    uint64_t profileFrameCounter = 0u;
+    struct ProfileSlot {
+        std::unique_ptr<TimestampQueryPool> queries;
+        std::unique_ptr<Buffer> readback;
+        std::shared_ptr<SubmissionTransaction> submission;
+        GPUCompletionPoint completion;
+        uint64_t frameId = 0u;
+    };
+    std::vector<std::shared_ptr<ProfileSlot>> profileSlots;
 };
 
 StreamVoxelRasterizer::StreamVoxelRasterizer() : impl_(std::make_unique<Impl>()) {}
@@ -133,7 +153,7 @@ Result<> StreamVoxelRasterizer::initialize(
     p.dynamicInstanceCapacity = std::clamp(maxDynamicAssemblyProxies, 256u, 65536u);
     p.visibleInstanceCapacity = std::max(p.dynamicInstanceCapacity + 8192u, 65536u);
     p.bin1x1Capacity = p.visibleBrickCapacity;
-    p.binMultiCapacity = p.visibleBrickCapacity;
+    p.binMultiCapacity = std::max(p.visibleBrickCapacity, 4096u);
 
     auto vbBuf = device.createBuffer({
         .size = static_cast<uint64_t>(p.visibleBrickCapacity) * sizeof(StreamVoxelVisibleBrick),
@@ -159,7 +179,7 @@ Result<> StreamVoxelRasterizer::initialize(
     auto indirectBuf = device.createBuffer({
         .size = static_cast<uint64_t>(kVoxelIndirectBufferWords) * sizeof(uint32_t),
         .structureStride = sizeof(uint32_t),
-        .usage = BufferUsageBits::Storage | BufferUsageBits::Indirect,
+        .usage = BufferUsageBits::Storage | BufferUsageBits::Indirect | BufferUsageBits::TransferSource,
         .memoryLocation = MemoryLocation::Device,
         .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
     });
@@ -252,6 +272,8 @@ Result<> StreamVoxelRasterizer::initialize(
             "StreamVoxelRaster.rasterMultiOrtho", p.rasterMultiOrthoShader, p.rasterMultiOrthoPipeline, log); !r) {
         return r;
     }
+    const char* profEnv = std::getenv("METALLIC_PROFILE_VOXEL");
+    p.profileEnabled = (profEnv != nullptr && profEnv[0] != '\0' && profEnv[0] != '0');
     return {};
 }
 
@@ -305,6 +327,7 @@ Result<> StreamVoxelRasterizer::recordRasterize(
     if (auto r = bindBuf(inputs.voxel.clusters, push.clustersBuffer); !r) { return r; }
     if (auto r = bindBuf(inputs.voxel.bricks, push.bricksBuffer); !r) { return r; }
     if (auto r = bindBuf(inputs.voxel.attributes, push.attributesBuffer); !r) { return r; }
+    if (auto r = bindBuf(inputs.voxel.coverage, push.coverageBuffer); !r) { return r; }
     if (auto r = bindBuf(inputs.voxel.instances, push.instancesBuffer); !r) { return r; }
     if (auto r = bindBuf(inputs.pixelBuffer, push.pixelBuffer); !r) { return r; }
     if (auto r = bindBuf(inputs.viewConstantsBuffer, push.viewConstantsBuffer); !r) { return r; }
@@ -331,7 +354,7 @@ Result<> StreamVoxelRasterizer::recordRasterize(
 
     auto* frameCtx = RenderFrameContext::from(commands);
     for (Buffer* buf : {inputs.voxel.clusters, inputs.voxel.bricks, inputs.voxel.attributes,
-            inputs.voxel.instances, inputs.hzbBuffer, p.visibleBricks.get(),
+            inputs.voxel.coverage, inputs.voxel.instances, inputs.hzbBuffer, p.visibleBricks.get(),
             p.dynamicInstances.get(), p.stats.get(), p.indirectArgs.get(),
             p.visibleInstances.get(), p.bin1x1.get(), p.binMulti.get()}) {
         if (buf == nullptr) { continue; }
@@ -344,6 +367,89 @@ Result<> StreamVoxelRasterizer::recordRasterize(
         return r;
     }
 
+    // Opt-in sub-stage GPU timestamp + counter readback (zero cost unless METALLIC_PROFILE_VOXEL=1).
+    std::shared_ptr<Impl::ProfileSlot> profSlot;
+    if (p.profileEnabled && p.device != nullptr && frameCtx != nullptr && frameCtx->recording()) {
+        for (const auto& s : p.profileSlots) {
+            if (s->frameId != 0u && s->submission && s->submission->resolved() &&
+                !s->submission->cancelled() && s->completion.isSubmitted() && s->completion.isComplete()) {
+                std::array<TimestampQueryResult, kVoxelProfileQueryCount> ts{};
+                if (s->queries && s->queries->readResults(0u, ts) &&
+                    std::ranges::all_of(ts, [](const auto& t) { return t.available; }) &&
+                    s->readback != nullptr) {
+                    s->readback->invalidate();
+                    if (const auto* raw = static_cast<const uint8_t*>(s->readback->map())) {
+                        StreamVoxelRasterStats st{};
+                        std::array<uint32_t, kVoxelIndirectBufferWords> ind{};
+                        std::memcpy(&st, raw, sizeof(st));
+                        std::memcpy(ind.data(), raw + sizeof(st), sizeof(ind));
+                        s->readback->unmap();
+                        const double tReset = s->queries->durationMilliseconds(ts[0].value, ts[1].value);
+                        const double tCull  = s->queries->durationMilliseconds(ts[1].value, ts[2].value);
+                        const double tFin   = s->queries->durationMilliseconds(ts[2].value, ts[3].value);
+                        const double tM0    = s->queries->durationMilliseconds(ts[3].value, ts[4].value);
+                        const double tM1    = s->queries->durationMilliseconds(ts[4].value, ts[5].value);
+                        const double tM2    = s->queries->durationMilliseconds(ts[5].value, ts[6].value);
+                        const double tM3    = s->queries->durationMilliseconds(ts[6].value, ts[7].value);
+                        const double t1x1   = s->queries->durationMilliseconds(ts[7].value, ts[8].value);
+                        const double tTot   = s->queries->durationMilliseconds(ts[0].value, ts[8].value);
+                        const uint32_t b1x1 = ind[45];
+                        const uint32_t bM0  = ind[46];
+                        const uint32_t bM1  = ind[47];
+                        const uint32_t bM2  = ind[48];
+                        const uint32_t bM3  = ind[49];
+                        const double hitPct = st.rasterizedPixels > 0u
+                            ? (100.0 * double(st.ddaHits) / double(st.rasterizedPixels)) : 0.0;
+                        spdlog::info(
+                            "[VoxelProfile f={}] tot={:.3f}ms (rst={:.3f} cull={:.3f} fin={:.3f} m0={:.3f} m1={:.3f} m2={:.3f} m3={:.3f} p1x1={:.3f}) | "
+                            "prox={} visInst={} visBrk={} ovf={} | bin1x1={} m=[{},{},{},{}] covM={} softM={} | px={} hits={} ({:.1f}%)",
+                            s->frameId, tTot, tReset, tCull, tFin, tM0, tM1, tM2, tM3, t1x1,
+                            st.assemblyVoxelProxies, st.visibleInstances, st.visibleBricks, st.overflowBricks,
+                            b1x1, bM0, bM1, bM2, bM3, st.reserved0, st.reserved1,
+                            st.rasterizedPixels, st.ddaHits, hitPct);
+                    }
+                }
+                s->frameId = 0u;
+            }
+        }
+        auto avail = std::ranges::find_if(p.profileSlots, [](const auto& s) {
+            return s->frameId == 0u && (!s->submission || s->submission->cancelled() || s->completion.isComplete());
+        });
+        if (avail == p.profileSlots.end() && p.profileSlots.size() < 4u) {
+            auto created = std::make_shared<Impl::ProfileSlot>();
+            auto qp = p.device->createTimestampQueryPool(*p.device->getQueue(QueueType::Graphics), {.queryCount = kVoxelProfileQueryCount});
+            auto rb = p.device->createBuffer({
+                .size = sizeof(StreamVoxelRasterStats) + kVoxelIndirectBufferWords * sizeof(uint32_t),
+                .usage = BufferUsageBits::TransferDestination,
+                .memoryLocation = MemoryLocation::HostReadback,
+                .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
+            });
+            if (qp && rb) {
+                created->queries = std::move(*qp);
+                created->readback = std::move(*rb);
+                p.profileSlots.push_back(std::move(created));
+                avail = std::prev(p.profileSlots.end());
+            }
+        }
+        if (avail != p.profileSlots.end()) {
+            profSlot = *avail;
+            auto tx = std::make_shared<SubmissionTransaction>(nullptr, nullptr);
+            if (commands.retainResource(profSlot) && commands.addSubmissionTransaction(tx) &&
+                commands.resetTimestampQueries(*profSlot->queries, 0u, kVoxelProfileQueryCount)) {
+                profSlot->submission = std::move(tx);
+                profSlot->completion = frameCtx->completion();
+                profSlot->frameId = ++p.profileFrameCounter;
+            } else {
+                profSlot.reset();
+            }
+        }
+    }
+    auto stamp = [&](uint32_t idx) -> Result<> {
+        if (!profSlot) { return {}; }
+        return commands.writeTimestamp(*profSlot->queries, idx, PipelineStageBits::BottomOfPipe);
+    };
+
+    if (auto r = stamp(0u); !r) { return r; }
     // Step 1: Reset raster counters & bin counters (preserving assemblyVoxelProxies when active)
     // and publish Pass 1 dynamic CullCompact DispatchIndirect args.
     push.phase = inputs.hasAssemblyVoxelProxies ? 0u : 3u;
@@ -363,6 +469,7 @@ Result<> StreamVoxelRasterizer::recordRasterize(
     } else {
         if (auto r = synchronizeComputeRW(commands); !r) { return r; }
     }
+    if (auto r = stamp(1u); !r) { return r; }
 
     // Step 2 (Pass 1): Pure Instance + Brick Cull, UE6 CONSTANT_DIR_RECT projection & flat bin compaction.
     // Static (Phase 1) and Dynamic (Phase 2) append atomically to the same queues and overlap barrier-free.
@@ -381,6 +488,7 @@ Result<> StreamVoxelRasterizer::recordRasterize(
         if (auto r = commands.dispatchIndirect(*slice); !r) { return r; }
     }
     if (auto r = synchronizeComputeRW(commands); !r) { return r; }
+    if (auto r = stamp(2u); !r) { return r; }
 
     // Step 3: Finalize Pass 2a (1x1) & Pass 2b (Multi) indirect args, routing to Persp or Ortho kernels.
     push.phase = 4u;
@@ -395,10 +503,11 @@ Result<> StreamVoxelRasterizer::recordRasterize(
         };
         if (auto r = commands.synchronize({.buffers = {&pass2ArgsBarrier, 1}}); !r) { return r; }
     }
+    if (auto r = stamp(3u); !r) { return r; }
 
-    // Step 4 (Pass 2, P1-2): Front-to-back 2-bucket barrier-free coarse depth rasterization (Near -> Far + 1x1).
-    // Inactive camera projection pair has groupCountX == 0 (hardware no-op). Near bucket launches first into
-    // the warp scheduler to warm pixelBuffer L2 depth for back-layer Far + 1x1 Early-Z without draining SMs
+    // Step 4 (Pass 2, P2): Front-to-back 4-bucket barrier-free coarse depth rasterization (Near0 -> Near1 -> Mid -> Far + 1x1).
+    // Inactive camera projection pair has groupCountX == 0 (hardware no-op). Near buckets launch first into
+    // the warp scheduler to warm pixelBuffer L2 depth for back-layer Early-Z without draining SMs
     // (pixelBuffer depth updates are monotonic reverse-Z InterlockedMax, so barrier-free overlap is exact).
     auto dispatchPass2 = [&](ComputePipeline& pipe, uint64_t argsOffset, uint32_t bucketPhase) -> Result<> {
         push.phase = bucketPhase;
@@ -407,15 +516,49 @@ Result<> StreamVoxelRasterizer::recordRasterize(
         if (!slice) { return makeError(slice.error()); }
         return commands.dispatchIndirect(*slice);
     };
-    // Bucket 0 (Near) launches first into GPU SMs; Bucket 1 (Far) + Pass 2a (1x1) overlap its tail barrier-free.
     if (auto r = dispatchPass2(*p.rasterMultiPerspPipeline, kVoxelIndirectMulti0PerspByteOffset, 0u); !r) { return r; }
     if (auto r = dispatchPass2(*p.rasterMultiOrthoPipeline, kVoxelIndirectMulti0OrthoByteOffset, 0u); !r) { return r; }
+    if (auto r = stamp(4u); !r) { return r; }
     if (auto r = dispatchPass2(*p.rasterMultiPerspPipeline, kVoxelIndirectMulti1PerspByteOffset, 1u); !r) { return r; }
     if (auto r = dispatchPass2(*p.rasterMultiOrthoPipeline, kVoxelIndirectMulti1OrthoByteOffset, 1u); !r) { return r; }
+    if (auto r = stamp(5u); !r) { return r; }
+    if (auto r = dispatchPass2(*p.rasterMultiPerspPipeline, kVoxelIndirectMulti2PerspByteOffset, 2u); !r) { return r; }
+    if (auto r = dispatchPass2(*p.rasterMultiOrthoPipeline, kVoxelIndirectMulti2OrthoByteOffset, 2u); !r) { return r; }
+    if (auto r = stamp(6u); !r) { return r; }
+    if (auto r = dispatchPass2(*p.rasterMultiPerspPipeline, kVoxelIndirectMulti3PerspByteOffset, 3u); !r) { return r; }
+    if (auto r = dispatchPass2(*p.rasterMultiOrthoPipeline, kVoxelIndirectMulti3OrthoByteOffset, 3u); !r) { return r; }
+    if (auto r = stamp(7u); !r) { return r; }
     if (auto r = dispatchPass2(*p.raster1x1PerspPipeline, kVoxelIndirect1x1PerspByteOffset, 0u); !r) { return r; }
     if (auto r = dispatchPass2(*p.raster1x1OrthoPipeline, kVoxelIndirect1x1OrthoByteOffset, 0u); !r) { return r; }
 
-    return synchronizeVoxelOutput(commands);
+    if (auto r = synchronizeVoxelOutput(commands); !r) { return r; }
+    if (auto r = stamp(8u); !r) { return r; }
+    if (profSlot) {
+        const std::array<BufferBarrierDesc, 2> copyBarriers{{
+            {.buffer = p.stats.get(),
+             .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+             .after = {PipelineStageBits::Transfer, AccessBits::TransferRead}},
+            {.buffer = p.indirectArgs.get(),
+             .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+             .after = {PipelineStageBits::Transfer, AccessBits::TransferRead}},
+        }};
+        if (auto r = commands.synchronize({.buffers = copyBarriers}); !r) { return r; }
+        auto sSrc = p.stats->slice({0u, sizeof(StreamVoxelRasterStats)});
+        auto sDst = profSlot->readback->slice({0u, sizeof(StreamVoxelRasterStats)});
+        auto iSrc = p.indirectArgs->slice({0u, kVoxelIndirectBufferWords * sizeof(uint32_t)});
+        auto iDst = profSlot->readback->slice({sizeof(StreamVoxelRasterStats), kVoxelIndirectBufferWords * sizeof(uint32_t)});
+        if (sSrc && sDst && iSrc && iDst) {
+            if (auto r = commands.copyBuffer(*sSrc, *sDst); !r) { return r; }
+            if (auto r = commands.copyBuffer(*iSrc, *iDst); !r) { return r; }
+        }
+        const BufferBarrierDesc hostRead{
+            .buffer = profSlot->readback.get(),
+            .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+            .after = {PipelineStageBits::Host, AccessBits::HostRead},
+        };
+        if (auto r = commands.synchronize({.buffers = {&hostRead, 1}}); !r) { return r; }
+    }
+    return {};
 }
 
 Buffer* StreamVoxelRasterizer::visibleBricksBuffer() const { return impl_->visibleBricks.get(); }

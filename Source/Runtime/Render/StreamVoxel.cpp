@@ -246,15 +246,49 @@ Result<> StreamVoxelRuntime::setDefinitions(
         return {};
     };
 
-    std::unique_ptr<Buffer> cBuf, bBuf, aBuf;
-    if (auto r = createAndUpload(clusters.data(), clusters.size_bytes(), sizeof(StreamVoxelCluster), cBuf, "clusters"); !r) { return r; }
-    if (auto r = createAndUpload(bricks.data(), bricks.size_bytes(), sizeof(StreamVoxelBrick), bBuf, "bricks"); !r) { return r; }
+    // Precompute per-brick material-override bit (packedStartPos1 bit 31) so Pass 1 skips
+    // 16.5 MB attributes[] global reads on ~70% of bricks that inherit cluster.materialIndex.
+    std::vector<StreamVoxelCluster> preparedClusters(clusters.begin(), clusters.end());
+    std::vector<StreamVoxelBrick> preparedBricks(bricks.begin(), bricks.end());
+    for (StreamVoxelCluster& cluster : preparedClusters) {
+        cluster.flags |= METALLIC_STREAM_VOXEL_CLUSTER_FLAG_BRICK_MAT_OVERRIDE;
+        const uint32_t brickEnd = std::min(cluster.brickOffset + cluster.brickCount, static_cast<uint32_t>(preparedBricks.size()));
+        for (uint32_t bi = cluster.brickOffset; bi < brickEnd; ++bi) {
+            StreamVoxelBrick& brick = preparedBricks[bi];
+            brick.packedStartPos1 &= ~METALLIC_STREAM_VOXEL_BRICK_FLAG_MAT_OVERRIDE;
+            const uint32_t firstAttrIdx = cluster.attrBaseOffset + (brick.packedVertOffsetBone & 0xffffu);
+            if (firstAttrIdx < attributes.size()) {
+                const uint32_t attrMat = attributes[firstAttrIdx].materialIndex;
+                if (attrMat != METALLIC_STREAM_VOXEL_INVALID_INDEX && attrMat != cluster.materialIndex) {
+                    brick.packedStartPos1 |= METALLIC_STREAM_VOXEL_BRICK_FLAG_MAT_OVERRIDE;
+                }
+            }
+        }
+    }
+
+    std::vector<uint32_t> packedCoverage((attributes.size() + 3u) / 4u, 0xffffffffu);
+    for (size_t i = 0u; i < attributes.size(); ++i) {
+        const uint32_t covU16 = attributes[i].packedMeta & 0xffffu;
+        uint32_t covU8 = 255u;
+        if (covU16 < 65000u) {
+            covU8 = std::clamp((covU16 + 128u) >> 8u, 0u, 254u);
+        }
+        const size_t wordIdx = i >> 2u;
+        const uint32_t shift = static_cast<uint32_t>((i & 3u) << 3u);
+        packedCoverage[wordIdx] = (packedCoverage[wordIdx] & ~(0xffu << shift)) | (covU8 << shift);
+    }
+
+    std::unique_ptr<Buffer> cBuf, bBuf, aBuf, covBuf;
+    if (auto r = createAndUpload(preparedClusters.data(), preparedClusters.size() * sizeof(StreamVoxelCluster), sizeof(StreamVoxelCluster), cBuf, "clusters"); !r) { return r; }
+    if (auto r = createAndUpload(preparedBricks.data(), preparedBricks.size() * sizeof(StreamVoxelBrick), sizeof(StreamVoxelBrick), bBuf, "bricks"); !r) { return r; }
     if (auto r = createAndUpload(attributes.data(), attributes.size_bytes(), sizeof(StreamVoxelAttribute), aBuf, "attributes"); !r) { return r; }
+    if (auto r = createAndUpload(packedCoverage.data(), packedCoverage.size() * sizeof(uint32_t), sizeof(uint32_t), covBuf, "coverage"); !r) { return r; }
 
     clustersBuffer_ = std::move(cBuf);
     bricksBuffer_ = std::move(bBuf);
     attributesBuffer_ = std::move(aBuf);
-    cpuClusters_.assign(clusters.begin(), clusters.end());
+    coverageBuffer_ = std::move(covBuf);
+    cpuClusters_ = std::move(preparedClusters);
     clusterCount_ = static_cast<uint32_t>(clusters.size());
     brickCount_ = static_cast<uint32_t>(bricks.size());
     attributeCount_ = static_cast<uint32_t>(attributes.size());
@@ -441,6 +475,7 @@ StreamVoxelBindingView StreamVoxelRuntime::bindingView() const
         .clusters = clustersBuffer_.get(),
         .bricks = bricksBuffer_.get(),
         .attributes = attributesBuffer_.get(),
+        .coverage = coverageBuffer_.get(),
         .instances = (maxInstances_ > 0u && activeInstanceCount_ > 0u) ? instancesRing_[ringSlot_].get() : nullptr,
         .clusterCount = clusterCount_,
         .brickCount = brickCount_,
@@ -460,6 +495,7 @@ void StreamVoxelRuntime::clear()
     clustersBuffer_.reset();
     bricksBuffer_.reset();
     attributesBuffer_.reset();
+    coverageBuffer_.reset();
     for (auto& buf : instancesRing_) { buf.reset(); }
     clusterCount_ = 0u;
     brickCount_ = 0u;

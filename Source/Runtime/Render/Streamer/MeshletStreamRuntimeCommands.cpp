@@ -868,6 +868,7 @@ void MeshletStreamRuntime::setStreamVoxelView(const StreamVoxelBindingView& view
         view.clusters != streamVoxelView_.clusters ||
         view.bricks != streamVoxelView_.bricks ||
         view.attributes != streamVoxelView_.attributes ||
+        view.coverage != streamVoxelView_.coverage ||
         view.instances != streamVoxelView_.instances ||
         view.clusterCount != streamVoxelView_.clusterCount ||
         view.brickCount != streamVoxelView_.brickCount ||
