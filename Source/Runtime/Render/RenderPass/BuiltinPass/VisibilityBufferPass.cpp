@@ -613,6 +613,7 @@ public:
             return makeError(Error::Failure);
         }
         streamOwnerMask_.assign(std::max(instanceCount_, 1u), 0u);
+        streamOwnerMaskRevision_ = 0;
         ++streamOwnerMaskVersion_;
         uploadedStreamOwnerMaskVersion_ = 0;
         cachedCandidateValid_ = false;
@@ -819,15 +820,20 @@ public:
         if (streamEnabled_) {
             const auto* prepared = context.preparedScene();
             if (!prepared) { return makeError(Error::InvalidArgument); }
-            const bool maskChanged = streamOwnerMask_.size() != prepared->geometryOwnerMask.size() ||
+            const bool revisionMatches = prepared->geometryOwnerMaskRevision != 0 &&
+                streamOwnerMaskRevision_ == prepared->geometryOwnerMaskRevision &&
+                streamOwnerMask_.size() == prepared->geometryOwnerMask.size();
+            const bool maskChanged = !revisionMatches && (
+                streamOwnerMask_.size() != prepared->geometryOwnerMask.size() ||
                 (!streamOwnerMask_.empty() &&
                     std::memcmp(streamOwnerMask_.data(), prepared->geometryOwnerMask.data(),
-                        streamOwnerMask_.size() * sizeof(uint32_t)) != 0);
+                        streamOwnerMask_.size() * sizeof(uint32_t)) != 0));
             if (maskChanged) {
                 streamOwnerMask_ = prepared->geometryOwnerMask;
                 ++streamOwnerMaskVersion_;
                 cachedCandidateValid_ = false;
             }
+            streamOwnerMaskRevision_ = prepared->geometryOwnerMaskRevision;
             streamMappedInstanceCount_ = prepared->mappedInstanceCount;
             // Both producer families must select the same HZB history index.
             frameIndex_ = streamRuntime_->frameIndex();
@@ -1688,6 +1694,7 @@ private:
         compiledStreamAssetPath_.clear();
         compiledStreamSourcePath_.clear();
         streamOwnerMask_.clear();
+        streamOwnerMaskRevision_ = 0;
         ++streamOwnerMaskVersion_;
         uploadedStreamOwnerMaskVersion_ = 0;
         cachedCandidateValid_ = false;
@@ -2545,6 +2552,7 @@ private:
         instanceCount_ = static_cast<uint32_t>(subsystem.instances().size());
         if (streamOwnerMask_.size() != std::max(instanceCount_, 1u)) {
             streamOwnerMask_.assign(std::max(instanceCount_, 1u), 0u);
+            streamOwnerMaskRevision_ = 0;
             ++streamOwnerMaskVersion_;
             uploadedStreamOwnerMaskVersion_ = 0;
             cachedCandidateValid_ = false;
@@ -4990,6 +4998,7 @@ private:
     uint32_t gpuSceneDrawSetGeneration_ = 0;
     std::vector<uint32_t> logicalTextureToMaterialTexture_;
     std::vector<uint32_t> streamOwnerMask_;
+    uint64_t streamOwnerMaskRevision_ = 0;
     uint64_t streamOwnerMaskVersion_ = 1;
     uint64_t uploadedStreamOwnerMaskVersion_ = 0;
     std::vector<uint32_t> cachedCandidateIds_;

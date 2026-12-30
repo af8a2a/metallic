@@ -724,7 +724,8 @@ void MeshletStreamRuntime::setStreamAssemblyView(const StreamAssemblyBindingView
         if (quiescentCutState_) { quiescentCutState_->invalidate(); }
         if (assemblyRayShadowCache_) { assemblyRayShadowCache_->expandedValid = false; assemblyRayShadowCache_->tlasValid = false; }
     }
-    if (view.valid() && view.slotCount > 0u && device_ != nullptr && registry_ != nullptr) {
+    if (view.valid() && view.slotCount > 0u && device_ != nullptr && registry_ != nullptr &&
+        (changed || !assemblyRayShadow_ || (clusterRtxEnabled_ && tlasInstanceCapacity_ < asset_.instanceCount() + view.slotCount))) {
         std::string log;
         if (!assemblyRayShadow_) {
             auto builder = std::make_shared<StreamAssemblyRayShadow>();

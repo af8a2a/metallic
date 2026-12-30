@@ -183,6 +183,16 @@ struct SceneStreamingState {
     bool debugReadback = false;
     StreamRegionSelection regionSelection;
     std::vector<uint32_t> wantedRegions;
+    uint64_t mappingRevision = 0;
+    const MeshletStreamRuntime* mappedStream = nullptr;
+    const scene::Scene* mappedScene = nullptr;
+    uint64_t mappedSceneIdentity = 0;
+    uint64_t mappedSceneStructuralRevision = 0;
+    const GPUSceneSubsystem* mappedGpuScene = nullptr;
+    uint32_t mappedGpuSceneGeneration = 0;
+    size_t mappedGpuSceneInstanceCount = 0;
+    std::vector<uint32_t> cachedRenderNodes;
+    std::vector<uint32_t> cachedMapping;
 };
 
 Result<> StreamerSubsystem::initialize(const RenderSubsystemInitContext& context, std::string& log)
@@ -279,6 +289,7 @@ void StreamerSubsystem::shutdown()
     sceneVoxelViews_.clear();
     bakedSceneAssemblies_.clear();
     bakedSceneAssemblyOwners_.clear();
+    bakedSceneAssemblyMappingRevisions_.clear();
     bakedSceneVoxels_.clear();
     bakedSceneVoxelOwners_.clear();
     sceneStreams_.clear();
@@ -521,33 +532,75 @@ Result<> StreamerSubsystem::recordSceneBegin(PreparedSceneResources& prepared,
         prepareRecorder.threadDiagnostics = context.properties().value("benchmarkCPUThreadDiagnostics", false);
         CPUProfileScope preparePhase(profilePrepare ? &prepareRecorder : nullptr, "Stream instance mapping");
         CPUProfileScope* prepareWork = profilePrepare ? &preparePhase : nullptr;
-        std::vector<uint32_t> renderNodes(stream.asset().instanceCount(), UINT32_MAX);
-        std::vector<uint32_t> mapping(renderNodes.size(), UINT32_MAX);
-        prepared.geometryOwnerMask.assign(std::max<size_t>(gpuScene->instances().size(), 1), 0);
-        prepared.mappedInstanceCount = 0;
-        {
-            if (!scene) { log = "Geometry streaming requires a source scene"; return makeError(Error::InvalidArgument); }
-            for (size_t i = 0; i < renderNodes.size(); ++i) {
-                const auto local = stream.asset().instances()[i].renderNodeIndex;
-                renderNodes[i] = local;
-                if (renderNodes[i] == UINT32_MAX) { log = "Stream source has no matching render node"; return makeError(Error::InvalidArgument); }
-                const auto instance = gpuScene->instanceForRenderNode(renderNodes[i]);
+        if (!scene) { log = "Geometry streaming requires a source scene"; return makeError(Error::InvalidArgument); }
+        const size_t streamInstanceCount = stream.asset().instanceCount();
+        const size_t gpuSceneInstanceCount = gpuScene->instances().size();
+        const size_t ownerMaskSize = std::max<size_t>(gpuSceneInstanceCount, 1);
+        const uint32_t gpuSceneGeneration = gpuScene->drawSet().generation;
+        const uint64_t sceneIdentity = scene->resourceIdentity();
+        const uint64_t sceneStructuralRevision = scene->sceneGraph().structuralRevision();
+        const bool mappingCacheHit =
+            state.mappingRevision != 0 &&
+            state.mappedStream == &stream &&
+            state.mappedScene == scene &&
+            state.mappedSceneIdentity == sceneIdentity &&
+            state.mappedSceneStructuralRevision == sceneStructuralRevision &&
+            state.mappedGpuScene == gpuScene &&
+            state.mappedGpuSceneGeneration == gpuSceneGeneration &&
+            state.mappedGpuSceneInstanceCount == gpuSceneInstanceCount &&
+            state.cachedRenderNodes.size() == streamInstanceCount &&
+            state.cachedMapping.size() == streamInstanceCount &&
+            prepared.geometryOwnerMask.size() == ownerMaskSize &&
+            prepared.geometryOwnerMaskRevision == state.mappingRevision;
+        if (!mappingCacheHit) {
+            state.cachedRenderNodes.resize(streamInstanceCount);
+            state.cachedMapping.assign(streamInstanceCount, UINT32_MAX);
+            prepared.geometryOwnerMask.assign(ownerMaskSize, 0);
+            prepared.mappedInstanceCount = 0;
+            const auto assetInstances = stream.asset().instances();
+            for (size_t i = 0; i < streamInstanceCount; ++i) {
+                const auto local = assetInstances[i].renderNodeIndex;
+                state.cachedRenderNodes[i] = local;
+                if (local == UINT32_MAX) { log = "Stream source has no matching render node"; return makeError(Error::InvalidArgument); }
+                const auto instance = gpuScene->instanceForRenderNode(local);
                 if (instance.valid() && instance.index < prepared.geometryOwnerMask.size()) {
-                    mapping[i] = instance.index;
+                    state.cachedMapping[i] = instance.index;
                     prepared.geometryOwnerMask[instance.index] = 1;
                     ++prepared.mappedInstanceCount;
                 }
             }
-            preparePhase.work("instanceRecordsVisited", renderNodes.size());
+            state.mappingRevision = nextMappingRevision_++;
+            if (nextMappingRevision_ == 0) { nextMappingRevision_ = 1; }
+            state.mappedStream = &stream;
+            state.mappedScene = scene;
+            state.mappedSceneIdentity = sceneIdentity;
+            state.mappedSceneStructuralRevision = sceneStructuralRevision;
+            state.mappedGpuScene = gpuScene;
+            state.mappedGpuSceneGeneration = gpuSceneGeneration;
+            state.mappedGpuSceneInstanceCount = gpuSceneInstanceCount;
+            prepared.geometryOwnerMaskRevision = state.mappingRevision;
+            preparePhase.work("cacheHit", 0);
+            preparePhase.work("instanceRecordsVisited", streamInstanceCount);
             preparePhase.work("mappedInstances", prepared.mappedInstanceCount);
             preparePhase.work("ownerMaskBytes", prepared.geometryOwnerMask.size() * sizeof(uint32_t));
-            preparePhase.work("mappingArrayBytes", (renderNodes.size() + mapping.size()) * sizeof(uint32_t));
+            preparePhase.work("mappingArrayBytes", (state.cachedRenderNodes.size() + state.cachedMapping.size()) * sizeof(uint32_t));
+        } else {
+            preparePhase.work("cacheHit", 1);
+            preparePhase.work("instanceRecordsVisited", 0);
+            preparePhase.work("mappedInstances", prepared.mappedInstanceCount);
+            preparePhase.work("ownerMaskBytes", 0);
+            preparePhase.work("mappingArrayBytes", 0);
+        }
+        const std::span<const uint32_t> renderNodes = state.cachedRenderNodes;
+        const std::span<const uint32_t> mapping = state.cachedMapping;
+        {
             preparePhase.next("Stream runtime scene sync");
-            auto result = stream.syncRuntimeScene(*scene, renderNodes, log, prepareWork, &context.commandBuffer());
+            auto result = stream.syncRuntimeScene(*scene, renderNodes, log, prepareWork, &context.commandBuffer(), state.mappingRevision);
             if (!result) { return result; }
             if (scene != nullptr && stream.asset().hasAssemblies()) {
                 auto& baked = bakedSceneAssemblies_[scene];
                 const MeshletStreamRuntime*& owner = bakedSceneAssemblyOwners_[scene];
+                uint64_t& bakedMappingRev = bakedSceneAssemblyMappingRevisions_[scene];
                 if (!baked || owner != &stream) {
                     auto hydrated = std::make_shared<StreamAssemblyRuntime>();
                     std::string asmLog;
@@ -557,12 +610,14 @@ Result<> StreamerSubsystem::recordSceneBegin(PreparedSceneResources& prepared,
                     }
                     baked = std::move(hydrated);
                     owner = &stream;
-                } else {
+                    bakedMappingRev = state.mappingRevision;
+                } else if (bakedMappingRev != state.mappingRevision) {
                     std::string asmLog;
                     if (auto asmResult = baked->updateTemplateGpuSceneMapping(mapping, asmLog); !asmResult) {
                         log = "Failed to update baked Nanite Assembly mapping: " + asmLog;
                         return asmResult;
                     }
+                    bakedMappingRev = state.mappingRevision;
                 }
                 if (sceneAssemblyViews_.find(scene) == sceneAssemblyViews_.end()) {
                     stream.setStreamAssemblyView(baked->bindingView());
@@ -599,7 +654,7 @@ Result<> StreamerSubsystem::recordSceneBegin(PreparedSceneResources& prepared,
 
         }
         preparePhase.next("Stream GPUScene mapping sync");
-        auto result = stream.syncGPUSceneInstanceMapping(mapping, prepareWork, &context.commandBuffer());
+        auto result = stream.syncGPUSceneInstanceMapping(mapping, prepareWork, &context.commandBuffer(), state.mappingRevision);
         if (!result) { log = "Failed to sync GPUScene instance mapping"; return result; }
         preparePhase.next("Stream GPUScene binding");
         Buffer* gpuSceneInstances = gpuScene->globalBufferViews().instances.buffer;
@@ -651,20 +706,6 @@ Result<> StreamerSubsystem::recordSceneBegin(PreparedSceneResources& prepared,
             if (const auto found = sceneSkinningViews_.find(prepared.sourceScene);
                 found != sceneSkinningViews_.end()) {
                 prepared.geometry->setStreamSkinningView(found->second);
-            }
-            if (const auto found = sceneAssemblyViews_.find(prepared.sourceScene);
-                found != sceneAssemblyViews_.end()) {
-                prepared.geometry->setStreamAssemblyView(found->second);
-            } else if (const auto baked = bakedSceneAssemblies_.find(prepared.sourceScene);
-                baked != bakedSceneAssemblies_.end() && baked->second) {
-                prepared.geometry->setStreamAssemblyView(baked->second->bindingView());
-            }
-            if (const auto found = sceneVoxelViews_.find(prepared.sourceScene);
-                found != sceneVoxelViews_.end()) {
-                prepared.geometry->setStreamVoxelView(found->second);
-            } else if (const auto baked = bakedSceneVoxels_.find(prepared.sourceScene);
-                baked != bakedSceneVoxels_.end() && baked->second) {
-                prepared.geometry->setStreamVoxelView(baked->second->bindingView());
             }
         }
         // Scene begin precedes describeSceneView; allocation settings come from

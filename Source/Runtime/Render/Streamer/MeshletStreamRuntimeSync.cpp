@@ -115,7 +115,8 @@ Result<> MeshletStreamRuntime::syncRuntimeScene(
     std::span<const uint32_t> runtimeRenderNodeIndices,
     std::string& log,
     CPUProfileScope* profile,
-    CommandBuffer* commandBuffer)
+    CommandBuffer* commandBuffer,
+    uint64_t mappingRevision)
 {
     log.clear();
     if (!ready() || !scene.valid() || instanceBuffer_ == nullptr) {
@@ -127,15 +128,20 @@ Result<> MeshletStreamRuntime::syncRuntimeScene(
         log = "MeshletStreamRuntime runtime render-node mapping does not match the stream instances.";
         return makeError(Error::InvalidArgument);
     }
+    const bool mappingMatches = runtimeRenderNodeIndices_.size() == runtimeRenderNodeIndices.size() &&
+        ((mappingRevision != 0 && runtimeRenderNodeMappingRevision_ == mappingRevision) ||
+            std::equal(
+                runtimeRenderNodeIndices.begin(),
+                runtimeRenderNodeIndices.end(),
+                runtimeRenderNodeIndices_.begin()));
     if ((!instanceUpload_ || !instanceUpload_->cancelled()) &&
         !regionVisibilityDirty_ && sceneResourceIdentity_ == scene.resourceIdentity() &&
         sceneTransformRevision_ == scene.transformRevision() &&
         sceneVisibilityRevision_ == scene.visibilityRevision() &&
-        runtimeRenderNodeIndices_.size() == runtimeRenderNodeIndices.size() &&
-        std::equal(
-            runtimeRenderNodeIndices.begin(),
-            runtimeRenderNodeIndices.end(),
-            runtimeRenderNodeIndices_.begin())) {
+        mappingMatches) {
+        if (mappingRevision != 0) {
+            runtimeRenderNodeMappingRevision_ = mappingRevision;
+        }
         if (profile) {
             profile->work("cacheHit", 1);
             profile->work("mappingElements", runtimeRenderNodeIndices.size());
@@ -224,6 +230,7 @@ Result<> MeshletStreamRuntime::syncRuntimeScene(
     runtimeRenderNodeIndices_.assign(
         runtimeRenderNodeIndices.begin(),
         runtimeRenderNodeIndices.end());
+    runtimeRenderNodeMappingRevision_ = mappingRevision;
     ++runtimeRenderNodeRevision_;
     return {};
 }
@@ -312,25 +319,40 @@ Result<> MeshletStreamRuntime::bindGPUSceneInstances(Buffer* instances)
 {
     if (instances == nullptr) {
         gpuSceneInstanceHandle_ = {};
+        boundGpuSceneInstances_ = nullptr;
+        boundGpuSceneInstancesAllocation_.reset();
+        return {};
+    }
+    const auto allocation = instances->retainAllocation();
+    if (gpuSceneInstanceHandle_.valid() &&
+        boundGpuSceneInstances_ == instances &&
+        boundGpuSceneInstancesAllocation_.lock() == allocation) {
         return {};
     }
     return registry_->storageBuffer(*instances).transform([&](auto handle) {
         gpuSceneInstanceHandle_ = std::move(handle);
+        boundGpuSceneInstances_ = instances;
+        boundGpuSceneInstancesAllocation_ = allocation;
     });
 }
 
 Result<> MeshletStreamRuntime::syncGPUSceneInstanceMapping(
     std::span<const uint32_t> mapping,
     CPUProfileScope* profile,
-    CommandBuffer* commandBuffer)
+    CommandBuffer* commandBuffer,
+    uint64_t mappingRevision)
 {
     if (!ready() || instanceBuffer_ == nullptr || mapping.size() != asset_.instances().size() ||
         cpuInstances_.size() != mapping.size()) {
         return makeError(Error::InvalidArgument);
     }
-    if ((!instanceUpload_ || !instanceUpload_->cancelled()) &&
-        gpuSceneInstanceMapping_.size() == mapping.size() &&
-        std::equal(mapping.begin(), mapping.end(), gpuSceneInstanceMapping_.begin())) {
+    const bool mappingMatches = gpuSceneInstanceMapping_.size() == mapping.size() &&
+        ((mappingRevision != 0 && gpuSceneMappingRevision_ == mappingRevision) ||
+            std::equal(mapping.begin(), mapping.end(), gpuSceneInstanceMapping_.begin()));
+    if ((!instanceUpload_ || !instanceUpload_->cancelled()) && mappingMatches) {
+        if (mappingRevision != 0) {
+            gpuSceneMappingRevision_ = mappingRevision;
+        }
         if (profile) {
             profile->work("cacheHit", 1);
             profile->work("mappingElements", mapping.size());
@@ -356,6 +378,7 @@ Result<> MeshletStreamRuntime::syncGPUSceneInstanceMapping(
     }
     cpuInstances_ = std::move(updatedInstances);
     gpuSceneInstanceMapping_.assign(mapping.begin(), mapping.end());
+    gpuSceneMappingRevision_ = mappingRevision;
     return {};
 }
 

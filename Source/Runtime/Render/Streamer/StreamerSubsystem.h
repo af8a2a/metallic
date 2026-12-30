@@ -119,9 +119,11 @@ private:
     std::unordered_map<const scene::Scene*, StreamVoxelBindingView> sceneVoxelViews_;
     std::unordered_map<const scene::Scene*, std::shared_ptr<StreamAssemblyRuntime>> bakedSceneAssemblies_;
     std::unordered_map<const scene::Scene*, const MeshletStreamRuntime*> bakedSceneAssemblyOwners_;
+    std::unordered_map<const scene::Scene*, uint64_t> bakedSceneAssemblyMappingRevisions_;
     std::unordered_map<const scene::Scene*, std::shared_ptr<StreamVoxelRuntime>> bakedSceneVoxels_;
     std::unordered_map<const scene::Scene*, const MeshletStreamRuntime*> bakedSceneVoxelOwners_;
     std::unordered_map<const scene::Scene*, std::weak_ptr<MeshletStreamRuntime>> sceneStreams_;
+    uint64_t nextMappingRevision_ = 1;
     Device* device_ = nullptr;
     StreamingUploads uploads_;
     SceneResourceManager resources_;

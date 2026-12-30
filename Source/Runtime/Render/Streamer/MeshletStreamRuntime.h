@@ -893,7 +893,8 @@ public:
         std::span<const uint32_t> runtimeRenderNodeIndices,
         std::string& log,
         CPUProfileScope* profile = nullptr,
-        CommandBuffer* commandBuffer = nullptr);
+        CommandBuffer* commandBuffer = nullptr,
+        uint64_t mappingRevision = 0);
     Result<> syncInstanceMeta(
         const scene::Scene& scene,
         std::span<const uint32_t> runtimeRenderNodeIndices,
@@ -910,7 +911,8 @@ public:
     Result<> syncGPUSceneInstanceMapping(
         std::span<const uint32_t> mapping,
         CPUProfileScope* profile = nullptr,
-        CommandBuffer* commandBuffer = nullptr);
+        CommandBuffer* commandBuffer = nullptr,
+        uint64_t mappingRevision = 0);
     // GPUScene publishes this table for shader reads before stream TLAS generation.
     // Pass nullptr when no GPUScene instance buffer is published to clear the binding.
     Result<> bindGPUSceneInstances(Buffer* instances);
@@ -1204,7 +1206,11 @@ private:
     std::shared_ptr<SubmissionTransaction> instanceUpload_;
     std::vector<uint32_t> runtimeRenderNodeIndices_;
     uint64_t runtimeRenderNodeRevision_ = 0;
+    uint64_t runtimeRenderNodeMappingRevision_ = 0;
     std::vector<uint32_t> gpuSceneInstanceMapping_;
+    uint64_t gpuSceneMappingRevision_ = 0;
+    const Buffer* boundGpuSceneInstances_ = nullptr;
+    std::weak_ptr<void> boundGpuSceneInstancesAllocation_;
     std::vector<uint32_t> rasterInstanceCandidates_;
     std::unique_ptr<Buffer> pageBuffer_;
     std::unique_ptr<Buffer> activeGroupBuffer_;

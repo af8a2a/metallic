@@ -840,7 +840,11 @@ void MeshletStreamRuntime::reset()
     instanceUpload_.reset();
     runtimeRenderNodeIndices_.clear();
     runtimeRenderNodeRevision_ = 0;
+    runtimeRenderNodeMappingRevision_ = 0;
     gpuSceneInstanceMapping_.clear();
+    gpuSceneMappingRevision_ = 0;
+    boundGpuSceneInstances_ = nullptr;
+    boundGpuSceneInstancesAllocation_.reset();
     rasterInstanceCandidates_.clear();
     pageBuffer_.reset();
     activeGroupBuffer_.reset();
@@ -1569,6 +1573,8 @@ Result<> MeshletStreamRuntime::initializeSceneMetadataBuffers(Device& device, st
     const std::span<const scene::MeshletStreamPrimitiveInfo> primitives = asset_.primitives();
     const std::span<const scene::MeshletStreamInstanceInfo> instances = asset_.instances();
     gpuSceneInstanceMapping_.assign(instances.size(), kMeshletStreamInvalidClusterIndex);
+    gpuSceneMappingRevision_ = 0;
+    runtimeRenderNodeMappingRevision_ = 0;
     rasterInstanceCandidates_.clear();
     rasterInstanceCandidates_.reserve(instances.size());
     for (uint32_t index = 0; index < instances.size(); ++index) {
