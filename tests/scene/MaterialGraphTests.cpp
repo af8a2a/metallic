@@ -1085,6 +1085,73 @@ TEST(MaterialGraph, SceneBatchCompileExportsAllMaterialsAndPinpointsFailure)
     EXPECT_FALSE(std::filesystem::exists(failOutDir));
 }
 
+TEST(MaterialGraph, GF2ToonUsesAnIndependentSingleSlabAndReflectsItsMapInputs)
+{
+    MaterialAssetLibrary library(std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset");
+    MaterialDefinition gf2, stylized;
+    std::string error;
+    ASSERT_TRUE(library.loadDefinition("asset://Materials/GF2Toon.materialdef", gf2, error)) << error;
+    ASSERT_TRUE(library.loadDefinition("asset://Materials/StylizedToon.materialdef", stylized, error)) << error;
+    const auto ir = render::MaterialValueIR::parse(gf2.surfaceProgram);
+    const auto previous = render::MaterialValueIR::parse(stylized.surfaceProgram);
+    ASSERT_TRUE(ir.closure());
+    ASSERT_TRUE(previous.closure());
+    EXPECT_NE(ir.hash(), previous.hash());
+    EXPECT_EQ(ir.closure()->nodes()[0].slab.fuzzColor[3], render::kSlabCustomKernelGF2Toon);
+    EXPECT_EQ(previous.closure()->nodes()[0].slab.fuzzColor[3], render::kSlabCustomKernelStylizedToon);
+    EXPECT_EQ(render::lowerMaterialClosure(*ir.closure()).family, render::MaterialClosureFamily::SingleSlabClosure);
+    EXPECT_TRUE(ir.outputs().contains("closure0AuxData"));
+    EXPECT_EQ(ir.slice(false).usage().textureMask, 3u | (0x3fu << render::kMaterialValueStandardTextureSlotCount));
+    EXPECT_EQ(ir.slice(false).usage().parameterMask, 0xffffu);
+    EXPECT_FALSE(render::unregisterCustomSurfaceClosure("GF2Toon"));
+    EXPECT_TRUE(ir.slice(false).isGF2Toon());
+    EXPECT_FALSE(ir.slice(true).isGF2Toon());
+    EXPECT_FALSE(previous.isGF2Toon());
+
+    auto graph = Json::parse(gf2.surfaceProgram);
+    const auto leaf = graph.at("closure");
+    for (const auto* op : {"mix", "layer"}) {
+        graph["closure"] = {{"op", op}, {"a", leaf}, {"b", leaf}};
+        if (std::string_view(op) == "mix") { graph["closure"]["weight"] = 0.5; }
+        EXPECT_THROW((void)render::MaterialValueIR::lower(graph), std::invalid_argument);
+    }
+}
+
+TEST(MaterialGraph, GF2ToonResolvesAtlasAndPairedMapsAndSupportsTransparentFringes)
+{
+    MaterialAssetLibrary library(std::filesystem::path(PROJECT_SOURCE_DIR) / "Asset");
+    MaterialInstance instance;
+    instance.definition = "asset://Materials/GF2Toon.materialdef";
+    ResolvedMaterialInstance resolved;
+    std::string error;
+    ASSERT_TRUE(library.resolve(instance, resolved, error)) << error;
+    instance.valueParameters["4"] = {0.8, 0.35, 0.5, 0.0625};
+    EXPECT_FALSE(library.resolve(instance, resolved, error));
+    EXPECT_NE(error.find("customTexture1"), std::string::npos);
+    instance.resources["customTexture1"] = "asset://Ramp.png";
+    instance.resources["customTexture0"] = "asset://Face.png";
+    EXPECT_FALSE(library.resolve(instance, resolved, error));
+    EXPECT_NE(error.find("customTexture3"), std::string::npos);
+    instance.resources["customTexture3"] = "asset://Omni.png";
+    EXPECT_FALSE(library.resolve(instance, resolved, error));
+    EXPECT_NE(error.find("customTexture2"), std::string::npos);
+    instance.resources["customTexture2"] = "asset://UV1.png";
+    ASSERT_TRUE(library.resolve(instance, resolved, error)) << error;
+    instance.valueParameters["4"][3] = 1.0;
+    EXPECT_FALSE(library.resolve(instance, resolved, error));
+
+    scene::RenderMaterial base, result;
+    CompiledMaterialFrontend compiled;
+    base.alphaMode = "BLEND";
+    compiled.definition.surfaceProgram = resolved.definition.surfaceProgram;
+    ASSERT_TRUE(buildAppliedMaterialProperties(base, compiled, result, error)) << error;
+    EXPECT_EQ(result.alphaMode, "BLEND");
+    MaterialDefinition legacy;
+    ASSERT_TRUE(library.loadDefinition("asset://Materials/StylizedToon.materialdef", legacy, error)) << error;
+    compiled.definition.surfaceProgram = legacy.surfaceProgram;
+    EXPECT_FALSE(buildAppliedMaterialProperties(base, compiled, result, error));
+}
+
 TEST(MaterialGraph, CustomClosureRegistrationAssetResolutionAndStableCompileKey)
 {
     std::string error;

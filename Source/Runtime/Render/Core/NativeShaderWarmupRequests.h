@@ -3,6 +3,7 @@
 #include "Runtime/Render/Core/ShaderRequests.h"
 #include "Runtime/Render/Core/PathTraceShaderPolicy.h"
 #include "Runtime/Render/Core/ColorResizeParameters.h"
+#include "Runtime/Render/Core/TemporalAAParameters.h"
 #include "Runtime/Render/Core/LightingKernelParameters.h"
 #include "Runtime/Render/Core/PathTraceStageParameters.h"
 #include "Runtime/Render/Core/PostProcessParameters.h"
@@ -88,6 +89,7 @@ inline std::optional<uint32_t> userPushDataSize(const ShaderRequest& request)
     }
     if (matches("Features/PostProcess/FinalBlit", {"finalBlitMain", "finalBlitUvMain"})) { return static_cast<uint32_t>(sizeof(FinalBlitParams)); }
     if (matches("Features/PostProcess/ColorResize", {"colorResizeMain"})) { return static_cast<uint32_t>(sizeof(ColorResizeParams)); }
+    if (matches("Features/PostProcess/TemporalAA", {"temporalAAMain"})) { return static_cast<uint32_t>(sizeof(TemporalAAParams)); }
     if (matches("Features/ReSTIR/RTXDIComposite", {"rtxdiCompositeMain"})) { return static_cast<uint32_t>(sizeof(RTXDICompositeParams)); }
     if (matches("Features/ReSTIR/RTXDIConfidence", {"rtxdiConfidenceMain"})) { return static_cast<uint32_t>(sizeof(RTXDIConfidenceParams)); }
     if (matches("Features/PathTracing/SceneSharcMaintenance", {"sharcClearMain", "sharcResolveMain"})) {

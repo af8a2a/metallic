@@ -2263,7 +2263,9 @@ struct ScenePathTraceResources::Impl {
     void scheduleTextureMigration(CPUProfileRecorder* profiler)
     {
         if (textureMigration || streamingFrame < nextTextureRetry) { return; }
-        constexpr uint64_t maxBatchBytes = 4ull * 1024 * 1024;
+        constexpr uint64_t maxBatchBytes = 8ull * 1024 * 1024;
+        // Allow a single 2K/4K BC7/BC5 mip tail (up to ~21.3 MiB) to refine when requested.
+        constexpr uint64_t maxSingleImageBytes = 24ull * 1024 * 1024;
         // Keep real headroom for replacement tails; old + new coexist until retire.
         const uint64_t reserve = std::min<uint64_t>(16ull * 1024 * 1024, textureStats.budgetBytes / 8);
         const uint64_t steadyBudget = textureStats.budgetBytes - reserve;
@@ -2293,7 +2295,7 @@ struct ScenePathTraceResources::Impl {
             const uint32_t target = std::max(desiredTextureMips[image], current - 1);
             uint64_t bytes = 0;
             if (!device->textureAllocationSize(ktxImages[image]->textureDesc(target)).transform([&](auto rhiValue) { bytes = std::move(rhiValue); })) { continue; }
-            if (bytes > maxBatchBytes || Ktx2TexturePrefetch::requiredBytes(*ktxImages[image], target) > kTexturePrefetchBytes) { continue; }
+            if (bytes > maxSingleImageBytes || Ktx2TexturePrefetch::requiredBytes(*ktxImages[image], target) > kTexturePrefetchBytes) { continue; }
             const uint64_t oldBytes = materialTextures[slot].texture->allocationSize();
             // A resident set can be below steadyBudget while the next real
             // upgrade cannot fit. Reclaim for that request, not for a full batch.
@@ -2328,7 +2330,9 @@ struct ScenePathTraceResources::Impl {
         for (const auto& candidate : candidates) {
             const auto& request = candidate.request;
             const uint64_t workingBytes = Ktx2TexturePrefetch::requiredBytes(*ktxImages[request.image], request.mip);
-            if (request.bytes > maxBatchBytes || bytes + request.bytes > maxBatchBytes || cpuBytes + workingBytes > kTexturePrefetchBytes) { continue; }
+            const bool singleOversizedFits = decode.empty() && request.bytes <= maxSingleImageBytes;
+            if ((!singleOversizedFits && (request.bytes > maxBatchBytes || bytes + request.bytes > maxBatchBytes)) ||
+                cpuBytes + workingBytes > kTexturePrefetchBytes) { continue; }
             const uint64_t after = projected - materialTextures[request.slot].texture->allocationSize() + request.bytes;
             const bool upgrade = request.mip < ktxFirstMips[request.image];
             if (live + bytes + request.bytes > textureStats.budgetBytes || (upgrade && after > steadyBudget) ||

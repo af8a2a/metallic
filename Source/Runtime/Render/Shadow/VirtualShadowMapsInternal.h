@@ -30,6 +30,7 @@ namespace metallic::render {
 namespace virtual_shadow_map_detail {
 
 constexpr uint32_t kDrawBatchSize = kVSMDrawBatchSize;
+constexpr uint32_t kVirtualShadowMapLODCompactChangedPerView = 256u;
 inline std::atomic<uint64_t> nextWorldShadowSnapshotToken{1};
 
 uint32_t hybridScratchPageCount(uint32_t physicalPages, uint32_t pageSize);
@@ -130,6 +131,9 @@ struct SharedShadowPoolFrame
     uint32_t receiverCutSerial = 0;
     uint32_t faceCount = 0, frameIndex = 0;
     uint64_t allocationSerial = 0;
+    bool lodPageRequestsCopied = false;
+    bool lodPageRequestsDispatched = false;
+    Buffer* lodPageRequestsSource = nullptr;
 };
 
 struct ShadowBatchBin
@@ -377,6 +381,7 @@ struct VirtualShadowMaps::Cache
     uint32_t lodPageTableSerial = 0;
     uint32_t lodPageCount = 0;
     bool lodRequestsEnabled = false;
+    bool lodPackedViewMask = false;
     uint64_t lodLayoutKey = 0;
     std::vector<virtual_shadow_map_detail::ShadowProjection> projections;
     std::vector<std::array<int64_t, 2>> origins;
@@ -400,6 +405,8 @@ struct VirtualShadowMaps::ResourcePool
 {
     static constexpr size_t kCasterLayerBufferFirst = 25;
     static constexpr size_t kCoarseRasterQueue = kCasterLayerBufferFirst + 2 * VirtualShadowMapCasterLayerBindings::kBufferCount;
+    static constexpr size_t kLODInitStaging = kCoarseRasterQueue + 1;
+    static constexpr size_t kBufferSlotCount = kLODInitStaging + 1;
     enum class ReuseMode : uint8_t
     {
         // Host-visible uploads must wait for GPU completion before CPU overwrite.
@@ -428,7 +435,7 @@ struct VirtualShadowMaps::ResourcePool
         uint32_t pageSize = 0;
     };
     Device* device = nullptr;
-    std::array<std::vector<BufferEntry>, kCoarseRasterQueue + 1> buffers;
+    std::array<std::vector<BufferEntry>, kBufferSlotCount> buffers;
     std::array<std::vector<TextureEntry>, 4> textures;
     std::array<std::shared_ptr<TextureView>, 2> externalViews;
     std::array<VirtualShadowMapCasterLayerCache, 2> casterLayerCaches;
@@ -683,7 +690,7 @@ struct VirtualShadowMaps::State
         std::shared_ptr<Buffer> hybridDepth, rasterHZB, hierarchyHZBQueue;
         std::shared_ptr<virtual_shadow_map_detail::ShadowAtlas> staticAtlas;
         std::shared_ptr<Buffer> staticHZB, staticHZBJobs, clusterVisibility;
-        std::shared_ptr<Buffer> lodContext, lodGroupStates, lodSelection, lodChanges, lodStatistics;
+        std::shared_ptr<Buffer> lodContext, lodGroupStates, lodSelection, lodChanges, lodStatistics, lodInitStaging;
         std::shared_ptr<void> lodPageRequestsOwner;
         Buffer* lodPageRequests = nullptr;
         uint32_t lodPageCount = 0;
@@ -723,6 +730,9 @@ struct VirtualShadowMaps::State
         uint32_t rectangleCapacity = 0, remapLevelCount = 0, boundsLayers = 0, resetGroups = 0;
         Buffer* previousPages = nullptr;
     } pendingReset;
+    std::shared_ptr<StreamVoxelVSMRasterizer> voxelRasterizer;
+    VirtualShadowMapVoxelCasters voxelCasters;
+    VirtualShadowMapStreamCandidateJob streamCandidateJob;
     std::function<Result<>()> finish;
 };
 

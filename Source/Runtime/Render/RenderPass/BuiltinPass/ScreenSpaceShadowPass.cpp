@@ -28,6 +28,10 @@ public:
     {
         return !METALLIC_HAS_NRD || !boolProperty(&properties(), "sigmaDenoise", true);
     }
+    bool supportsExternalFrameOverlap() const override
+    {
+        return !boolProperty(&properties(), "sigmaDenoise", true);
+    }
     std::vector<std::string> debugCheckpoints() const override { return {"ShadowRayCapture", "AfterPass"}; }
 
     std::span<const RenderSubsystemId> requiredSubsystems() const override
@@ -46,7 +50,8 @@ public:
     {
         RenderPassReflection reflection;
         reflection.addAccelerationStructureInput("accelerationStructure", "CLAS TLAS from the matching visibility producer")
-            .accelerationStructureRead();
+            .accelerationStructureRead()
+            .triangleOnly(!boolProperty(&properties(), "diagnosticCaptureRays", false));
         reflection.addTextureInput("depth", "Hardware depth from the visibility raster")
             .sampledRead().format = Format::D32Sfloat;
         auto& info = reflection.addBufferInput("rasterInfo", "Matching raster camera and scene identity")

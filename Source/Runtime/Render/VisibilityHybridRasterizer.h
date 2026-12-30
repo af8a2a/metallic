@@ -29,7 +29,7 @@ public:
     Result<> drawUnconditionalResolve(CommandBuffer& commands);
     Result<> beginClusters(CommandBuffer& commands, float maxPixels,
         uint32_t producerPixelBuffer, uint32_t inputCount, bool stream, bool compact = false, bool tessellation = false,
-        bool skipEmptyLateRaster = false);
+        bool skipEmptyLateRaster = false, bool splitHardware = false, bool dualWave32 = false);
     // beginClusters and the producer heap/bindings must be ready first.
     Result<> prepareStreamClusterCandidates(CommandBuffer& commands, ComputePipeline& pipeline,
         MeshletStreamUserPush push, uint32_t maxActiveGroups = 0);
@@ -44,6 +44,10 @@ public:
     Buffer& clusterArguments() const { return *clusterArguments_; }
     uint32_t clusterCapacity() const { return push_.clusterCapacity; }
     static constexpr uint32_t kDispatchWidth = 65535;
+    static constexpr uint32_t kHardwareBin = 0;
+    static constexpr uint32_t kHardwareAlphaBin = 1;
+    static constexpr uint32_t kHardwareTwoSidedBin = 2;
+    static constexpr uint32_t kSoftwareDualArgsSlot = 3;
     static constexpr uint32_t kSoftwareBin = 4;
     static constexpr uint32_t kWorkloadCounterCount = 64;
     static constexpr uint64_t kWorkloadBufferBytes = uint64_t(kWorkloadCounterCount) * sizeof(uint64_t);
@@ -51,6 +55,7 @@ public:
     static constexpr uint32_t kCandidateScatterArgumentsOffset = 36;
     static constexpr uint32_t kCullFinalizeArgumentsOffset = 48;
     static constexpr uint32_t kLateHzbArgumentsOffset = (5 * 3 + 3 + 4) * sizeof(uint32_t);
+    static constexpr uint32_t kOverflowHardwareArgsOffset = kLateHzbArgumentsOffset + 3 * sizeof(uint32_t);
     Buffer& queueBuffer() const { return *buffers_[0]; }
     Buffer& pixelBuffer() const { return *buffers_[1]; }
     uint32_t width() const { return push_.width; }

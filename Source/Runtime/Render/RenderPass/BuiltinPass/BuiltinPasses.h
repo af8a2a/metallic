@@ -117,6 +117,7 @@ std::unique_ptr<RenderGraphPass> createLumenNrdCompositePass();
 std::unique_ptr<RenderGraphPass> createStreamlineDlssSrPass();
 std::unique_ptr<RenderGraphPass> createStreamlineDlssRrPass();
 std::unique_ptr<RenderGraphPass> createDlssNrPass();
+std::unique_ptr<RenderGraphPass> createTemporalAAPass();
 std::unique_ptr<RenderGraphPass> createRenderGraphBufferWritePass();
 std::unique_ptr<RenderGraphPass> createRenderGraphBufferCopyPass();
 

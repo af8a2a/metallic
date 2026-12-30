@@ -1481,6 +1481,11 @@ Result<> RenderGraphExecutor::Impl::prepareNode(CommandBuffer& commandBuffer, Co
         const bool isPassThrough = isOutput && !field.isTemporal() && outputAliases.contains(fullName);
         const bool isConsumed = isOutput && (field.isTemporal() ||
             consumedOutputs.contains(std::string(canonicalResourceName(fullName))));
+        const bool isGraphConsumed = isOutput && (field.isTemporal() ||
+            graphConsumedOutputs.contains(std::string(canonicalResourceName(fullName))));
+        const bool needsProcedural = !isOutput ||
+            field.resourceType != RenderGraphResourceType::AccelerationStructure ||
+            proceduralAccelerationStructureOutputs.contains(std::string(canonicalResourceName(fullName)));
         RenderGraphExecutionContext::Binding binding{
             .fieldName = localName,
             .resource = resource,
@@ -1489,7 +1494,9 @@ Result<> RenderGraphExecutor::Impl::prepareNode(CommandBuffer& commandBuffer, Co
             .scope = fieldAccessScope(field, node.kind),
             .internalLayouts = fieldChangesLayout(field),
             .outputConsumed = isConsumed,
+            .outputGraphConsumed = isGraphConsumed,
             .passThrough = isPassThrough,
+            .outputNeedsProceduralPrimitives = needsProcedural,
             .bindlessHandle = resource != nullptr
                 ? resource->bindlessHandle
                 : BindlessHandle{},

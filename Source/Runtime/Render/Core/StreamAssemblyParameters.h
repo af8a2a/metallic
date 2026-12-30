@@ -21,6 +21,7 @@ struct StreamAssemblyShadowSlot {
     float boundsMax[3] = {0.0f, 0.0f, 0.0f};
     bool visible = false;
     bool dynamic = false;
+    bool hasVoxelProxy = false;
 };
 
 // Non-owning GPU binding view for Nanite-style hierarchical Assemblies attached to a

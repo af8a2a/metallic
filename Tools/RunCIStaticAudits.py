@@ -1,4 +1,4 @@
-"""Run all 6 CI static source, shader, color, and boundary audits (full or fast per-file lint)."""
+"""Run all 8 CI static source, shader, color, boundary, pipeline, and Unity-build audits."""
 from __future__ import annotations
 
 import argparse
@@ -123,6 +123,14 @@ def build_audit_commands(root: Path, cmake_executable: str, python_executable: s
             "MetallicSceneStreamingBoundaryAudit",
             [python_executable, "-B", str(root / "Tools/CheckSceneStreamingBoundary.py")],
         ),
+        (
+            "MetallicPipelineInventoryAudit",
+            [python_executable, "-B", str(root / "Tools/CheckPipelineInventory.py"), "--root", root_str],
+        ),
+        (
+            "MetallicUnityBuildCollisionAudit",
+            [python_executable, "-B", str(root / "Tools/CheckUnityBuildCollisions.py"), "--root", root_str],
+        ),
     ]
 
 
@@ -231,8 +239,153 @@ def collect_changed_files(root: Path) -> list[Path]:
     return paths
 
 
+def collect_push_changed_files(root: Path) -> list[str]:
+    """Return repo-relative POSIX paths changed in commits pending push."""
+    resolved_root = root.resolve()
+    ref_ranges = (
+        "@{upstream}..HEAD",
+        "origin/modernization..HEAD",
+        "origin/main..HEAD",
+    )
+    for ref_range in ref_ranges:
+        completed = subprocess.run(
+            ["git", "diff", "--name-only", ref_range],
+            cwd=resolved_root,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if completed.returncode == 0:
+            return [line.strip().replace("\\", "/") for line in completed.stdout.splitlines() if line.strip()]
+
+    fallback = subprocess.run(
+        ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+        cwd=resolved_root,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if fallback.returncode == 0:
+        return [line.strip().replace("\\", "/") for line in fallback.stdout.splitlines() if line.strip()]
+    return []
+
+
+def select_push_contract_tests(root: Path, changed_paths: list[str], python_executable: str) -> list[tuple[str, list[str]]]:
+    """Select fast path-scoped CPU Python contract tests for pre-push verification."""
+    root = root.resolve()
+    normalized = [p.replace("\\", "/") for p in changed_paths]
+    selected: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def add_test(name: str, rel_script: str) -> None:
+        if name not in seen and (root / rel_script).is_file():
+            seen.add(name)
+            selected.append((name, rel_script))
+
+    if any(
+        p.startswith(".github/workflows/")
+        or p in {
+            "scripts/RunCPULane.ps1",
+            "scripts/ComputeDependencyCacheKey.ps1",
+            "CMakePresets.json",
+            "requirements-cpu.txt",
+            "tests/perf/TestCPUWorkflow.py",
+            "tests/perf/TestCIPreset.py",
+        }
+        for p in normalized
+    ):
+        add_test("MetallicCPUWorkflowTests", "tests/perf/TestCPUWorkflow.py")
+        add_test("MetallicCIPresetTests", "tests/perf/TestCIPreset.py")
+
+    if any(
+        p in {"tests/perf/TestFinalBlitPipelineInventory.py", "Tools/CheckPipelineInventory.py"}
+        for p in normalized
+    ):
+        add_test("MetallicFinalBlitPipelineInventoryTests", "tests/perf/TestFinalBlitPipelineInventory.py")
+
+    if any(
+        p.startswith((".githooks/", "Tools/Check", "Tools/RunPython3"))
+        or p in {
+            "Tools/RunCIStaticAudits.py",
+            ".agents/hooks.json",
+            "cmake/StaticAudits.cmake",
+            "tests/tools/TestCIStaticAudits.py",
+            "tests/tools/TestRepositoryConventions.py",
+            "tests/tools/TestShaderModules.py",
+        }
+        for p in normalized
+    ):
+        add_test("MetallicCIStaticAuditsTests", "tests/tools/TestCIStaticAudits.py")
+        add_test("MetallicRepositoryConventionsTests", "tests/tools/TestRepositoryConventions.py")
+        add_test("MetallicShaderModuleOwnershipTests", "tests/tools/TestShaderModules.py")
+
+    if any(
+        p.startswith((
+            "Asset/Characters/Gemini/",
+            "Asset/LookDev/GroomShowcase/LocalCharacters/Gemini",
+            "Tools/ToonCharacter/",
+        ))
+        or p in {"Tools/BuildGeminiToonBase.py", "tests/tools/TestGeminiCharacter.py"}
+        for p in normalized
+    ):
+        add_test("MetallicGeminiCharacterTests", "tests/tools/TestGeminiCharacter.py")
+
+    return [(name, [python_executable, "-B", str(root / rel)]) for name, rel in selected]
+
+
+def run_push_contract_tests(
+    root: Path,
+    python_executable: str,
+    changed_paths: list[str] | None = None,
+) -> int:
+    root = root.resolve()
+    changed = collect_push_changed_files(root) if changed_paths is None else changed_paths
+    commands = select_push_contract_tests(root, changed, python_executable)
+    if not commands:
+        return 0
+
+    order = {name: index for index, (name, _) in enumerate(commands)}
+    results: list[tuple[str, int, str, float]] = []
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=len(commands)) as executor:
+        futures = [executor.submit(_run_one, name, command, root) for name, command in commands]
+        for future in as_completed(futures):
+            results.append(future.result())
+    total_elapsed = time.monotonic() - started
+    results.sort(key=lambda item: order[item[0]])
+
+    failures: list[tuple[str, int, str, float]] = []
+    for name, returncode, output, elapsed in results:
+        if returncode == 0:
+            print(f"[PASS] {name} ({elapsed:.2f}s)")
+        elif returncode == 77:
+            print(f"[SKIP] {name} ({elapsed:.2f}s): {output or 'optional Python dependency missing'}")
+        else:
+            failures.append((name, returncode, output, elapsed))
+            print(f"[FAIL] {name} (exit {returncode}, {elapsed:.2f}s)", file=sys.stderr)
+            if output:
+                print(output, file=sys.stderr)
+
+    if failures:
+        names = ", ".join(item[0] for item in failures)
+        print(
+            f"Pre-push CPU contract tests failed ({len(failures)}/{len(results)} failed in {total_elapsed:.2f}s): {names}",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(f"All {len(results)} path-scoped pre-push contract test(s) passed ({total_elapsed:.2f}s wall)")
+    return 0
+
+
 def lint_files(root: Path, target_paths: list[str | Path]) -> list[str]:
-    """Fast file-scoped lint covering all 6 CI static audit rule families."""
+    """Fast file-scoped lint covering all 8 CI static audit rule families."""
     resolved_root = root.resolve()
     targets = _normalize_target_paths(resolved_root, target_paths)
     if not targets:
@@ -412,6 +565,35 @@ def lint_files(root: Path, target_paths: list[str | Path]) -> list[str]:
             if any(err.startswith(f"{rel}:") or rel in err for rel in shader_targets):
                 errors.append(err)
 
+    # 7. Pipeline inventory, presentation, edge integrity, and Source/ references
+    target_rels = {rel for _, rel in targets}
+    pipeline_targets = {
+        rel
+        for rel in target_rels
+        if (rel.startswith("Pipelines/") and rel.endswith(".metallic_graph.json"))
+        or rel == "tests/rhi/FinalBlitTests.cpp"
+        or (rel.startswith("Source/") and Path(rel).suffix in {".h", ".cpp"})
+    }
+    if pipeline_targets and (_TOOLS_DIR / "CheckPipelineInventory.py").is_file():
+        pipeline_audit = _load_sibling_module("pipeline_inventory_audit", "CheckPipelineInventory.py")
+        errors.extend(pipeline_audit.check(resolved_root, target_files=pipeline_targets))
+
+    # 8. Unity Build anonymous-namespace symbol collision check
+    unity_cmake_touched = bool(target_rels & {"CMakeLists.txt", "Source/CMakeLists.txt", "tests/CMakeLists.txt"})
+    unity_cpp_targets = {
+        rel
+        for rel in target_rels
+        if rel.startswith(("Source/", "tests/")) and Path(rel).suffix in {".cpp", ".cc", ".cxx"}
+    }
+    if (unity_cmake_touched or unity_cpp_targets) and (_TOOLS_DIR / "CheckUnityBuildCollisions.py").is_file():
+        unity_audit = _load_sibling_module("unity_collision_audit", "CheckUnityBuildCollisions.py")
+        errors.extend(
+            unity_audit.check(
+                resolved_root,
+                target_files=None if unity_cmake_touched else unity_cpp_targets,
+            )
+        )
+
     return errors
 
 
@@ -505,6 +687,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cmake", type=str, default=None, help="Explicit path to cmake executable")
     parser.add_argument("--files", nargs="+", default=None, help="Fast lint mode for one or more specific file paths")
     parser.add_argument("--changed", action="store_true", help="Fast lint mode for modified/untracked files in git status")
+    parser.add_argument("--pre-push", action="store_true", help="Run all static audits plus path-scoped CPU contract tests for commits being pushed")
     parser.add_argument("--hook-stdin", action="store_true", help="Read PostToolUse JSON payload from stdin and lint edited file")
     parser.add_argument(
         "--hook-format",
@@ -540,7 +723,12 @@ def main(argv: list[str] | None = None) -> int:
     except FileNotFoundError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
-    return run_audits(args.root, cmake_executable, sys.executable)
+    rc = run_audits(args.root, cmake_executable, sys.executable)
+    if rc != 0:
+        return rc
+    if args.pre_push:
+        return run_push_contract_tests(args.root, sys.executable)
+    return 0
 
 
 if __name__ == "__main__":

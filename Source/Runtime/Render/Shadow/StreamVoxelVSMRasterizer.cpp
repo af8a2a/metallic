@@ -57,7 +57,7 @@ Result<> StreamVoxelVSMRasterizer::initialize(
     p.device = &device;
     p.registry = std::move(registry);
     p.sharedPhysicalPool = sharedPhysicalPool;
-    p.workQuadCapacity = std::clamp(maxWorkQuads, 1024u, 65535u);
+    p.workQuadCapacity = std::clamp(maxWorkQuads, 1024u, 65535u * 16u);
 
     auto quadsBuf = device.createBuffer({
         .size = static_cast<uint64_t>(p.workQuadCapacity) * sizeof(StreamVoxelVSMQuad),
@@ -174,14 +174,22 @@ Result<> StreamVoxelVSMRasterizer::recordBuildWork(
     if (auto r = bindBuf(inputs.voxels.instances, push.instancesBuffer); !r) { return r; }
     if (auto r = bindBuf(inputs.voxels.dynamicInstances, push.dynamicInstancesBuffer); !r) { return r; }
     if (auto r = bindBuf(inputs.voxels.stats, push.voxelStatsBuffer); !r) { return r; }
+    if (auto r = bindBuf(inputs.voxels.assemblies, push.assembliesBuffer); !r) { return r; }
+    if (auto r = bindBuf(inputs.voxels.assemblyInstances, push.assemblyInstancesBuffer); !r) { return r; }
     if (auto r = bindBuf(inputs.projections, push.projectionsBuffer); !r) { return r; }
     if (auto r = bindBuf(inputs.pages, push.pagesBuffer); !r) { return r; }
+    if (auto r = bindBuf(inputs.statistics, push.statisticsBuffer); !r) { return r; }
+    if (auto r = bindBuf(inputs.owners, push.ownersBuffer); !r) { return r; }
+    push.pageHierarchyOffset = inputs.owners != nullptr ? inputs.pageHierarchyOffset : 0u;
+    push.pageHierarchyLevelWords = inputs.owners != nullptr ? inputs.pageHierarchyLevelWords : 0u;
     push.workQuadsBuffer = p.workQuadsLease.shaderIndex();
     push.drawIndirectBuffer = p.drawIndirectLease.shaderIndex();
     push.clusterCount = inputs.voxels.clusterCount;
     push.brickCount = inputs.voxels.brickCount;
     push.staticInstanceCount = inputs.voxels.staticInstanceCount;
     push.dynamicInstanceCapacity = inputs.voxels.dynamicInstanceCapacity;
+    push.assemblyCount = inputs.voxels.assemblyCount;
+    push.assemblyInstanceCount = inputs.voxels.assemblyInstanceCount;
     push.workQuadCapacity = p.workQuadCapacity;
     push.clipmapCount = inputs.clipmapCount;
     push.virtualPagesPerAxis = inputs.virtualPagesPerAxis;
@@ -196,7 +204,9 @@ Result<> StreamVoxelVSMRasterizer::recordBuildWork(
 
     auto* frameCtx = RenderFrameContext::from(commands);
     for (Buffer* buf : {inputs.voxels.clusters, inputs.voxels.bricks, inputs.voxels.instances,
-             inputs.voxels.dynamicInstances, inputs.voxels.stats, inputs.projections, inputs.pages,
+             inputs.voxels.dynamicInstances, inputs.voxels.stats, inputs.voxels.assemblies,
+             inputs.voxels.assemblyInstances, inputs.projections, inputs.pages,
+             inputs.statistics, inputs.owners,
              p.workQuads.get(), p.drawIndirect.get()}) {
         if (buf == nullptr) { continue; }
         auto alloc = buf->retainAllocation();
@@ -209,6 +219,14 @@ Result<> StreamVoxelVSMRasterizer::recordBuildWork(
     }
 
     commands.hostWriteBarrier();
+    const BufferBarrierDesc reuseBarriers[]{
+        {.buffer = p.workQuads.get(),
+            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite}},
+        {.buffer = p.drawIndirect.get(),
+            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite}}};
+    if (auto r = commands.synchronize({.buffers = reuseBarriers}); !r) { return r; }
 
     // Phase 0: Reset drawIndirect command & overflow counter.
     push.phase = 0u;
@@ -226,8 +244,16 @@ Result<> StreamVoxelVSMRasterizer::recordBuildWork(
         if (auto r = synchronizeVSMVoxelCompute(commands); !r) { return r; }
     }
 
-    // Phase 2: Build VSM dirty-page quads for dynamic far-LOD Assembly Voxel Proxies.
-    if (inputs.voxels.hasAssemblyProxies && push.dynamicInstancesBuffer != UINT32_MAX &&
+    // Phase 2: Build VSM dirty-page quads for voxel-backed Nanite Assemblies (or legacy dynamic proxies).
+    if (push.assemblyInstanceCount > 0u && push.assembliesBuffer != UINT32_MAX &&
+        push.assemblyInstancesBuffer != UINT32_MAX) {
+        push.phase = 2u;
+        const uint32_t x = std::min(push.assemblyInstanceCount, 65535u);
+        const uint32_t y = (push.assemblyInstanceCount + x - 1u) / x;
+        if (auto r = commands.bindExecution(p.computePipeline->execution(), &push, sizeof(push)); !r) { return r; }
+        if (auto r = commands.dispatch(x, y, 1u); !r) { return r; }
+        if (auto r = synchronizeVSMVoxelCompute(commands); !r) { return r; }
+    } else if (inputs.voxels.hasAssemblyProxies && push.dynamicInstancesBuffer != UINT32_MAX &&
         push.voxelStatsBuffer != UINT32_MAX && push.dynamicInstanceCapacity > 0u) {
         push.phase = 2u;
         const uint32_t dispatchCount = std::min(push.dynamicInstanceCapacity, 4096u);
@@ -236,7 +262,7 @@ Result<> StreamVoxelVSMRasterizer::recordBuildWork(
         if (auto r = synchronizeVSMVoxelCompute(commands); !r) { return r; }
     }
 
-    // Phase 3: Clamp drawIndirect.groupCountX <= min(workQuadCapacity, 65535) and publish to DrawIndirect + Mesh/Frag.
+    // Phase 3: Finalize indirect mesh workgroup count (16 quads/WG) and publish to DrawIndirect + Mesh/Frag.
     push.phase = 3u;
     if (auto r = commands.bindExecution(p.computePipeline->execution(), &push, sizeof(push)); !r) { return r; }
     if (auto r = commands.dispatch(1u, 1u, 1u); !r) { return r; }

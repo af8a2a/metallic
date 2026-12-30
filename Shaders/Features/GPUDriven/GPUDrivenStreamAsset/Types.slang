@@ -500,6 +500,19 @@ public bool streamPersistentFrontierQueueEnabled(GPUDrivenStreamAssetParams para
         params.frontierQueueBuffer != 0xffffffffu;
 }
 
+public struct GPUDrivenStreamAssetOpaqueVertexOutput
+{
+    public float4 position : SV_Position;
+};
+
+public struct GPUDrivenStreamAssetMaskedVertexOutput
+{
+    public float4 position : SV_Position;
+    public float2 texcoord : TEXCOORD1;
+    public nointerpolation uint flags : TEXCOORD2;
+    public nointerpolation uint materialOrInstance : TEXCOORD3;
+};
+
 public struct GPUDrivenStreamAssetVertexOutput
 {
     public float4 position : SV_Position;

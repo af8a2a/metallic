@@ -15,6 +15,10 @@ struct StreamVoxelVSMInputs {
     VirtualShadowMapVoxelCasters voxels;
     Buffer* projections = nullptr;
     Buffer* pages = nullptr;
+    Buffer* statistics = nullptr;
+    Buffer* owners = nullptr;
+    uint32_t pageHierarchyOffset = 0u;
+    uint32_t pageHierarchyLevelWords = 0u;
     uint32_t clipmapCount = 0u;
     uint32_t virtualPagesPerAxis = 0u;
     uint32_t physicalPagesX = 0u;

@@ -837,8 +837,14 @@ void MeshletStreamRuntime::reset()
     sceneTransformRevision_ = 0;
     sceneVisibilityRevision_ = 0;
     sceneResourceIdentity_ = 0;
+    instanceUpload_.reset();
     runtimeRenderNodeIndices_.clear();
+    runtimeRenderNodeRevision_ = 0;
+    runtimeRenderNodeMappingRevision_ = 0;
     gpuSceneInstanceMapping_.clear();
+    gpuSceneMappingRevision_ = 0;
+    boundGpuSceneInstances_ = nullptr;
+    boundGpuSceneInstancesAllocation_.reset();
     rasterInstanceCandidates_.clear();
     pageBuffer_.reset();
     activeGroupBuffer_.reset();
@@ -888,7 +894,7 @@ void MeshletStreamRuntime::reset()
     distributedPageDemand_ = false;
     currentFrameDistributedDemand_ = true;
     currentFrameQuiescentCutReused_ = false;
-    if (quiescentCutState_) { quiescentCutState_->valid = false; quiescentCutState_->stableFrames = 0; }
+    if (quiescentCutState_) { quiescentCutState_->invalidate(); }
     if (assemblyRayShadowCache_) { *assemblyRayShadowCache_ = {}; }
     rtIndirectArgsBuffer_.reset();
     rtIndirectArgsHandle_ = {};
@@ -1081,6 +1087,9 @@ void MeshletStreamRuntime::reset()
     rtRepresentationGroupCapacity_ = 0;
     rtRepresentationStateWordCount_ = 0;
     pageTableMutationSerial_ = 1;
+    shadowTrianglePageTableMutationSerial_ = 1;
+    shadowTrianglePageMask_.clear();
+    shadowObservedPageMask_.reset();
     maxBlasClustersPerBuild_ = 0;
     blasPublicationEpoch_ = std::make_shared<uint32_t>(0);
     blasAddressBufferState_ = ResourceState::Undefined;
@@ -1564,6 +1573,8 @@ Result<> MeshletStreamRuntime::initializeSceneMetadataBuffers(Device& device, st
     const std::span<const scene::MeshletStreamPrimitiveInfo> primitives = asset_.primitives();
     const std::span<const scene::MeshletStreamInstanceInfo> instances = asset_.instances();
     gpuSceneInstanceMapping_.assign(instances.size(), kMeshletStreamInvalidClusterIndex);
+    gpuSceneMappingRevision_ = 0;
+    runtimeRenderNodeMappingRevision_ = 0;
     rasterInstanceCandidates_.clear();
     rasterInstanceCandidates_.reserve(instances.size());
     for (uint32_t index = 0; index < instances.size(); ++index) {

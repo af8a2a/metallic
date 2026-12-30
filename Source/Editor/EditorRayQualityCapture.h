@@ -70,7 +70,8 @@ public:
             }
             const bool postprocessTexture = capturePostprocessInputs && (resource.id == "DLSSSR.color" ||
                 resource.id == "AutoExposure.color" || resource.id == "DLSSNR.color" || resource.id == "ColorGrading.lut");
-            if (!postprocessTexture && resource.id != "Shadows.shadow" && resource.id != "Deferred.color" && resource.id != "FinalBlit.color" &&
+            if (!postprocessTexture && resource.id != "Shadows.shadow" && resource.id != "Shadows.shadows" &&
+                resource.id != "Deferred.color" && resource.id != "FinalBlit.color" &&
                 !(captureReflections && resource.id == "ReflectionQuality.color") &&
                 !(capturePathDiagnostics && resource.id == "ReflectionQuality.pathDiagnostics") &&
                 !(captureRasterInputs && (resource.id == "VBuffer.depth" || resource.id == "VBuffer.visibility"))) { continue; }
@@ -107,7 +108,8 @@ public:
             TextureBarrierDesc barrier{.texture = resource.texture,
                 .oldLayout = textureLayoutForResourceState(resource.state), .newLayout = TextureLayout::TransferSource,
                 .before = resourceSyncScope(resource.state, PipelineStageBits::AllCommands),
-                .after = {PipelineStageBits::Transfer, AccessBits::TransferRead}};
+                .after = {PipelineStageBits::Transfer, AccessBits::TransferRead},
+                .range = {0u, 1u, 0u, desc.layerCount}};
             if (!commands.synchronize({.textures = {&barrier, 1}})) { throw std::runtime_error("Quality capture barrier failed"); }
             if (!copy.buffer->slice().and_then([&](const auto& slice) {
                 return commands.copyTextureToBuffer({.texture = resource.texture, .buffer = slice,
@@ -122,7 +124,8 @@ public:
     }
     Json exportAfterDrain(const std::filesystem::path& directory)
     {
-        if (!copies_.contains("Shadows.shadow") || !copies_.contains("Deferred.color") || !copies_.contains("FinalBlit.color")) {
+        if ((!copies_.contains("Shadows.shadow") && !copies_.contains("Shadows.shadows")) ||
+            !copies_.contains("Deferred.color") || !copies_.contains("FinalBlit.color")) {
             throw std::runtime_error("Quality capture is missing a required scene output");
         }
         if (captureReflections && !copies_.contains("ReflectionQuality.color")) {

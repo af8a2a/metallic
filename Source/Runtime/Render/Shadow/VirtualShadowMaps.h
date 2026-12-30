@@ -92,6 +92,9 @@ struct VirtualShadowMapSettings
     bool distantLightSinglePage = false; // Use one complete page per face of small projected local lights.
     bool collectReceiverCoverage = false; // Diagnostic per-pixel records; requires GPU work diagnostics.
     bool collectGPUWork = false; // Diagnostic shader permutation; never use its timings as ordinary performance.
+    bool collectLODStatistics = true; // Accumulate per-view shadow LOD statistics; off when graph output is unconsumed.
+    bool collectProjectionStatistics = true; // Accumulate per-pixel projection statistics; off when graph output is unconsumed.
+    float minInstanceTexels = 0.0f; // Directional fine clipmap orthographic AABB max-extent cull in shadow texels (0 disables).
     bool profileBuildSubstages = false; // Optional nested timestamps for cost attribution, not ordinary A/B timing.
     bool optimizeProjectionStatistics = false; // Reproduction-only control for the rejected statistics experiment.
     bool compactBuild = false; // Retired reproduction-only control for the archived standalone compact-build experiment (instanceBuild retains shared indirect build).

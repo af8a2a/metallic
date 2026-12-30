@@ -16,8 +16,10 @@ namespace {
 constexpr uint32_t kSoftwareClearOffset = 5 * 3 * sizeof(uint32_t);
 constexpr uint32_t kSoftwareMergeOffset = kSoftwareClearOffset + 3 * sizeof(uint32_t);
 constexpr uint32_t kLateHzbOffset = kSoftwareMergeOffset + 4 * sizeof(uint32_t);
-constexpr uint32_t kClusterArgumentsBytes = kLateHzbOffset + 3 * sizeof(uint32_t);
+constexpr uint32_t kOverflowHardwareOffset = kLateHzbOffset + 3 * sizeof(uint32_t);
+constexpr uint32_t kClusterArgumentsBytes = kOverflowHardwareOffset + 3 * sizeof(uint32_t);
 static_assert(kLateHzbOffset == VisibilityHybridRasterizer::kLateHzbArgumentsOffset);
+static_assert(kOverflowHardwareOffset == VisibilityHybridRasterizer::kOverflowHardwareArgsOffset);
 
 constexpr SyncScope kComputeRW{PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite};
 constexpr SyncScope kComputeWrite{PipelineStageBits::ComputeShader, AccessBits::ShaderWrite};
@@ -365,7 +367,7 @@ Result<> VisibilityHybridRasterizer::drawUnconditionalResolve(CommandBuffer& com
 
 Result<> VisibilityHybridRasterizer::beginClusters(CommandBuffer& commands, float maxPixels,
     uint32_t producerPixelBuffer, uint32_t inputCount, bool stream, bool compact, bool tessellation,
-    bool skipEmptyLateRaster)
+    bool skipEmptyLateRaster, bool splitHardware, bool dualWave32)
 {
     // Compact stream preparation checks its actual candidate count on GPU and
     // falls back to HW when scratch is exhausted. Record IDs remain unbounded by scratch.
@@ -377,7 +379,8 @@ Result<> VisibilityHybridRasterizer::beginClusters(CommandBuffer& commands, floa
     push_.maxPixels = fullHardware ? 0.0f : normalizedSoftwareMaxPixels(maxPixels);
     push_.producerPixelBuffer = producerPixelBuffer;
     push_.inputClusterCount = inputCount;
-    push_.streamMode = (stream ? 1u : 0u) | (tessellation ? 2u : 0u);
+    push_.streamMode = (stream ? 1u : 0u) | (tessellation ? 2u : 0u) |
+        (splitHardware ? (1u << 3u) : 0u) | (dualWave32 ? (1u << 4u) : 0u);
     compactCandidates_ = compact;
     deferredSoftwareClearBarrier_ = false;
     const bool overlapSoftwareClear = !fullHardware && !skipEmptyLateRaster;

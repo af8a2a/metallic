@@ -23,7 +23,7 @@ SPEC.loader.exec_module(RUNNER)
 
 
 class CIStaticAuditsTests(unittest.TestCase):
-    def test_cmake_module_enforces_all_six_audits_by_default_and_isolates_shader_codegen(self):
+    def test_cmake_module_enforces_all_eight_audits_by_default_and_isolates_shader_codegen(self):
         root_cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
         self.assertIn("include(cmake/StaticAudits.cmake)", root_cmake)
 
@@ -39,6 +39,8 @@ class CIStaticAuditsTests(unittest.TestCase):
             "Tools/CheckShaderModules.py",
             "Tools/CheckRepositoryConventions.py",
             "Tools/CheckSceneStreamingBoundary.py",
+            "Tools/CheckPipelineInventory.py",
+            "Tools/CheckUnityBuildCollisions.py",
         ):
             self.assertIn(script, module)
 
@@ -72,6 +74,7 @@ class CIStaticAuditsTests(unittest.TestCase):
         self.assertNotIn(b"\r\n", pre_push_bytes, ".githooks/pre-push must use LF line endings")
         pre_push = pre_push_bytes.decode("utf-8")
         self.assertIn("Tools/RunCIStaticAudits.py", pre_push)
+        self.assertIn("--pre-push", pre_push)
         self.assertIn("< /dev/null", pre_push)
         self.assertIn('git lfs pre-push "$@"', pre_push)
 
@@ -174,7 +177,7 @@ class CIStaticAuditsTests(unittest.TestCase):
             # Case 1: broken python3/python stubs on PATH fall back to repo-local .venv.
             completed = run_hook(bin_dir, ref_line)
             self.assertEqual(completed.returncode, 0, completed.stderr)
-            self.assertEqual(audit_log.read_text(encoding="utf-8"), f"--root {repo.as_posix()}")
+            self.assertEqual(audit_log.read_text(encoding="utf-8"), f"--root {repo.as_posix()} --pre-push")
             lfs_output = lfs_log.read_text(encoding="utf-8")
             self.assertIn("ARGS:origin https://example.invalid/repo.git", lfs_output)
             self.assertIn(ref_line.strip(), lfs_output)
@@ -194,7 +197,7 @@ class CIStaticAuditsTests(unittest.TestCase):
             )
             completed = run_hook(bin_dir, ref_line)
             self.assertEqual(completed.returncode, 0, completed.stderr)
-            self.assertEqual(audit_log.read_text(encoding="utf-8"), f"--root {repo.as_posix()}")
+            self.assertEqual(audit_log.read_text(encoding="utf-8"), f"--root {repo.as_posix()} --pre-push")
             self.assertIn(ref_line.strip(), lfs_log.read_text(encoding="utf-8"))
 
     def test_antigravity_hook_and_agents_guideline_contracts(self):
@@ -369,7 +372,7 @@ class CIStaticAuditsTests(unittest.TestCase):
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 self.assertEqual(json.loads(completed.stdout), {"argv": ["--ok"], "probe": "stdin-intact"})
 
-    def test_runner_builds_all_six_ci_audit_commands(self):
+    def test_runner_builds_all_eight_ci_audit_commands(self):
         commands = RUNNER.build_audit_commands(ROOT, "cmake", sys.executable)
         names = [name for name, _ in commands]
         self.assertEqual(
@@ -381,6 +384,207 @@ class CIStaticAuditsTests(unittest.TestCase):
                 "MetallicShaderModuleOwnershipAudit",
                 "MetallicRepositoryConventionsAudit",
                 "MetallicSceneStreamingBoundaryAudit",
+                "MetallicPipelineInventoryAudit",
+                "MetallicUnityBuildCollisionAudit",
+            ],
+        )
+
+    def test_pipeline_inventory_audit_catches_drift_dangling_edges_and_missing_refs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "tests/rhi").mkdir(parents=True, exist_ok=True)
+            (root / "Pipelines/Samples").mkdir(parents=True, exist_ok=True)
+            (root / "Source/Runtime/Render").mkdir(parents=True, exist_ok=True)
+
+            final_blit_cpp = root / "tests/rhi/FinalBlitTests.cpp"
+            final_blit_cpp.write_text(
+                'const std::unordered_map<std::string, ExpectedPresentation> expectedSources{\n'
+                '    {"demo.metallic_graph.json", "FogComposite.color"},\n'
+                '};\n',
+                encoding="utf-8",
+            )
+            valid_graph = {
+                "nodes": [
+                    {"id": 1, "name": "Deferred", "type": "VisibilityBufferDeferredPass", "properties": {"outputLinear": True}},
+                    {"id": 2, "name": "FogComposite", "type": "VolumetricFogCompositePass", "properties": {}},
+                    {"id": 3, "name": "AutoExposure", "type": "AutoExposurePass", "properties": {}},
+                    {"id": 4, "name": "ColorGrading", "type": "ColorGradingLUTPass", "properties": {"toneCurve": "aces2"}},
+                    {"id": 5, "name": "FinalBlit", "type": "FinalBlitPass", "properties": {}},
+                ],
+                "edges": [
+                    {"id": 1, "src": "Deferred.color", "dst": "FogComposite.sceneColor"},
+                    {"id": 2, "src": "FogComposite.color", "dst": "AutoExposure.source"},
+                    {"id": 3, "src": "AutoExposure.color", "dst": "FinalBlit.source"},
+                    {"id": 4, "src": "ColorGrading.lut", "dst": "FinalBlit.lut"},
+                ],
+                "outputs": [],
+            }
+            graph_path = root / "Pipelines/Samples/demo.metallic_graph.json"
+            graph_path.write_text(json.dumps(valid_graph), encoding="utf-8")
+            sample_cpp = root / "Source/Runtime/Render/SampleRef.cpp"
+            sample_cpp.write_text('const char* p = "Pipelines/Samples/demo.metallic_graph.json";\n', encoding="utf-8")
+            self.assertEqual(RUNNER.lint_files(root, [graph_path, sample_cpp]), [])
+
+            # Mutate graph to insert DLSSSR before AutoExposure without updating FinalBlitTests.cpp
+            # and add a dangling edge + missing Source/ reference.
+            drifted_graph = json.loads(graph_path.read_text(encoding="utf-8"))
+            drifted_graph["nodes"].append({"id": 6, "name": "DLSSSR", "type": "StreamlineDLSSSRPass", "properties": {}})
+            drifted_graph["edges"][1] = {"id": 2, "src": "FogComposite.color", "dst": "DLSSSR.inputColor"}
+            drifted_graph["edges"].append({"id": 5, "src": "DLSSSR.color", "dst": "AutoExposure.source"})
+            drifted_graph["edges"].append({"id": 6, "src": "GhostNode.out", "dst": "FogComposite.extra"})
+            graph_path.write_text(json.dumps(drifted_graph), encoding="utf-8")
+            sample_cpp.write_text('const char* p = "Pipelines/Samples/missing_graph.metallic_graph.json";\n', encoding="utf-8")
+
+            errors = RUNNER.lint_files(root, [graph_path, sample_cpp])
+            joined = "\n".join(errors)
+            self.assertIn("AutoExposure.source must have exactly the expected source", joined)
+            self.assertIn("dangling edge src 'GhostNode.out'", joined)
+            self.assertIn("missing_graph.metallic_graph.json", joined)
+
+            # Antigravity PostToolUse hook must intercept the drifted pipeline edit immediately.
+            hook_payload = json.dumps({
+                "hookEventName": "PostToolUse",
+                "toolCall": {"name": "edit_file", "args": {"Path": str(graph_path)}},
+            })
+            stdout = io.StringIO()
+            with mock.patch.object(sys, "stdout", stdout):
+                rc = RUNNER.run_hook_stdin(root, hook_format="auto", stdin_text=hook_payload)
+            self.assertEqual(rc, 0)
+            parsed = json.loads(stdout.getvalue())
+            self.assertIn("overwriteResult", parsed)
+            self.assertIn("AutoExposure.source", parsed["overwriteResult"])
+
+    def test_unity_build_collision_audit_catches_collisions_and_allows_overloads_and_skips(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "CMakeLists.txt").write_text("set(METALLIC_UNITY_BATCH_SIZE 2 CACHE STRING \"\")\n", encoding="utf-8")
+            (root / "Source").mkdir(parents=True, exist_ok=True)
+            (root / "Source/CMakeLists.txt").write_text(
+                "add_library(MetallicRuntimeRender STATIC\n"
+                "    AlphaResources.cpp\n"
+                "    BetaResources.cpp\n"
+                "    GammaResources.cpp\n"
+                "    SkippedResources.cpp\n"
+                ")\n"
+                "set_source_files_properties(SkippedResources.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)\n"
+                "metallic_enable_unity_build(MetallicRuntimeRender)\n",
+                encoding="utf-8",
+            )
+            alpha = root / "Source/AlphaResources.cpp"
+            beta = root / "Source/BetaResources.cpp"
+            gamma = root / "Source/GammaResources.cpp"
+            skipped = root / "Source/SkippedResources.cpp"
+
+            # Valid: distinct inner namespaces, valid C++ overload, macro continuations, and skipped TU.
+            alpha.write_text(
+                "namespace metallic::render {\n"
+                "namespace {\n"
+                "#define CHECK_IT(x) \\\n"
+                "    const int localMacroVar = (x);\n"
+                "namespace alpha_detail {\n"
+                "constexpr float kMaxHalf = 65504.0f;\n"
+                "}\n"
+                "void helper(int x) { (void)x; }\n"
+                "} // namespace\n"
+                "} // namespace metallic::render\n",
+                encoding="utf-8",
+            )
+            beta.write_text(
+                "namespace metallic::render {\n"
+                "namespace {\n"
+                "#define CHECK_IT(x) \\\n"
+                "    const int localMacroVar = (x);\n"
+                "namespace beta_detail {\n"
+                "constexpr float kMaxHalf = 65504.0f;\n"
+                "}\n"
+                "void helper(float x) { (void)x; }\n"
+                "} // namespace\n"
+                "} // namespace metallic::render\n",
+                encoding="utf-8",
+            )
+            gamma.write_text(
+                "namespace metallic::render {\n"
+                "namespace {\n"
+                "constexpr int kOnlyGamma = 1;\n"
+                "} // namespace\n"
+                "} // namespace metallic::render\n",
+                encoding="utf-8",
+            )
+            skipped.write_text(
+                "namespace metallic::render {\n"
+                "namespace {\n"
+                "void helper(int x) { (void)x; }\n"
+                "} // namespace\n"
+                "} // namespace metallic::render\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(RUNNER.lint_files(root, [alpha, beta, gamma, skipped]), [])
+
+            # Introduce same-batch collision (Alpha vs Beta) AND cross-batch Source/ collision (Alpha vs Gamma).
+            alpha.write_text(
+                "namespace metallic::render {\n"
+                "namespace {\n"
+                "constexpr float kMaxHalf = 65504.0f;\n"
+                "size_t alignUp(size_t v, size_t a) { return v + a; }\n"
+                "} // namespace\n"
+                "} // namespace metallic::render\n",
+                encoding="utf-8",
+            )
+            beta.write_text(
+                "namespace metallic::render {\n"
+                "namespace {\n"
+                "constexpr float kMaxHalf = 65504.0f;\n"
+                "} // namespace\n"
+                "} // namespace metallic::render\n",
+                encoding="utf-8",
+            )
+            gamma.write_text(
+                "namespace metallic::render {\n"
+                "namespace {\n"
+                "size_t alignUp(size_t value, size_t alignment) { return value + alignment; }\n"
+                "} // namespace\n"
+                "} // namespace metallic::render\n",
+                encoding="utf-8",
+            )
+
+            errors = RUNNER.lint_files(root, [beta, gamma])
+            joined = "\n".join(errors)
+            self.assertIn("Unity Build collision in MetallicRuntimeRender (unity_0)", joined)
+            self.assertIn("kMaxHalf", joined)
+            self.assertIn("cross-batch Unity Build collision risk in MetallicRuntimeRender", joined)
+            self.assertIn("alignUp(size_t,size_t)", joined)
+
+            # Antigravity PostToolUse hook must intercept a newly introduced Unity collision immediately.
+            hook_payload = json.dumps({
+                "hookEventName": "PostToolUse",
+                "toolCall": {"name": "edit_file", "args": {"Path": str(beta)}},
+            })
+            stdout = io.StringIO()
+            with mock.patch.object(sys, "stdout", stdout):
+                rc = RUNNER.run_hook_stdin(root, hook_format="auto", stdin_text=hook_payload)
+            self.assertEqual(rc, 0)
+            parsed = json.loads(stdout.getvalue())
+            self.assertIn("overwriteResult", parsed)
+            self.assertIn("kMaxHalf", parsed["overwriteResult"])
+
+    def test_select_push_contract_tests_routes_by_changed_paths(self):
+        self.assertEqual(RUNNER.select_push_contract_tests(ROOT, ["Source/Runtime/Render/Foo.cpp"], sys.executable), [])
+
+        wf = [name for name, _ in RUNNER.select_push_contract_tests(ROOT, [".github/workflows/CPU.yml"], sys.executable)]
+        self.assertEqual(wf, ["MetallicCPUWorkflowTests", "MetallicCIPresetTests"])
+
+        gem = [name for name, _ in RUNNER.select_push_contract_tests(
+            ROOT, ["Asset/Characters/Gemini/Toon/GeminiToonOptimized_Hair.glb"], sys.executable)]
+        self.assertEqual(gem, ["MetallicGeminiCharacterTests"])
+
+        aud = [name for name, _ in RUNNER.select_push_contract_tests(ROOT, ["Tools/CheckPipelineInventory.py"], sys.executable)]
+        self.assertEqual(
+            aud,
+            [
+                "MetallicFinalBlitPipelineInventoryTests",
+                "MetallicCIStaticAuditsTests",
+                "MetallicRepositoryConventionsTests",
+                "MetallicShaderModuleOwnershipTests",
             ],
         )
 

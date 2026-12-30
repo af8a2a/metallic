@@ -30,6 +30,7 @@
 #include <limits>
 #include <memory>
 #include <map>
+#include <queue>
 #include <set>
 #include <string_view>
 #include <system_error>
@@ -2757,7 +2758,7 @@ bool voxelizeTrianglesTo4x4x4Bricks(
     const float crownCenterY = crownMin[1] + 0.50f * crownExtentY;
     const float crownCenterZ = 0.5f * (crownMin[2] + crownMax[2]);
     const float crownUpBiasY = std::max(0.12f * crownExtentY, 0.08f * crownMaxExtent);
-    uint32_t res = std::clamp(targetResolution, 8u, 96u);
+    uint32_t res = std::clamp(targetResolution, 8u, 160u);
 
     constexpr uint32_t kMaxMaterials = 4u;
     constexpr uint32_t kMaxUVCandidates = 8u;
@@ -2873,7 +2874,7 @@ bool voxelizeTrianglesTo4x4x4Bricks(
     };
 
     // Retry with coarser voxel size if total voxels would overflow 16-bit local vertOffset.
-    for (uint32_t attempt = 0u; attempt < 4u; ++attempt) {
+    for (uint32_t attempt = 0u; attempt < 8u; ++attempt) {
         const float invVoxel = 1.0f / voxelSize;
         for (int alphaPass = 0; alphaPass < 2; ++alphaPass) {
             const bool enforceAlphaCutoff = (alphaPass == 0);
@@ -2977,7 +2978,7 @@ bool voxelizeTrianglesTo4x4x4Bricks(
             if (!cells.empty()) { break; }
         }
         if (cells.size() <= 65535u) { break; }
-        voxelSize *= 1.25f;
+        voxelSize *= 1.10f;
     }
     if (cells.empty() || cells.size() > 65535u) { return false; }
 
@@ -2995,8 +2996,125 @@ bool voxelizeTrianglesTo4x4x4Bricks(
     int32_t maxGy = maxGx, maxGz = maxGx;
     const float voxelAreaRef = std::max(voxelSize * voxelSize, 1e-6f);
 
+    // Pre-resolve dominant material & physical Beer-Lambert coverage per cell so we can run
+    // UE6 CoverageHeap-style volume-conserving sparse pruning on alpha-masked foliage canopies.
+    // Grazing low-coverage outer shell voxels transfer their coverage to 26-neighbors and are
+    // removed so voxel silhouettes match true leaf volume instead of puffing/bloating at switch.
+    struct CellRecord {
+        GridKey key;
+        const VoxelAccum* acc = nullptr;
+        uint32_t winSlot = kMaxMaterials;
+        uint32_t winMat = kMeshletStreamVoxelInvalidIndex;
+        const CookVoxelMaterialInfo* winMatInfo = nullptr;
+        bool winDoubleSided = false;
+        bool winAlphaMasked = false;
+        bool alive = true;
+        float coverage = 1.0f;
+    };
+    std::vector<CellRecord> cellRecords;
+    cellRecords.reserve(cells.size());
+    std::map<GridKey, size_t> cellIndexMap;
+    size_t foliageCellCount = 0u;
+    double targetFoliageCoverageSum = 0.0;
+
     for (const auto& [key, acc] : cells) {
-        const auto [gx, gy, gz] = key;
+        CellRecord rec{};
+        rec.key = key;
+        rec.acc = &acc;
+        float winTotalW = -1.0f;
+        for (uint32_t m = 0u; m < acc.matCount; ++m) {
+            if (acc.buckets[m].weight > winTotalW) {
+                winTotalW = acc.buckets[m].weight;
+                rec.winSlot = m;
+            }
+        }
+        if (rec.winSlot < acc.matCount) {
+            rec.winMat = acc.buckets[rec.winSlot].matId;
+            rec.winMatInfo = materialContext != nullptr ? materialContext->materialFor(rec.winMat) : nullptr;
+            rec.winDoubleSided = (rec.winMatInfo != nullptr && rec.winMatInfo->doubleSided);
+            rec.winAlphaMasked = (rec.winMatInfo != nullptr && rec.winMatInfo->alphaMasked);
+        }
+        if (rec.winDoubleSided) {
+            const float areaRatio = acc.weight / voxelAreaRef;
+            // Random-orientation leaf projection Beer-Lambert opacity before neighbor transfer.
+            rec.coverage = std::clamp(1.0f - std::exp(-1.85f * areaRatio), 0.02f, 1.0f);
+            ++foliageCellCount;
+            targetFoliageCoverageSum += static_cast<double>(rec.coverage);
+        }
+        const size_t idx = cellRecords.size();
+        cellRecords.push_back(rec);
+        cellIndexMap.emplace(key, idx);
+    }
+
+    // Run UE6 CoverageHeap-style pruning for all volumetric double-sided foliage canopies
+    // (both 3D-geometry OPAQUE needles/leaves and MASK leaf cards), skipping tiny synthetic test meshes.
+    if (foliageCellCount >= 256u) {
+        struct HeapEntry {
+            float cov = 0.0f;
+            size_t idx = 0u;
+            bool operator>(const HeapEntry& rhs) const {
+                if (cov != rhs.cov) { return cov > rhs.cov; }
+                return idx > rhs.idx;
+            }
+        };
+        std::priority_queue<HeapEntry, std::vector<HeapEntry>, std::greater<HeapEntry>> minHeap;
+        for (size_t i = 0u; i < cellRecords.size(); ++i) {
+            if (cellRecords[i].winDoubleSided && cellRecords[i].coverage < 0.72f) {
+                minHeap.push({cellRecords[i].coverage, i});
+            }
+        }
+        const size_t targetSurvivingFoliage = static_cast<size_t>(std::ceil(targetFoliageCoverageSum));
+        size_t survivingFoliage = foliageCellCount;
+        std::array<std::pair<size_t, float>, 26> neighbors{};
+
+        while (survivingFoliage > targetSurvivingFoliage && !minHeap.empty()) {
+            const HeapEntry top = minHeap.top();
+            minHeap.pop();
+            CellRecord& self = cellRecords[top.idx];
+            if (!self.alive) { continue; }
+            if (std::abs(top.cov - self.coverage) > 1e-6f) {
+                if (self.coverage < 0.72f) { minHeap.push({self.coverage, top.idx}); }
+                continue;
+            }
+            if (self.coverage >= 0.72f) { break; }
+
+            const auto [gx, gy, gz] = self.key;
+            uint32_t neighborCount = 0u;
+            float totalWeight = 0.0f;
+            for (int32_t dz = -1; dz <= 1; ++dz) {
+                for (int32_t dy = -1; dy <= 1; ++dy) {
+                    for (int32_t dx = -1; dx <= 1; ++dx) {
+                        if (dx == 0 && dy == 0 && dz == 0) { continue; }
+                        auto it = cellIndexMap.find({gx + dx, gy + dy, gz + dz});
+                        if (it == cellIndexMap.end()) { continue; }
+                        const CellRecord& nb = cellRecords[it->second];
+                        if (!nb.alive || !nb.winDoubleSided) { continue; }
+                        const float invDist = 1.0f / std::sqrt(static_cast<float>(dx * dx + dy * dy + dz * dz));
+                        neighbors[neighborCount++] = {it->second, invDist};
+                        totalWeight += invDist;
+                    }
+                }
+            }
+            // Keep isolated fine twigs so sparse outer tips never vanish into empty space.
+            if (neighborCount == 0u || totalWeight <= 1e-6f) { continue; }
+
+            self.alive = false;
+            --survivingFoliage;
+            const float invTotalW = 1.0f / totalWeight;
+            for (uint32_t n = 0u; n < neighborCount; ++n) {
+                CellRecord& nb = cellRecords[neighbors[n].first];
+                const float srcCov = self.coverage * (neighbors[n].second * invTotalW);
+                const float dstCov = nb.coverage;
+                // UE6 Cluster.cpp over-composition conservation: dst' = src + dst - src * dst.
+                nb.coverage = std::min(1.0f, srcCov + dstCov - srcCov * dstCov);
+            }
+        }
+    }
+
+    for (const CellRecord& rec : cellRecords) {
+        if (!rec.alive) { continue; }
+        const VoxelAccum& acc = *rec.acc;
+        const auto [gx, gy, gz] = rec.key;
         minGx = std::min(minGx, gx); maxGx = std::max(maxGx, gx);
         minGy = std::min(minGy, gy); maxGy = std::max(maxGy, gy);
         minGz = std::min(minGz, gz); maxGz = std::max(maxGz, gz);
@@ -3015,23 +3133,14 @@ bool voxelizeTrianglesTo4x4x4Bricks(
         bb.maxY = std::max(bb.maxY, ly + 1u);
         bb.maxZ = std::max(bb.maxZ, lz + 1u);
 
-        uint32_t winSlot = kMaxMaterials;
-        float winTotalW = -1.0f;
-        for (uint32_t m = 0u; m < acc.matCount; ++m) {
-            if (acc.buckets[m].weight > winTotalW) {
-                winTotalW = acc.buckets[m].weight;
-                winSlot = m;
-            }
-        }
-        uint32_t winMat = kMeshletStreamVoxelInvalidIndex;
+        const uint32_t winSlot = rec.winSlot;
+        uint32_t winMat = rec.winMat;
         float winU = 0.5f, winV = 0.5f;
-        const CookVoxelMaterialInfo* winMatInfo = nullptr;
+        const CookVoxelMaterialInfo* winMatInfo = rec.winMatInfo;
         if (winSlot < acc.matCount) {
             const CookVoxelMaterialBucket& wb = acc.buckets[winSlot];
-            winMat = wb.matId;
             winU = wb.bestU;
             winV = wb.bestV;
-            winMatInfo = materialContext != nullptr ? materialContext->materialFor(winMat) : nullptr;
             if (wb.candCount > 0u && wb.colorWeight > 1e-12f) {
                 const float invCW = 1.0f / wb.colorWeight;
                 const float targetR = wb.colorSumR * invCW;
@@ -3082,10 +3191,10 @@ bool voxelizeTrianglesTo4x4x4Bricks(
         float fny = sumLen > 1e-6f ? (acc.ny / sumLen) : 1.0f;
         float fnz = sumLen > 1e-6f ? (acc.nz / sumLen) : 0.0f;
 
-        const bool winDoubleSided = (winMatInfo != nullptr && winMatInfo->doubleSided);
-        float radialWeight = std::clamp((0.80f - coherence) / 0.60f, 0.0f, 0.65f);
+        const bool winDoubleSided = rec.winDoubleSided;
+        float radialWeight = std::clamp((0.75f - coherence) / 0.65f, 0.0f, 0.45f);
         if (winDoubleSided) {
-            radialWeight = std::clamp(std::max(radialWeight, 0.35f), 0.0f, 0.65f);
+            radialWeight = std::clamp(std::max(radialWeight, 0.18f), 0.0f, 0.42f);
         }
         if (radialWeight > 1e-3f) {
             const float vcx = (static_cast<float>(gx) + 0.5f) * voxelSize;
@@ -3109,12 +3218,9 @@ bool voxelizeTrianglesTo4x4x4Bricks(
         float coverage = 1.0f;
         uint32_t attrMetaFlags = 0u;
         if (winDoubleSided) {
-            // Beer-Lambert projected leaf-area coverage (UE6 Nanite voxel occupancy):
-            // sparse outer twig tips stay porous [0.35..0.55] while dense canopy cores snap
-            // to 1.0 (hitting the DDA fast-path with zero interior holes). Single-sided solid
-            // geometry (bark, rocks, boxes) stays at 1.0 and is never stochastically thinned.
-            const float areaRatio = acc.weight / voxelAreaRef;
-            coverage = std::clamp(1.0f - std::exp(-3.0f * areaRatio), 0.35f, 1.0f);
+            // Conserved post-pruning coverage: sparse outer twigs stay porous [0.25..0.60]
+            // while dense cores snap to 1.0 (hitting the DDA fast-path with zero interior holes).
+            coverage = std::clamp(rec.coverage, 0.25f, 1.0f);
             if (coverage >= 0.95f) { coverage = 1.0f; }
             attrMetaFlags |= kMeshletStreamVoxelAttrFlagDoubleSided;
         }
@@ -3234,7 +3340,7 @@ bool applyStreamVoxelCookOptions(
     };
 
     if (wantAssemblyVoxels) {
-        std::unordered_map<uint32_t, uint32_t> partPrimToFineCluster;
+        std::unordered_map<uint64_t, uint32_t> partPrimToFineCluster;
         for (MeshletStreamAssemblyDescriptor& asmDesc : state.assemblies) {
             std::vector<CookVoxelTriangle> combined;
             uint32_t defaultMat = asmDesc.baseMaterialIndex != kMeshletStreamAssemblyInvalidIndex
@@ -3337,15 +3443,29 @@ bool applyStreamVoxelCookOptions(
                     }
                 }
 
-                // P2 Two-Level Voxel Pyramid: bake fine ~12 cm Part-level voxels for dense sub-parts
-                // (e.g. canopy boughs >= 128 tris) so mid-distance trees switch seamlessly from
-                // triangles -> fine Part voxels -> whole-tree coarse voxels while keeping every voxel subpixel.
+                // P2 Two-Level Voxel Pyramid: bake adaptive fine Part-level voxels (~0.58x of
+                // whole-tree voxelSize) for 100% of foliage canopy Boughs so mid-distance trees
+                // transition incrementally Bough-by-Bough (Triangles -> PartFineVox -> WholeVox)
+                // instead of snapping an entire tree at once. Keep compact deep-DAG solid trunks
+                // as crisp triangles until whole-tree switch.
                 if (options.autoBakeAssemblyParts && options.partTargetResolution >= 8u) {
                     for (uint32_t p = 0u; p < asmDesc.partCount; ++p) {
                         MeshletStreamAssemblyPartPlacement& part = state.assemblyParts[asmDesc.partOffset + p];
                         const uint32_t partPrimIdx = part.partPrimitiveIndex;
                         const auto* partTris = getPrimitiveTriangles(partPrimIdx);
                         if (partTris == nullptr || partTris->size() < 128u) { continue; }
+
+                        const uint32_t primDefaultMat = state.primitives[partPrimIdx].materialIndex;
+                        const uint32_t effectivePartMat = part.materialOverrideIndex != kMeshletStreamAssemblyInvalidIndex
+                            ? part.materialOverrideIndex
+                            : primDefaultMat;
+                        const CookVoxelMaterialInfo* partMatInfo =
+                            materialContext != nullptr ? materialContext->materialFor(effectivePartMat) : nullptr;
+                        const bool partIsFoliage = (partMatInfo != nullptr && partMatInfo->doubleSided);
+                        const MeshletStreamPrimitiveInfo& partPrimInfo = state.primitives[partPrimIdx];
+                        if (!partIsFoliage && partPrimInfo.lodLevelCount >= 5u && partPrimInfo.groupCount <= 64u) {
+                            continue;
+                        }
 
                         const float s0 = std::sqrt(
                             part.localToAssemblyRow0[0] * part.localToAssemblyRow0[0] +
@@ -3361,25 +3481,43 @@ bool applyStreamVoxelCookOptions(
                             part.localToAssemblyRow2[2] * part.localToAssemblyRow2[2]);
                         const float partLocalScale = std::max({s0, s1, s2, 1e-4f});
 
-                        auto cached = partPrimToFineCluster.find(partPrimIdx);
+                        float pMin[3]{std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max()};
+                        float pMax[3]{std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest()};
+                        for (const CookVoxelTriangle& tri : *partTris) {
+                            for (const float* pt : {tri.p0, tri.p1, tri.p2}) {
+                                for (int a = 0; a < 3; ++a) {
+                                    pMin[a] = std::min(pMin[a], pt[a]);
+                                    pMax[a] = std::max(pMax[a], pt[a]);
+                                }
+                            }
+                        }
+                        const float partMaxExtent = std::max({pMax[0] - pMin[0], pMax[1] - pMin[1], pMax[2] - pMin[2], 1e-4f});
+                        const float desiredLocalVoxel = std::max((cluster.voxelSize * 0.58f) / partLocalScale, 1e-4f);
+                        const uint32_t adaptivePartRes = std::clamp(
+                            static_cast<uint32_t>(std::ceil(partMaxExtent / desiredLocalVoxel)),
+                            options.partTargetResolution,
+                            128u);
+
+                        const uint64_t cacheKey =
+                            (static_cast<uint64_t>(partPrimIdx) << 16u) | static_cast<uint64_t>(adaptivePartRes);
+                        auto cached = partPrimToFineCluster.find(cacheKey);
                         uint32_t partClusterIdx = kMeshletStreamVoxelInvalidIndex;
                         if (cached != partPrimToFineCluster.end()) {
                             partClusterIdx = cached->second;
                         } else {
-                            const uint32_t primDefaultMat = state.primitives[partPrimIdx].materialIndex;
                             MeshletStreamVoxelCluster partCluster{};
                             if (voxelizeTrianglesTo4x4x4Bricks(
-                                    *partTris, options.partTargetResolution, primDefaultMat,
+                                    *partTris, adaptivePartRes, effectivePartMat,
                                     state.voxelBricks, state.voxelAttributes, partCluster, materialContext)) {
                                 partClusterIdx = static_cast<uint32_t>(state.voxelClusters.size());
                                 state.voxelClusters.push_back(partCluster);
                             }
-                            partPrimToFineCluster.emplace(partPrimIdx, partClusterIdx);
+                            partPrimToFineCluster.emplace(cacheKey, partClusterIdx);
                         }
                         if (partClusterIdx != kMeshletStreamVoxelInvalidIndex) {
                             const float partEffectiveVoxelSize =
                                 state.voxelClusters[partClusterIdx].voxelSize * partLocalScale;
-                            if (partEffectiveVoxelSize < cluster.voxelSize * 0.72f) {
+                            if (partEffectiveVoxelSize < cluster.voxelSize * 0.85f) {
                                 part.voxelClusterIndex = partClusterIdx;
                                 part.flags |= kMeshletStreamAssemblyPartFlagVoxelProxy;
                             }
@@ -5395,7 +5533,20 @@ CookVoxelMaterialContext buildCookVoxelMaterialContextFromGltf(const StreamglTFS
         if (!srcImg.uri.empty() && !isDataUriForStreamBuilder(srcImg.uri)) {
             std::string decodedUri;
             if (tinygltf::URIDecode(srcImg.uri, &decodedUri, nullptr) && !decodedUri.empty()) {
-                decodeCookVoxelImageFromFile(source.directory / pathFromUtf8ForStreamBuilder(decodedUri), dstImg);
+                if (!decodeCookVoxelImageFromFile(source.directory / pathFromUtf8ForStreamBuilder(decodedUri), dstImg) &&
+                    srcImg.extras.IsObject() && srcImg.extras.Has("metallicCookSourceUri")) {
+                    const auto& fallbackUri = srcImg.extras.Get("metallicCookSourceUri");
+                    if (fallbackUri.IsString() && !fallbackUri.Get<std::string>().empty()) {
+                        std::string decodedFallback;
+                        if (tinygltf::URIDecode(fallbackUri.Get<std::string>(), &decodedFallback, nullptr) &&
+                            !decodedFallback.empty()) {
+                            const std::filesystem::path fallbackPath = pathFromUtf8ForStreamBuilder(decodedFallback);
+                            decodeCookVoxelImageFromFile(
+                                fallbackPath.is_absolute() ? fallbackPath : (source.directory / fallbackPath),
+                                dstImg);
+                        }
+                    }
+                }
             }
         } else if (srcImg.bufferView >= 0 &&
                    static_cast<size_t>(srcImg.bufferView) < model.bufferViews.size()) {

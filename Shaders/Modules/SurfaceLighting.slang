@@ -2,6 +2,7 @@
 module SurfaceLighting;
 
 import MaterialProgram;
+import LightingCore;
 
 namespace Metallic.Lighting
 {
@@ -68,10 +69,17 @@ public float3 integrateDirectLighting<TPrepared : IPreparedSurfaceClosure, TLigh
             continue;
         }
         if (light.inverseSourcePdf <= 0.0) { continue; }
-        float3 weight = max(prepared.evalProjected(light.direction), float3(0));
+        float3 inShadow;
+        float3 weight = max(prepared.evalDirectProjected(light.direction,
+            light.source == celestialSourceIdentity(0u), inShadow), float3(0));
         float3 contribution = weight * light.illuminance;
         if (max(contribution.x, max(contribution.y, contribution.z)) <= 0.0) { continue; }
-        radiance += throughput * weight * light.illuminance * lights.visibility(light) * light.inverseSourcePdf;
+        float3 visibility = lights.visibility(light);
+        if (any(inShadow > 0.0)) {
+            weight = lerp(inShadow, weight, smoothstep(0.18, 0.82, visibility));
+            visibility = float3(1.0);
+        }
+        radiance += throughput * weight * light.illuminance * visibility * light.inverseSourcePdf;
     }
     return radiance;
 }

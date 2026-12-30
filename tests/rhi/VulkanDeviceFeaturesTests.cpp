@@ -1,4 +1,5 @@
 #include "Runtime/Render/GAPI/Vulkan/VulkanDeviceFeatures.h"
+#include "Runtime/Render/GAPI/Vulkan/VulkanDiagnosticCheckpoints.h"
 
 #include <gtest/gtest.h>
 #include <set>
@@ -612,6 +613,61 @@ TEST_F(DeviceFeatures, StreamlineOwnsItsPipelineAndNativeImportExtensions)
 #endif
 
 #if defined(VK_NV_device_diagnostic_checkpoints) && defined(VK_NV_device_diagnostics_config)
+TEST(AftermathDiagnostics, InjectedDevicesUseExplicitCheckpointsUnlessForced)
+{
+    using Mode = AftermathCheckpoints;
+    EXPECT_EQ(selectAftermathCheckpoints(false, true, "1"), Mode::Disabled);
+    EXPECT_EQ(selectAftermathCheckpoints(true, false, nullptr), Mode::Automatic);
+    EXPECT_EQ(selectAftermathCheckpoints(true, false, "0"), Mode::Disabled);
+    EXPECT_EQ(selectAftermathCheckpoints(true, true, nullptr), Mode::Explicit);
+    EXPECT_EQ(selectAftermathCheckpoints(true, true, "0"), Mode::Explicit);
+    EXPECT_EQ(selectAftermathCheckpoints(true, true, "invalid"), Mode::Explicit);
+    EXPECT_EQ(selectAftermathCheckpoints(true, true, "1"), Mode::Automatic);
+}
+
+TEST(AftermathDiagnostics, ResolvesOwnedCheckpointsWithoutAliasingReusedSlots)
+{
+    DiagnosticCheckpointHistory<2> history;
+    std::string label = "Build TLAS";
+    const auto* first = history.record(2, label.c_str());
+    label.assign("other pass");
+    const auto* second = history.record(0, label.c_str());
+    std::string text;
+    const auto copy = [&](const char* data, uint32_t size) {
+        ASSERT_GT(size, 0u);
+        EXPECT_EQ(data[size - 1], '\0');
+        text.assign(data, size - 1);
+    };
+    history.resolve(first, 0, copy);
+    EXPECT_EQ(text, "Metallic #1 [family 2] Build TLAS");
+    const auto* third = history.record(2, "Build cluster BLAS");
+    text.clear();
+    history.resolve(first, 0, copy);
+    history.resolve(nullptr, 0, copy);
+    history.resolve(&history, 0, copy);
+    history.resolve(second, 4, copy);
+    EXPECT_TRUE(text.empty());
+    history.resolve(second, 0, copy);
+    EXPECT_EQ(text, "Metallic #2 [family 0] other pass");
+    history.resolve(third, 0, copy);
+    EXPECT_EQ(text, "Metallic #3 [family 2] Build cluster BLAS");
+}
+
+TEST(AftermathDiagnostics, TruncatesLongLabelsAtUtf8Boundaries)
+{
+    DiagnosticCheckpointHistory<1> history;
+    const std::string prefix = "Metallic #1 [family 0] ";
+    const std::string label = std::string(187 - prefix.size(), 'X') + "\xe5\x85\x89 long label";
+    const auto* token = history.record(0, label.c_str());
+    std::string text;
+    history.resolve(token, 0, [&](const char* data, uint32_t size) {
+        text.assign(data, size - 1);
+        // The SDK callback may re-enter the tracker while copying the payload.
+        history.record(2, "Copy buffer");
+    });
+    EXPECT_EQ(text, prefix + std::string(187 - prefix.size(), 'X') + "...");
+}
+
 TEST_F(DeviceFeatures, AftermathRequiresInitializationAndBothExtensions)
 {
     desc.enableAftermath = true;

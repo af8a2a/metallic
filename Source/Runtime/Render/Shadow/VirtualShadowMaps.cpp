@@ -276,7 +276,7 @@ bool compatibleSettings(const VirtualShadowMapSettings& a, const VirtualShadowMa
         a.shadowBias == b.shadowBias && a.enabled == b.enabled &&
         a.clusterHybridRaster == b.clusterHybridRaster && a.twoPassHZB == b.twoPassHZB &&
         a.hierarchyHZB == b.hierarchyHZB && a.packedHardwareClip == b.packedHardwareClip &&
-        a.streamCandidateCache == b.streamCandidateCache;
+        a.streamCandidateCache == b.streamCandidateCache && a.minInstanceTexels == b.minInstanceTexels;
 }
 
 void setGridJobs(VirtualShadowMapProjectionGrid& grid, uint32_t slot, uint32_t first, uint32_t count)

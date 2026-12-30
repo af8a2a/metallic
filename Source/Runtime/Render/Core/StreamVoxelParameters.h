@@ -14,6 +14,7 @@ struct StreamVoxelBindingView {
     Buffer* clusters = nullptr;    // StructuredBuffer<StreamVoxelCluster>
     Buffer* bricks = nullptr;      // StructuredBuffer<StreamVoxelBrick> (20 B/brick)
     Buffer* attributes = nullptr;  // StructuredBuffer<StreamVoxelAttribute> (16 B/occupied voxel)
+    Buffer* coverage = nullptr;    // Optional StructuredBuffer<uint32_t> packed u8 coverage (4 voxels/uint32, 16x smaller than attributes)
     Buffer* instances = nullptr;   // StructuredBuffer<StreamVoxelInstance> (optional if only Assembly proxies)
     uint32_t clusterCount = 0u;
     uint32_t brickCount = 0u;

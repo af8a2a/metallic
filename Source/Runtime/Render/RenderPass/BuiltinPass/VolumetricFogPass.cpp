@@ -194,7 +194,7 @@ RenderPassReflection VolumetricFogPass::reflect(const RenderGraphCompileContext&
     output("scattering", Format::RGBA16Sfloat, true, true);
     output("integrated", Format::RGBA16Sfloat, true, false);
     reflection.addAccelerationStructureInput("accelerationStructure", "Scene TLAS when directional fog shadows are enabled")
-        .accelerationStructureRead().setOptional();
+        .accelerationStructureRead().setOptional().triangleOnly();
     if (properties().value("rayTracedShadows", false)) {
         output("shadow", Format::R16Sfloat, true, true);
     }
@@ -276,7 +276,8 @@ Result<> VolumetricFogPass::declareResourceRequests(const RenderGraphResourceReq
         observer = {view->current.eye[0], view->current.eye[1], view->current.eye[2]};
     }
     const auto declared = context.subsystem<EnvironmentLightingSubsystem>()->declareEnvironmentRequest(context, builder,
-        {.environment = environment, .observerWorldMetres = observer, .viewId = context.viewKey(), .needCelestial = false}, log);
+        {.environment = environment, .observerWorldMetres = observer, .viewId = context.viewKey(),
+            .needCelestial = false, .observerHysteresisMetres = 100.0}, log);
     return declared ? Result<>{} : makeError(declared.error());
 }
 

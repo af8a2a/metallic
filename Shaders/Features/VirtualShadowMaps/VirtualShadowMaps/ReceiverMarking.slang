@@ -353,9 +353,11 @@ void vsmMarkDirectionalPCFFootprint(float3 position, float3 normal, float3 toLig
     float spreadBase = max(push.pcfRadius, 0.0);
     uint pagesPerLevel = virtualPages * virtualPages;
     uint levelBase = firstLevel * pagesPerLevel;
+    uint minLevel = WaveActiveMin(firstLevel);
 
-    for (uint level = firstLevel; level < push.clipmapCount; ++level) {
+    for (uint level = minLevel; level < push.clipmapCount; ++level) {
         float2 rowW = float2(projections[level].rowX.w, projections[level].rowY.w);
+        if (level < firstLevel) { continue; }
         float2 centerTexel = fma(scaledBase + rowW, float2(halfRes), float2(halfRes));
         float spreadTexels = spreadBase + kGuardTexels;
         float2 lowTexel = centerTexel - spreadTexels;

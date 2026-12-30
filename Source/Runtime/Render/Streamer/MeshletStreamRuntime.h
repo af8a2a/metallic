@@ -528,11 +528,14 @@ struct MeshletStreamShadowGeometryView {
     // Full instance mapping published by syncRuntimeScene, including composed
     // scene rebasing. Valid for this same-frame borrowed view.
     std::span<const uint32_t> runtimeRenderNodeIndices;
+    uint64_t runtimeRenderNodeRevision = 0;
     // Empty in the default mode. Otherwise this is indexed by cooked instance.
     std::span<const uint8_t> publishedRegionInstances;
+    uint64_t publishedRegionRevision = 0;
     // Ordinary refined-page streaming does not change this token.
     uint64_t geometryRevision = 0;
-    // Advances whenever the GPU page table is initialized or patched.
+    // Advances whenever a GPU page table entry referenced by triangle shadow
+    // casters is initialized or patched (ignores voxel-backed assembly pages).
     uint32_t pageTableMutationSerial = 0;
     // Advances whenever instanceBuffer is rewritten (transforms, visibility, materials).
     uint64_t instanceStateRevision = 0;
@@ -814,6 +817,14 @@ struct MeshletStreamFrameDesc {
     bool freezeSourceResidency = false;
     // Measure demand against frozen source mappings while still evaluating cuts.
     bool benchmarkDemandTraversal = false;
+    // Allow quiescent static-cut reuse and smooth moving-frame RT/BLAS hysteresis
+    // skipping. RenderGraph callers enable this; raw direct callers default false
+    // to preserve per-frame GPU traversal and RT LOD history token inspection.
+    bool allowTemporalCutReuse = false;
+    // Emit procedural Nanite Voxel AABB instances into the TLAS. RenderGraph sets
+    // this false when every active downstream TLAS consumer is triangle-only
+    // (e.g. RayTracedShadowPass / VolumetricFogPass), shrinking TLAS build & trace cost.
+    bool includeVoxelRayTracingInTlas = true;
     uint32_t diagnosticBlasResetEpoch = 0;
     uint32_t diagnosticBlasStorageBytes = 0;
     StreamCLASTessellationSettings rtTessellation;
@@ -882,7 +893,8 @@ public:
         std::span<const uint32_t> runtimeRenderNodeIndices,
         std::string& log,
         CPUProfileScope* profile = nullptr,
-        CommandBuffer* commandBuffer = nullptr);
+        CommandBuffer* commandBuffer = nullptr,
+        uint64_t mappingRevision = 0);
     Result<> syncInstanceMeta(
         const scene::Scene& scene,
         std::span<const uint32_t> runtimeRenderNodeIndices,
@@ -899,7 +911,8 @@ public:
     Result<> syncGPUSceneInstanceMapping(
         std::span<const uint32_t> mapping,
         CPUProfileScope* profile = nullptr,
-        CommandBuffer* commandBuffer = nullptr);
+        CommandBuffer* commandBuffer = nullptr,
+        uint64_t mappingRevision = 0);
     // GPUScene publishes this table for shader reads before stream TLAS generation.
     // Pass nullptr when no GPUScene instance buffer is published to clear the binding.
     Result<> bindGPUSceneInstances(Buffer* instances);
@@ -969,6 +982,9 @@ public:
     // Consume after the frame's page publication, including after cmdEndFrame.
     // Does not change the primary view's traversal/cut or issue stream requests.
     Result<> cmdPrepareShadowGeometry(CommandBuffer& commandBuffer);
+    // Restrict shadow-triangle page mutation tracking to the exact pages
+    // referenced by active VSM triangle candidates (excluding unused MASK LODs).
+    void setShadowObservedPageMask(std::shared_ptr<const std::vector<uint8_t>> pageMask);
     struct ShadowPageRequests { uint32_t requestedPages = 0, blockedPages = 0; };
     // Touch selected pages and enqueue missing refinements without borrowing
     // the primary-view cut. Accepted requests are not necessarily resident.
@@ -1141,11 +1157,12 @@ private:
     Result<> uploadImmutableMetadata(CommandBuffer& commandBuffer, uint64_t maxMetadataBytes = UINT64_MAX);
     Result<> prepareImmutableMetadataRead(CommandBuffer& commandBuffer) const;
 
-    void advancePageTableMutationSerial();
+    void advancePageTableMutationSerial(bool mutatesShadowTrianglePage = true);
+    void rebuildShadowTrianglePageMask();
     Result<> initializePageTableIfNeeded(CommandBuffer& commandBuffer);
     Result<> applyPageTablePatches(CommandBuffer& commandBuffer);
     Result<> clearRequestBuffer(CommandBuffer& commandBuffer);
-    PipelineStageBits streamShaderStages() const;
+    PipelineStageBits streamShaderStages(const CommandBuffer& commands) const;
     Result<> dispatchTraversal(CommandBuffer& commandBuffer, uint32_t threadCount, uint32_t traversalPhase,
         SyncScope trailingConsumer = {
             PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization,
@@ -1186,8 +1203,14 @@ private:
     uint64_t sceneTransformRevision_ = 0;
     uint64_t sceneVisibilityRevision_ = 0;
     uint64_t sceneResourceIdentity_ = 0;
+    std::shared_ptr<SubmissionTransaction> instanceUpload_;
     std::vector<uint32_t> runtimeRenderNodeIndices_;
+    uint64_t runtimeRenderNodeRevision_ = 0;
+    uint64_t runtimeRenderNodeMappingRevision_ = 0;
     std::vector<uint32_t> gpuSceneInstanceMapping_;
+    uint64_t gpuSceneMappingRevision_ = 0;
+    const Buffer* boundGpuSceneInstances_ = nullptr;
+    std::weak_ptr<void> boundGpuSceneInstancesAllocation_;
     std::vector<uint32_t> rasterInstanceCandidates_;
     std::unique_ptr<Buffer> pageBuffer_;
     std::unique_ptr<Buffer> activeGroupBuffer_;
@@ -1406,6 +1429,9 @@ private:
     ResourceState tlasInstanceBufferState_ = ResourceState::Undefined;
     std::shared_ptr<bool> pageTableInitialized_ = std::make_shared<bool>(false);
     uint32_t pageTableMutationSerial_ = 1;
+    uint32_t shadowTrianglePageTableMutationSerial_ = 1;
+    std::vector<uint8_t> shadowTrianglePageMask_;
+    std::shared_ptr<const std::vector<uint8_t>> shadowObservedPageMask_;
     uint32_t currentFrameOrderedUploadCount_ = 0;
     bool requestReadbackValid_ = false;
     uint32_t frameIndex_ = 0;
@@ -1426,6 +1452,7 @@ private:
     uint64_t streamAssemblyRevision_ = 0;
     StreamVoxelBindingView streamVoxelView_{};
     uint64_t streamVoxelRevision_ = 0;
+    bool includeVoxelRayTracingInTlas_ = true;
     struct QuiescentCutState {
         struct Signature {
             std::array<float, 4> eye{};
@@ -1453,12 +1480,32 @@ private:
             uint64_t sceneMaterialRevision = 0;
             uint64_t instanceMetaContentRevision = 0;
             uint32_t gpuSceneInstanceHandle = UINT32_MAX;
+            uint32_t includeVoxelRayTracingInTlas = 1;
             bool operator==(const Signature&) const = default;
         };
         bool valid = false;
         uint64_t builtFrame = 0;
         uint32_t stableFrames = 0;
         Signature signature{};
+        // P1-3: RT/BLAS hysteresis cache for smooth zero-change moving frames.
+        bool rtCutValid = false;
+        uint64_t rtCutBuiltFrame = 0;
+        uint32_t rtCutSkippedFrames = 0;
+        Signature rtCutSignature{};
+
+        void invalidateRasterOnly()
+        {
+            valid = false;
+            stableFrames = 0;
+        }
+
+        void invalidate()
+        {
+            valid = false;
+            stableFrames = 0;
+            rtCutValid = false;
+            rtCutSkippedFrames = 0;
+        }
     };
     std::shared_ptr<QuiescentCutState> quiescentCutState_ = std::make_shared<QuiescentCutState>();
     struct AssemblyRayShadowCache {

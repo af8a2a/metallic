@@ -207,6 +207,7 @@ add_library(MetallicRuntimeRender STATIC
     Runtime/Render/RenderPass/BuiltinPass/SceneAccelerationStructurePass.cpp
     Runtime/Render/RenderPass/BuiltinPass/StreamlineDLSSRRPass.cpp
     Runtime/Render/RenderPass/BuiltinPass/DLSSNRPass.cpp
+    Runtime/Render/RenderPass/BuiltinPass/TemporalAAPass.cpp
     Runtime/Render/RenderPass/BuiltinPass/TriangleRasterPass.cpp
     Runtime/Render/Streamer/ScenePathTraceResources.cpp
     Runtime/Render/Material/MaterialRuntime.cpp

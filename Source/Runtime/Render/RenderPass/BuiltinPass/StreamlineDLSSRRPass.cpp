@@ -8,6 +8,7 @@
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPasses.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/LumenLightingHistory.h"
+#include "Runtime/Render/RenderPass/BuiltinPass/TemporalAAPass.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanStreamline.h"
 #include "Runtime/Render/GPUDrivenRaster.h"
@@ -54,6 +55,10 @@ class StreamlineDLSSPass final : public UnsafePass {
 public:
     // SDK work and graph history are ordered by the graph's GPU completion chain.
     bool supportsFrameOverlap() const override { return variant_ == DLSSVariant::SuperResolution; }
+    bool supportsExternalFrameOverlap() const override
+    {
+        return variant_ == DLSSVariant::SuperResolution && !usesTemporalAAFallback(properties(), device_);
+    }
     bool requiresExternalFeatureMemoryReserve(const Device& device) const override
     {
         if (!boolProperty(&properties(), "enabled", true)) { return false; }
@@ -65,6 +70,9 @@ public:
 
     std::optional<RenderGraphExternalDomainContract> externalDomainContract() const override
     {
+        if (device_ != nullptr && usesTemporalAAFallback(properties(), device_)) {
+            return std::nullopt;
+        }
         return RenderGraphExternalDomainContract{
             .domainName = variant_ == DLSSVariant::RayReconstruction ? "render.sdk.dlss-rr" : "render.sdk.dlss-sr",
             .ownership = RenderGraphResourceOwnership::OpaqueSDK,
@@ -115,24 +123,33 @@ public:
             addGuide("normalRoughness", "DLSS-RR packed normal and roughness guide", Format::RGBA16Sfloat);
             addGuide("specularHitDistance", "DLSS-RR specular hit distance guide", Format::R32Sfloat);
         }
+        const bool taaFallback = usesTemporalAAFallback(properties(), context.device);
         auto& motion = reflection.addTextureInput(
             "motionVectors",
             rayReconstruction ? "DLSS-RR motion vector guide" : "DLSS-SR motion vectors")
-            .texture2D(renderWidth, renderHeight)
-            .storageReadWrite();
+            .texture2D(renderWidth, renderHeight);
+        if (taaFallback) {
+            motion.sampledRead();
+        } else {
+            motion.storageReadWrite();
+            motion.usage = motion.usage | TextureUsageBits::Sampled;
+            motion.stageAccess(RenderGraphResourceAccess::TextureSampleRead);
+        }
         motion.format = Format::RG16Sfloat;
-        motion.usage = motion.usage | TextureUsageBits::Sampled;
-        motion.stageAccess(RenderGraphResourceAccess::TextureSampleRead);
         const char* depthFieldName = rayReconstruction ? "linearDepth" : "depth";
         RenderGraphField& depth = reflection.addTextureInput(
             depthFieldName,
             rayReconstruction ? "DLSS-RR linear depth guide" : "DLSS-SR normalized hardware depth")
-            .texture2D(renderWidth, renderHeight)
-            .storageReadWrite();
+            .texture2D(renderWidth, renderHeight);
+        if (taaFallback) {
+            depth.sampledRead();
+        } else {
+            depth.storageReadWrite();
+            depth.usage = depth.usage | TextureUsageBits::Sampled;
+            depth.stageAccess(RenderGraphResourceAccess::TextureSampleRead)
+                .stageAccess(RenderGraphResourceAccess::TextureSampleRead, RenderGraphPassKind::Raster);
+        }
         depth.format = Format::R32Sfloat;
-        depth.usage = depth.usage | TextureUsageBits::Sampled;
-        depth.stageAccess(RenderGraphResourceAccess::TextureSampleRead)
-            .stageAccess(RenderGraphResourceAccess::TextureSampleRead, RenderGraphPassKind::Raster);
         if (!rayReconstruction) {
             auto& alphaBlendMask = reflection.addTextureInput(
                 "alphaBlendMask",
@@ -175,11 +192,15 @@ public:
         if (modeForDevice(properties(), context.device) != vulkan::StreamlineDLSSRRMode::Off) {
             return {};
         }
-        std::vector<RenderGraphPassThrough> aliases{{"inputColor", "color"}};
+        const bool taaFallback = usesTemporalAAFallback(properties(), context.device);
+        std::vector<RenderGraphPassThrough> aliases;
+        if (!taaFallback) {
+            aliases.push_back({"inputColor", "color", false});
+        }
         if (boolProperty(&properties(), "exportOutputGuides", false)) {
             const bool rayReconstruction = variant_ == DLSSVariant::RayReconstruction;
-            aliases.push_back({"motionVectors", "motionVectors"});
-            aliases.push_back({rayReconstruction ? "linearDepth" : "depth", "depth"});
+            aliases.push_back({"motionVectors", "motionVectors", taaFallback});
+            aliases.push_back({rayReconstruction ? "linearDepth" : "depth", "depth", taaFallback});
         }
         return aliases;
     }
@@ -187,7 +208,8 @@ public:
     std::vector<std::string> unusedInputs(
         const RenderGraphCompileContext& context) const override
     {
-        if (modeForDevice(properties(), context.device) != vulkan::StreamlineDLSSRRMode::Off) {
+        if (modeForDevice(properties(), context.device) != vulkan::StreamlineDLSSRRMode::Off ||
+            usesTemporalAAFallback(properties(), context.device)) {
             return {};
         }
         const bool rayReconstruction = variant_ == DLSSVariant::RayReconstruction;
@@ -273,6 +295,29 @@ public:
                 0.62f,
                 0.0f,
                 1.0f));
+            settings.push_back(runtimeBoolSetting(
+                "temporalAAFallback",
+                "Built-in Temporal AA Fallback (When DLSS Unavailable)",
+                true,
+                true));
+            settings.push_back(runtimeFloatSetting(
+                "taaBlendAlpha",
+                "Fallback TAA Static Blend Weight",
+                0.09f,
+                0.02f,
+                0.50f));
+            settings.push_back(runtimeFloatSetting(
+                "taaVarianceGamma",
+                "Fallback TAA YCoCg Variance Gamma",
+                1.25f,
+                0.50f,
+                2.50f));
+            settings.push_back(runtimeFloatSetting(
+                "taaMotionRejection",
+                "Fallback TAA Motion Rejection",
+                0.65f,
+                0.0f,
+                1.0f));
         }
         appendCameraRuntimeSettings(
             settings,
@@ -300,7 +345,13 @@ public:
         }
         if (preparedMode_ == vulkan::StreamlineDLSSRRMode::Off) {
             if (modeFromProperties(properties()) != vulkan::StreamlineDLSSRRMode::Off) {
-                spdlog::info("[Streamline] DLSS-SR unavailable, using native rendering at {}x{}", context.width, context.height);
+                if (usesTemporalAAFallback(properties(), context.device)) {
+                    spdlog::info("[Streamline] DLSS-SR unavailable, using built-in Temporal AA fallback at {}x{}",
+                        context.width, context.height);
+                } else {
+                    spdlog::info("[Streamline] DLSS-SR unavailable, using native rendering at {}x{}",
+                        context.width, context.height);
+                }
             }
             preparedSettings_.renderWidth = context.width;
             preparedSettings_.renderHeight = context.height;
@@ -384,6 +435,13 @@ public:
         if (!preparedFor(modeForDevice(properties(), context.device), context.width, context.height)) {
             log = std::string(passTypeName()) + " was not prepared with optimal input dimensions";
             return makeError(Error::InvalidArgument);
+        }
+        taaFallback_.clear();
+        if (usesTemporalAAFallback(properties(), context.device)) {
+            if (auto taaResult = taaFallback_.compile(*context.device, log); !taaResult) {
+                return taaResult;
+            }
+            return {};
         }
         if (variant_ == DLSSVariant::SuperResolution &&
             preparedMode_ != vulkan::StreamlineDLSSRRMode::Off) {
@@ -498,20 +556,85 @@ public:
             forceReset_ = true;
             hasPreviousCamera_ = false;
             dlssBiasHistoryValid_ = false;
+            taaFallback_.invalidateHistory();
             return result;
         }
         if (mode == vulkan::StreamlineDLSSRRMode::Off) {
             if (renderWidth != outputWidth || renderHeight != outputHeight) {
                 return makeError(Error::InvalidArgument);
             }
-            const std::array copyUses{
-                RenderGraphStageUse{"inputColor", RenderGraphResourceAccess::TextureTransferRead},
-                RenderGraphStageUse{"color", RenderGraphResourceAccess::TextureTransferWrite}};
             const std::array guideUses{
                 RenderGraphStageUse{"input.motionVectors", RenderGraphResourceAccess::TextureSampleRead},
                 RenderGraphStageUse{rayReconstruction ? "linearDepth" : "input.depth", RenderGraphResourceAccess::TextureSampleRead},
                 RenderGraphStageUse{"output.motionVectors", RenderGraphResourceAccess::TextureStorageWrite},
                 RenderGraphStageUse{"output.depth", RenderGraphResourceAccess::TextureStorageWrite}};
+            if (usesTemporalAAFallback(context.properties(), device_) && taaFallback_.valid()) {
+                const auto* view = context.viewConstants();
+                std::array<float, 2> jitter = view != nullptr
+                    ? std::array<float, 2>{view->jitter[0], view->jitter[1]}
+                    : dlssTemporalJitter(context.frameIndex());
+                if (view == nullptr && boolProperty(&properties(), "useRasterCamera", false)) {
+                    const auto metadata = context.inputBuffer("rasterInfo");
+                    if (metadata.valid() && metadata.desc().size == sizeof(VisibilityBufferFrameInfo) &&
+                        metadata.desc().memoryLocation == MemoryLocation::HostUpload) {
+                        if (const void* mapped = metadata.buffer()->map()) {
+                            VisibilityBufferFrameInfo info;
+                            std::memcpy(&info, mapped, sizeof(info));
+                            metadata.buffer()->unmap();
+                            jitter = {info.jitter[0], info.jitter[1]};
+                        }
+                    }
+                }
+                const auto* inputColorResource = context.input("inputColor");
+                const float hdrPreExposure = (preExposedHdrEnabled() && inputColorResource != nullptr &&
+                    std::isfinite(inputColorResource->hdrPreExposure) && inputColorResource->hdrPreExposure > 0.0f)
+                    ? inputColorResource->hdrPreExposure : 1.0f;
+                const uint32_t resetSerial = uintProperty(
+                    context.properties(), "resetSerial", 0, 0, std::numeric_limits<uint32_t>::max());
+                std::vector<RenderGraphStage> trailingStages;
+                if (needOutputGuides) {
+                    trailingStages.push_back({"DLSS output guides", guideUses,
+                        [&](CommandBuffer&) { return resolveOutputGuides(context, motionVectors, depth, jitter); }});
+                }
+                const std::string historyKey = "StreamlineDLSSSRFallbackTAA." + context.passName() + ".color";
+                auto taaResult = taaFallback_.execute(context, TemporalAAResolveDesc{
+                    .inputColor = inputColor,
+                    .outputColor = outputColor,
+                    .motionVectors = motionVectors,
+                    .depth = depth,
+                    .alphaBlendMask = context.inputTexture("alphaBlendMask"),
+                    .inputColorStageName = "inputColor",
+                    .outputColorStageName = "color",
+                    .motionStageName = "input.motionVectors",
+                    .depthStageName = "input.depth",
+                    .alphaBlendMaskStageName = "alphaBlendMask",
+                    .historyKey = historyKey,
+                    .stageLabel = "Temporal AA fallback",
+                    .preExposedHdr = preExposedHdrEnabled(),
+                    .hdrPreExposure = hdrPreExposure,
+                    .blendAlpha = floatProperty(context.properties(), "taaBlendAlpha", 0.09f, 0.02f, 0.50f),
+                    .varianceGamma = floatProperty(context.properties(), "taaVarianceGamma", 1.25f, 0.50f, 2.50f),
+                    .motionRejection = floatProperty(context.properties(), "taaMotionRejection", 0.65f, 0.0f, 1.0f),
+                    .jitter = jitter,
+                    .forceReset = forceReset_,
+                    .resetSerial = resetSerial,
+                }, trailingStages);
+                if (!taaResult) { return taaResult; }
+                lastMode_ = vulkan::StreamlineDLSSRRMode::Off;
+                lastResetSerial_ = resetSerial;
+                lastRenderWidth_ = renderWidth;
+                lastRenderHeight_ = renderHeight;
+                lastOutputWidth_ = outputWidth;
+                lastOutputHeight_ = outputHeight;
+                hasPreviousCamera_ = false;
+                dlssBiasHistoryValid_ = false;
+                forceReset_ = false;
+                lastFrame_ = context.frameIndex();
+                return {};
+            }
+            const std::array copyUses{
+                RenderGraphStageUse{"inputColor", RenderGraphResourceAccess::TextureTransferRead},
+                RenderGraphStageUse{"color", RenderGraphResourceAccess::TextureTransferWrite}};
             std::vector<RenderGraphStage> stages;
             if (!colorPassThrough) {
                 stages.push_back({"DLSS pass through", copyUses,
@@ -525,6 +648,7 @@ public:
                 auto result = context.executeStages(stages);
                 if (!result) { return result; }
             }
+            taaFallback_.invalidateHistory();
             lastMode_ = vulkan::StreamlineDLSSRRMode::Off;
             lastRenderWidth_ = renderWidth;
             lastRenderHeight_ = renderHeight;
@@ -870,6 +994,17 @@ private:
     bool allowsNativeFallback(const RenderGraphProperties& properties) const
     {
         return variant_ == DLSSVariant::SuperResolution && boolProperty(&properties, "fallbackToInput", false);
+    }
+
+    bool usesTemporalAAFallback(const RenderGraphProperties& properties, const Device* device) const
+    {
+        return variant_ == DLSSVariant::SuperResolution &&
+            device != nullptr &&
+            allowsNativeFallback(properties) &&
+            !vulkan::deviceCapabilities(*device).streamlineDlssSr &&
+            device->capabilities().bindlessDescriptorHeap &&
+            modeFromProperties(properties) != vulkan::StreamlineDLSSRRMode::Off &&
+            boolProperty(&properties, "temporalAAFallback", true);
     }
 
     vulkan::StreamlineDLSSRRMode modeForDevice(const RenderGraphProperties& properties, const Device* device) const
@@ -1551,6 +1686,7 @@ private:
     Device* device_ = nullptr;
     ComputeKernel colorResize_;
     ComputeKernel guideResolve_;
+    TemporalAAResolver taaFallback_;
     uint64_t lastFrame_ = 0;
     uint64_t lastHistoryRevision_ = 0;
     float previousSunIrradianceMax_ = 0.0f;

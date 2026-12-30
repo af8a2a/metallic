@@ -4,6 +4,15 @@ namespace metallic::render {
 
 using namespace meshlet_stream_detail;
 
+// The scene AS pass can run on a compute-only family. Cross-queue consumers
+// are synchronized by the graph, so barriers here name only local stages.
+static PipelineStageBits streamRasterStages(const CommandBuffer& commands)
+{
+    return hasFlag(commands.queueCapabilities(), QueueAccessBits::Graphics)
+        ? PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization
+        : PipelineStageBits::ComputeShader;
+}
+
 Result<> MeshletStreamRuntime::cmdLoadInitialResources(
     CommandBuffer& commandBuffer, Streamer& streamer, const std::function<Result<>()>& flushUploads,
     const MeshletStreamInitialLoadBatchLimits& limits)
@@ -288,11 +297,8 @@ Result<> MeshletStreamRuntime::cmdPreTraversal(CommandBuffer& commandBuffer, con
         return result;
     }
     const bool pageTablePatched = pageTableMutationSerial_ != mutationBeforePatches;
-    if (pageTablePatched && quiescentCutState_) {
-        quiescentCutState_->valid = false;
-        quiescentCutState_->stableFrames = 0;
-    }
 
+    includeVoxelRayTracingInTlas_ = frame.includeVoxelRayTracingInTlas;
     result = updateParamsBuffer(frame);
     if (!result) {
         return result;
@@ -326,8 +332,22 @@ Result<> MeshletStreamRuntime::cmdPreTraversal(CommandBuffer& commandBuffer, con
     currentSignature.instanceMetaContentRevision = instanceMetaContentRevision_;
     currentSignature.gpuSceneInstanceHandle =
         gpuSceneInstanceHandle_.valid() ? gpuSceneInstanceHandle_.shaderIndex() : UINT32_MAX;
+    currentSignature.includeVoxelRayTracingInTlas = includeVoxelRayTracingInTlas_ ? 1u : 0u;
 
     const auto residencySnapshot = residency_.stats(false);
+    const bool anyPageUnloadedOrRetiring =
+        residencySnapshot.frameScheduledUnloadCount != 0 ||
+        residencySnapshot.frameCompletedUnloadCount != 0 ||
+        clasStats.retiringPageCount != 0u;
+    if (pageTablePatched && quiescentCutState_) {
+        if (anyPageUnloadedOrRetiring) {
+            quiescentCutState_->invalidate();
+        } else {
+            // Additive page upload leaves all parent CLAS addresses resident and valid.
+            // Refresh raster LOD immediately without wiping the RT/BLAS hysteresis cache.
+            quiescentCutState_->invalidateRasterOnly();
+        }
+    }
     const bool residencyQuiescent =
         residencySnapshot.pendingPageCount == 0 &&
         residencySnapshot.queuedUploadCount == 0 &&
@@ -360,6 +380,7 @@ Result<> MeshletStreamRuntime::cmdPreTraversal(CommandBuffer& commandBuffer, con
          quiescentCutState_ &&
          quiescentCutState_->stableFrames >= 2u);
     const bool canReuseQuiescentCut =
+        frame.allowTemporalCutReuse &&
         !hasAnimatedAssemblies &&
         !lodTransitionTelemetry_ &&
         !frame.benchmarkDemandTraversal &&
@@ -395,6 +416,86 @@ Result<> MeshletStreamRuntime::cmdPreTraversal(CommandBuffer& commandBuffer, con
         return transitionPageBufferForTraversal(commandBuffer);
     }
 
+    // P0-3: Evaluate smooth moving-frame RT/BLAS/CLAS hysteresis before CLAS build so
+    // tiny trickle uploads (< 16 pages, zero unloads/retirements) coalesce cleanly into
+    // the next RT refresh (every <=4 frames, ~30 Hz at 120 FPS) while raster LOD and
+    // prefetch continue updating every frame.
+    const float rtHysteresisMaxDelta = std::clamp(
+        finiteOr(drawBounds_.radius(), 1.0f) * 0.015f,
+        0.5f,
+        25.0f);
+    const float rtHysteresisMaxDeltaSq = rtHysteresisMaxDelta * rtHysteresisMaxDelta;
+    auto rtCutWithinHysteresis = [rtHysteresisMaxDeltaSq](const QuiescentCutState::Signature& prev,
+                                                          const QuiescentCutState::Signature& curr) -> bool {
+        if (prev.lodPixelError != curr.lodPixelError ||
+            prev.displacementBound != curr.displacementBound ||
+            prev.enableGpuLodSelection != curr.enableGpuLodSelection ||
+            prev.selectedLodLevel != curr.selectedLodLevel ||
+            prev.rtLodPolicyRevision != curr.rtLodPolicyRevision ||
+            prev.sceneTransformRevision != curr.sceneTransformRevision ||
+            prev.sceneVisibilityRevision != curr.sceneVisibilityRevision ||
+            prev.streamAssemblyRevision != curr.streamAssemblyRevision ||
+            prev.streamVoxelRevision != curr.streamVoxelRevision ||
+            prev.shadingStateRevision != curr.shadingStateRevision ||
+            prev.sceneMaterialRevision != curr.sceneMaterialRevision ||
+            prev.instanceMetaContentRevision != curr.instanceMetaContentRevision ||
+            prev.gpuSceneInstanceHandle != curr.gpuSceneInstanceHandle ||
+            prev.includeVoxelRayTracingInTlas != curr.includeVoxelRayTracingInTlas ||
+            prev.viewport != curr.viewport ||
+            prev.clipOrtho != curr.clipOrtho ||
+            prev.upProjection[3] != curr.upProjection[3]) {
+            return false;
+        }
+        const float dx = curr.eye[0] - prev.eye[0];
+        const float dy = curr.eye[1] - prev.eye[1];
+        const float dz = curr.eye[2] - prev.eye[2];
+        if (dx * dx + dy * dy + dz * dz > rtHysteresisMaxDeltaSq) { return false; }
+        const float pfx = prev.center[0] - prev.eye[0];
+        const float pfy = prev.center[1] - prev.eye[1];
+        const float pfz = prev.center[2] - prev.eye[2];
+        const float cfx = curr.center[0] - curr.eye[0];
+        const float cfy = curr.center[1] - curr.eye[1];
+        const float cfz = curr.center[2] - curr.eye[2];
+        const float plen = std::sqrt(pfx * pfx + pfy * pfy + pfz * pfz);
+        const float clen = std::sqrt(cfx * cfx + cfy * cfy + cfz * cfz);
+        if (plen <= 1e-6f || clen <= 1e-6f) { return false; }
+        const float cosAngle = (pfx * cfx + pfy * cfy + pfz * cfz) / (plen * clen);
+        return cosAngle >= 0.985f;
+    };
+    const bool cameraStationary = quiescentCutState_ && quiescentCutState_->valid &&
+        quiescentCutState_->signature.eye == currentSignature.eye &&
+        quiescentCutState_->signature.center == currentSignature.center;
+    const bool canSkipRtBlasHysteresis =
+        clusterRtxEnabled_ &&
+        frame.allowTemporalCutReuse &&
+        tlasBuilt_ &&
+        *blasCacheInitialized_ &&
+        fallbacksReady &&
+        !hasAnimatedAssemblies &&
+        !lodTransitionTelemetry_ &&
+        !frame.benchmarkDemandTraversal &&
+        !frame.frontierTailDiagnostics &&
+        !frame.persistentFrontierQueue &&
+        !anyPageUnloadedOrRetiring &&
+        pendingDynamicClasPages_.empty() &&
+        pendingClasPages_.size() < 16u &&
+        (!cameraStationary || pendingClasPages_.empty()) &&
+        !tessellation_ &&
+        !clasSkinning_ &&
+        !hasDynamicGeometry_ &&
+        !pendingDynamicBlasRebuild_ &&
+        !pendingDynamicFallbackBlasRebuild_ &&
+        recentBlasHeader_.missingClasInstances == 0u &&
+        recentBlasHeader_.storageRejected == 0u &&
+        recentBlasHeader_.overflowCount == 0u &&
+        recentBlasHeader_.buildBudgetRejected == 0u &&
+        recentBlasHeader_.referenceBudgetRejected == 0u &&
+        quiescentCutState_ &&
+        quiescentCutState_->rtCutValid &&
+        quiescentCutState_->rtCutSkippedFrames < 3u &&
+        lastConsumedFeedbackFrame_ != 0u &&
+        rtCutWithinHysteresis(quiescentCutState_->rtCutSignature, currentSignature);
+
     result = clearRequestBuffer(commandBuffer);
     if (!result) {
         return result;
@@ -403,8 +504,12 @@ Result<> MeshletStreamRuntime::cmdPreTraversal(CommandBuffer& commandBuffer, con
     // activation and parent replacement use this same published page table.
     // Pending pages remain demanded, with their usable ancestors kept hot and
     // charged to the existing geometry/CLAS budgets until refinement is ready.
+    // When RT hysteresis skips this frame on the GPU CLAS pool, coalesce small
+    // trickle page builds (<16 pages) into the next RT refresh frame.
     result = transitionPageBufferForTraversal(commandBuffer);
-    if (result) { result = cmdBuildPendingClas(commandBuffer, checkpoint); }
+    const bool deferTrickleClasBuild = canSkipRtBlasHysteresis &&
+        clasPool_ != nullptr && clasPool_->usesGPUAllocation();
+    if (result && !deferTrickleClasBuild) { result = cmdBuildPendingClas(commandBuffer, checkpoint); }
     if (!result) { return result; }
     if (checkpoint) { checkpoint("AfterStreamUpdates"); }
     result = buildActiveTable(commandBuffer, checkpoint);
@@ -437,7 +542,7 @@ Result<> MeshletStreamRuntime::cmdPreTraversal(CommandBuffer& commandBuffer, con
         commandBuffer,
         currentResidentPageCount_,
         kMeshletStreamTraversalUnloadPhase,
-        {streamShaderStages(), AccessBits::ShaderRead | AccessBits::ShaderWrite});
+        {streamShaderStages(commandBuffer), AccessBits::ShaderRead | AccessBits::ShaderWrite});
     if (!result) {
         return result;
     }
@@ -447,19 +552,51 @@ Result<> MeshletStreamRuntime::cmdPreTraversal(CommandBuffer& commandBuffer, con
     }
 
     if (!clusterRtxEnabled_) { return result; }
-    result = buildBlasInputs(commandBuffer, checkpoint);
-    if (!result) {
-        return result;
-    }
-    if (checkpoint) { checkpoint("BeforeBlasBuild"); }
-    result = cmdBuildBlas(commandBuffer, checkpoint);
-    if (!result) {
-        return result;
+    if (canSkipRtBlasHysteresis) {
+        auto state = quiescentCutState_;
+        const uint32_t nextSkipped = state->rtCutSkippedFrames + 1u;
+        auto commit = std::make_shared<SubmissionTransaction>(
+            [state, nextSkipped]() { state->rtCutSkippedFrames = nextSkipped; },
+            [state]() { state->rtCutValid = false; state->rtCutSkippedFrames = 0; });
+        if (auto added = commandBuffer.addSubmissionTransaction(std::move(commit)); !added) { return added; }
+    } else {
+        result = buildBlasInputs(commandBuffer, checkpoint);
+        if (!result) {
+            return result;
+        }
+        if (checkpoint) { checkpoint("BeforeBlasBuild"); }
+        result = cmdBuildBlas(commandBuffer, checkpoint);
+        if (!result) {
+            return result;
+        }
+        if (quiescentCutState_) {
+            auto state = quiescentCutState_;
+            const uint64_t builtFrame = frameIndex_;
+            const bool allowCache = !hasAnimatedAssemblies && !hasDynamicGeometry_;
+            auto commit = std::make_shared<SubmissionTransaction>(
+                [state, currentSignature, builtFrame, allowCache]() {
+                    state->rtCutSignature = currentSignature;
+                    state->rtCutBuiltFrame = builtFrame;
+                    state->rtCutSkippedFrames = 0;
+                    state->rtCutValid = allowCache;
+                },
+                [state]() { state->rtCutValid = false; state->rtCutSkippedFrames = 0; });
+            if (auto added = commandBuffer.addSubmissionTransaction(std::move(commit)); !added) { return added; }
+        }
     }
     result = cmdBuildTessellation(commandBuffer, frame, checkpoint);
     if (!result) { return result; }
     result = cmdBuildSkinnedClas(commandBuffer);
     if (!result) { return result; }
+    const bool hasVoxelRtActive = includeVoxelRayTracingInTlas_ &&
+        (streamVoxelView_.valid() ||
+            (streamVoxelView_.hasDefinitions() && streamAssemblyView_.valid() && voxelRasterizer_ != nullptr));
+    const bool skipRedundantTlasRebuild = canSkipRtBlasHysteresis &&
+        tlasBuilt_ && !hasVoxelRtActive && !tessellation_ && !clasSkinning_;
+    if (skipRedundantTlasRebuild) {
+        topLevelBuildPending_ = false;
+        return {};
+    }
     topLevelBuildPending_ = true;
     return deferTopLevelBuild ? Result<>{} : cmdBuildTopLevelAccelerationStructure(commandBuffer, checkpoint);
 }
@@ -583,10 +720,12 @@ void MeshletStreamRuntime::setStreamAssemblyView(const StreamAssemblyBindingView
     streamAssemblyView_ = view;
     if (changed) {
         ++streamAssemblyRevision_;
-        if (quiescentCutState_) { quiescentCutState_->valid = false; quiescentCutState_->stableFrames = 0; }
+        rebuildShadowTrianglePageMask();
+        if (quiescentCutState_) { quiescentCutState_->invalidate(); }
         if (assemblyRayShadowCache_) { assemblyRayShadowCache_->expandedValid = false; assemblyRayShadowCache_->tlasValid = false; }
     }
-    if (view.valid() && view.slotCount > 0u && device_ != nullptr && registry_ != nullptr) {
+    if (view.valid() && view.slotCount > 0u && device_ != nullptr && registry_ != nullptr &&
+        (changed || !assemblyRayShadow_ || (clusterRtxEnabled_ && tlasInstanceCapacity_ < asset_.instanceCount() + view.slotCount))) {
         std::string log;
         if (!assemblyRayShadow_) {
             auto builder = std::make_shared<StreamAssemblyRayShadow>();
@@ -615,6 +754,9 @@ uint32_t MeshletStreamRuntime::activeTlasInstanceCount() const
     const uint32_t asmSlots = (streamAssemblyView_.valid() && streamAssemblyView_.slots != nullptr)
         ? streamAssemblyView_.slotCount
         : 0u;
+    if (!includeVoxelRayTracingInTlas_) {
+        return staticCount + asmSlots;
+    }
     const uint32_t voxelStatic = streamVoxelView_.valid() ? streamVoxelView_.instanceCount : 0u;
     const uint32_t voxelDynamic = (streamVoxelView_.hasDefinitions() && streamAssemblyView_.valid() &&
         voxelRasterizer_ != nullptr)
@@ -767,6 +909,7 @@ void MeshletStreamRuntime::setStreamVoxelView(const StreamVoxelBindingView& view
         view.clusters != streamVoxelView_.clusters ||
         view.bricks != streamVoxelView_.bricks ||
         view.attributes != streamVoxelView_.attributes ||
+        view.coverage != streamVoxelView_.coverage ||
         view.instances != streamVoxelView_.instances ||
         view.clusterCount != streamVoxelView_.clusterCount ||
         view.brickCount != streamVoxelView_.brickCount ||
@@ -777,9 +920,9 @@ void MeshletStreamRuntime::setStreamVoxelView(const StreamVoxelBindingView& view
     streamVoxelView_ = view;
     if (changed) {
         ++streamVoxelRevision_;
+        rebuildShadowTrianglePageMask();
         if (quiescentCutState_) {
-            quiescentCutState_->valid = false;
-            quiescentCutState_->stableFrames = 0;
+            quiescentCutState_->invalidate();
         }
         if (clusterRtxEnabled_) {
             topLevelBuildPending_ = true;
@@ -1002,7 +1145,7 @@ Result<> MeshletStreamRuntime::cmdExpandAssemblies(CommandBuffer& commands)
         if (auto r = ensureVoxelRasterizer(); !r) { return r; }
         if (auto* recording = RenderFrameContext::from(commands)) { recording->retain(voxelRasterizer_); }
         voxelDynamicInstancesHandle = voxelRasterizer_->dynamicInstancesHandle();
-        voxelStatsHandle = voxelRasterizer_->statsHandle();
+        voxelStatsHandle = voxelRasterizer_->proxyStatsHandle();
         voxelDynamicInstanceCapacity = voxelRasterizer_->dynamicInstanceCapacity();
     }
     std::string log;
@@ -1064,7 +1207,7 @@ Result<> MeshletStreamRuntime::cmdExpandAssembliesLate(CommandBuffer& commands, 
         .paramsHandle = paramsHandle_.shaderIndex(),
         .pageRequestsHandle = requestHandle_.valid() ? requestHandle_.shaderIndex() : UINT32_MAX,
         .voxelDynamicInstancesHandle = voxelRasterizer_ ? voxelRasterizer_->dynamicInstancesHandle() : UINT32_MAX,
-        .voxelStatsHandle = voxelRasterizer_ ? voxelRasterizer_->statsHandle() : UINT32_MAX,
+        .voxelStatsHandle = voxelRasterizer_ ? voxelRasterizer_->proxyStatsHandle() : UINT32_MAX,
         .voxelDynamicInstanceCapacity = voxelRasterizer_ ? voxelRasterizer_->dynamicInstanceCapacity() : 0u,
         .voxelClusters = streamVoxelView_.hasDefinitions() ? streamVoxelView_.clusters : nullptr,
         .voxelClusterCount = streamVoxelView_.hasDefinitions() ? streamVoxelView_.clusterCount : 0u,
@@ -1188,9 +1331,11 @@ Result<> MeshletStreamRuntime::cmdBuildTopLevelAccelerationStructure(CommandBuff
             }
         }
     }
-    if (result && (voxelRayTracing_ != nullptr || streamVoxelView_.valid() ||
-        (streamVoxelView_.hasDefinitions() && streamAssemblyView_.valid() && voxelRasterizer_ != nullptr))) {
-        if (!voxelRayTracing_) {
+    const bool emitVoxelTlas = includeVoxelRayTracingInTlas_ &&
+        (streamVoxelView_.valid() ||
+            (streamVoxelView_.hasDefinitions() && streamAssemblyView_.valid() && voxelRasterizer_ != nullptr));
+    if (result && (emitVoxelTlas || voxelRayTracing_ != nullptr)) {
+        if (emitVoxelTlas && !voxelRayTracing_) {
             std::string voxelRtLog;
             auto voxelRt = std::make_shared<StreamVoxelRayTracing>();
             result = voxelRt->initialize(*device_, registry_, voxelRtLog);
@@ -1207,17 +1352,17 @@ Result<> MeshletStreamRuntime::cmdBuildTopLevelAccelerationStructure(CommandBuff
             const uint32_t asmSlots = (streamAssemblyView_.valid() && streamAssemblyView_.slots != nullptr)
                 ? streamAssemblyView_.slotCount
                 : 0u;
-            const uint32_t voxelStaticCount = streamVoxelView_.valid() ? streamVoxelView_.instanceCount : 0u;
-            const uint32_t voxelDynamicSlots = (streamVoxelView_.hasDefinitions() && streamAssemblyView_.valid() &&
-                voxelRasterizer_ != nullptr)
+            const uint32_t voxelStaticCount = (emitVoxelTlas && streamVoxelView_.valid()) ? streamVoxelView_.instanceCount : 0u;
+            const uint32_t voxelDynamicSlots = (emitVoxelTlas && streamVoxelView_.hasDefinitions() &&
+                streamAssemblyView_.valid() && voxelRasterizer_ != nullptr)
                 ? std::min(streamAssemblyView_.instanceCount, voxelRasterizer_->dynamicInstanceCapacity())
                 : 0u;
             std::string voxelRtLog;
             result = voxelRayTracing_->recordBuildAndPublish(commands, {
-                .voxel = streamVoxelView_,
-                .dynamicInstances = voxelRasterizer_ ? voxelRasterizer_->dynamicInstancesBuffer() : nullptr,
-                .voxelStats = voxelRasterizer_ ? voxelRasterizer_->statsBuffer() : nullptr,
-                .dynamicInstanceCapacity = voxelRasterizer_ ? voxelRasterizer_->dynamicInstanceCapacity() : 0u,
+                .voxel = emitVoxelTlas ? streamVoxelView_ : StreamVoxelBindingView{},
+                .dynamicInstances = (emitVoxelTlas && voxelRasterizer_) ? voxelRasterizer_->dynamicInstancesBuffer() : nullptr,
+                .voxelStats = (emitVoxelTlas && voxelRasterizer_) ? voxelRasterizer_->proxyStatsBuffer() : nullptr,
+                .dynamicInstanceCapacity = (emitVoxelTlas && voxelRasterizer_) ? voxelRasterizer_->dynamicInstanceCapacity() : 0u,
                 .tlasDynamicSlotCount = voxelDynamicSlots,
                 .tlasInstances = tlasInstanceBuffer_.get(),
                 .tlasInstancesHandle = tlasInstanceHandle_.valid() ? tlasInstanceHandle_.shaderIndex() : UINT32_MAX,
@@ -1426,7 +1571,7 @@ Result<> MeshletStreamRuntime::cmdEndFrame(CommandBuffer& commandBuffer, Request
     }
 
     if (currentFrameUploadCount_ > 0 && pageBufferState_ != ResourceState::TransferDestination) {
-        const PipelineStageBits pageStages = streamShaderStages() |
+        const PipelineStageBits pageStages = streamShaderStages(commandBuffer) |
             (clasPool_ != nullptr ? PipelineStageBits::AccelerationStructureBuild : PipelineStageBits::None);
         const BufferBarrierDesc barrier{
             .buffer = pageBuffer_.get(),
@@ -1487,8 +1632,7 @@ void MeshletStreamRuntime::setSceneMaterialRevision(uint64_t revision)
     if (revision != sceneMaterialRevision_) {
         sceneMaterialRevision_ = revision;
         if (quiescentCutState_) {
-            quiescentCutState_->valid = false;
-            quiescentCutState_->stableFrames = 0;
+            quiescentCutState_->invalidate();
         }
         if (assemblyRayShadowCache_) {
             assemblyRayShadowCache_->tlasValid = false;
@@ -1549,10 +1693,10 @@ Result<> MeshletStreamRuntime::cmdPrepareVisibility(CommandBuffer& commandBuffer
         };
         drawIndirectBufferState_ = ResourceState::IndirectArgument;
     }
-    const PipelineStageBits rasterStages = PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization;
+    const PipelineStageBits rasterStages = streamRasterStages(commandBuffer);
     barriers[count++] = BufferBarrierDesc{
         .buffer = visibleClusterBuffer_.get(),
-        .before = narrowStateScope(visibleClusterBufferState_, streamShaderStages()),
+        .before = narrowStateScope(visibleClusterBufferState_, streamShaderStages(commandBuffer)),
         .after = {rasterStages, AccessBits::ShaderRead | AccessBits::ShaderWrite},
         .range = {.offset = 0, .size = visibleClusterBuffer_->desc().size},
     };
@@ -1569,8 +1713,8 @@ Result<> MeshletStreamRuntime::cmdPrepareDeferred(CommandBuffer& commandBuffer)
     if (auto result = prepareImmutableMetadataRead(commandBuffer); !result) { return result; }
     const BufferBarrierDesc barrier{
         .buffer = visibleClusterBuffer_.get(),
-        .before = {PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization, AccessBits::ShaderWrite},
-        .after = {streamShaderStages(), AccessBits::ShaderRead},
+        .before = {streamRasterStages(commandBuffer), AccessBits::ShaderWrite},
+        .after = {streamShaderStages(commandBuffer), AccessBits::ShaderRead},
         .range = {.offset = 0, .size = visibleClusterBuffer_->desc().size},
     };
     if (auto commandResult = commandBuffer.synchronize({.buffers = {&barrier, 1}}); !commandResult) { return commandResult; }
@@ -1588,8 +1732,12 @@ MeshletStreamShadowGeometryView MeshletStreamRuntime::shadowGeometryResources() 
     return {.instanceBuffer = effectiveInstances, .pageBuffer = pageBuffer_.get(),
         .pageTableBuffer = pageTableBuffer_.get(), .asset = &asset_,
         .pageBufferBytes = static_cast<uint32_t>(residency_.pageBufferSize()),
-        .runtimeRenderNodeIndices = runtimeRenderNodeIndices_, .publishedRegionInstances = publishedRegionInstances_,
-        .geometryRevision = shadowGeometryRevision_, .pageTableMutationSerial = pageTableMutationSerial_,
+        .runtimeRenderNodeIndices = runtimeRenderNodeIndices_,
+        .runtimeRenderNodeRevision = runtimeRenderNodeRevision_,
+        .publishedRegionInstances = publishedRegionInstances_,
+        .publishedRegionRevision = regionPublicationRevision_,
+        .geometryRevision = shadowGeometryRevision_,
+        .pageTableMutationSerial = shadowTrianglePageTableMutationSerial_,
         .instanceStateRevision = shadingStateRevision_,
         .skinning = streamSkinningView_,
         .skinningRevision = streamSkinningRevision_,
@@ -1600,7 +1748,7 @@ MeshletStreamShadowGeometryView MeshletStreamRuntime::shadowGeometryResources() 
             ? voxelRasterizer_->dynamicInstancesBuffer()
             : nullptr,
         .voxelStatsBuffer = (voxelRasterizer_ && streamVoxelView_.hasDefinitions())
-            ? voxelRasterizer_->statsBuffer()
+            ? voxelRasterizer_->proxyStatsBuffer()
             : nullptr,
         .voxelRevision = streamVoxelRevision_};
 }
@@ -1784,7 +1932,7 @@ uint64_t MeshletStreamRuntime::shadingRevision() const
     return shadingStateRevision_;
 }
 
-void MeshletStreamRuntime::advancePageTableMutationSerial()
+void MeshletStreamRuntime::advancePageTableMutationSerial(bool mutatesShadowTrianglePage)
 {
     // A recorded mutation may be cancelled or partially submitted. Never roll
     // back its serial: the next GPU cut must distinguish that recording too.
@@ -1792,6 +1940,52 @@ void MeshletStreamRuntime::advancePageTableMutationSerial()
         pageTableMutationSerial_ = 1;
         *blasCacheInitialized_ = false;
     }
+    if (mutatesShadowTrianglePage) {
+        if (++shadowTrianglePageTableMutationSerial_ == 0u) {
+            shadowTrianglePageTableMutationSerial_ = 1;
+        }
+    }
+}
+
+void MeshletStreamRuntime::rebuildShadowTrianglePageMask()
+{
+    const uint32_t pageCount = asset_.pageCount();
+    std::vector<uint8_t> nextMask(pageCount, 0u);
+    const auto primitives = asset_.primitives();
+    const auto markPrimitivePages = [&](uint32_t primitiveIndex) {
+        if (primitiveIndex >= primitives.size()) { return; }
+        const auto& primitive = primitives[primitiveIndex];
+        const uint32_t begin = std::min(primitive.pageOffset, pageCount);
+        const uint32_t end = std::min(begin + primitive.pageCount, pageCount);
+        for (uint32_t page = begin; page < end; ++page) {
+            nextMask[page] = 1u;
+        }
+    };
+    for (const auto& instance : asset_.instances()) {
+        if ((instance.visible & scene::kMeshletStreamInstanceAssemblyOwned) != 0u) { continue; }
+        markPrimitivePages(instance.primitiveIndex);
+    }
+    if (streamAssemblyView_.valid() && !streamAssemblyView_.cpuShadowSlots.empty()) {
+        const bool voxelDefinitionsReady = streamVoxelView_.hasDefinitions() &&
+            streamAssemblyView_.assemblies != nullptr && streamAssemblyView_.instances != nullptr &&
+            streamAssemblyView_.assemblyCount > 0u && streamAssemblyView_.instanceCount > 0u;
+        for (const StreamAssemblyShadowSlot& slot : streamAssemblyView_.cpuShadowSlots) {
+            if (voxelDefinitionsReady && slot.hasVoxelProxy) { continue; }
+            markPrimitivePages(slot.primitiveIndex);
+        }
+    }
+    if (nextMask != shadowTrianglePageMask_) {
+        shadowTrianglePageMask_ = std::move(nextMask);
+        if (++shadowTrianglePageTableMutationSerial_ == 0u) {
+            shadowTrianglePageTableMutationSerial_ = 1;
+        }
+    }
+}
+
+void MeshletStreamRuntime::setShadowObservedPageMask(std::shared_ptr<const std::vector<uint8_t>> pageMask)
+{
+    if (shadowObservedPageMask_ == pageMask) { return; }
+    shadowObservedPageMask_ = std::move(pageMask);
 }
 
 Result<> MeshletStreamRuntime::initializePageTableIfNeeded(CommandBuffer& commandBuffer)
@@ -1837,7 +2031,16 @@ Result<> MeshletStreamRuntime::applyPageTablePatches(CommandBuffer& commandBuffe
                 cache->value.ready = false;
             }));
         if (!tracked) { return tracked; }
-        advancePageTableMutationSerial();
+        const auto& observedMask = (shadowObservedPageMask_ && !shadowObservedPageMask_->empty())
+            ? *shadowObservedPageMask_ : shadowTrianglePageMask_;
+        bool mutatesShadowTrianglePage = false;
+        for (const StreamPageTablePatch& patch : patches) {
+            if (patch.pageId >= observedMask.size() || observedMask[patch.pageId] != 0u) {
+                mutatesShadowTrianglePage = true;
+                break;
+            }
+        }
+        advancePageTableMutationSerial(mutatesShadowTrianglePage);
     }
     Result<> result = updatePass_->apply(
         commandBuffer,
@@ -1874,7 +2077,7 @@ Result<> MeshletStreamRuntime::clearRequestBuffer(CommandBuffer& commandBuffer)
     if (requestBufferState_ != ResourceState::TransferDestination) {
         const BufferBarrierDesc preClear{
             .buffer = requestBuffer_.get(),
-            .before = narrowStateScope(requestBufferState_, PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization),
+            .before = narrowStateScope(requestBufferState_, streamRasterStages(commandBuffer)),
             .after = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
             .range = {.offset = 0, .size = requestBuffer_->desc().size},
         };
@@ -1941,8 +2144,7 @@ Result<> MeshletStreamRuntime::copyRequestBufferForReadback(
         };
         state = ResourceState::TransferSource;
     };
-    addReadbackBarrier(requestBuffer_.get(), requestBufferState_,
-        PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization);
+    addReadbackBarrier(requestBuffer_.get(), requestBufferState_, streamRasterStages(commandBuffer));
     if (distributedPageDemand_ || lodTransitionTelemetry_) {
         addReadbackBarrier(demandBuffer_.get(), demandBufferState_, PipelineStageBits::ComputeShader);
     }
@@ -2291,10 +2493,12 @@ Result<> MeshletStreamRuntime::updateParamsBuffer(const MeshletStreamFrameDesc& 
     return result;
 }
 
-PipelineStageBits MeshletStreamRuntime::streamShaderStages() const
+PipelineStageBits MeshletStreamRuntime::streamShaderStages(const CommandBuffer& commands) const
 {
-    PipelineStageBits stages = PipelineStageBits::ComputeShader |
-        PipelineStageBits::PreRasterization | PipelineStageBits::FragmentShader;
+    PipelineStageBits stages = streamRasterStages(commands);
+    if (hasFlag(commands.queueCapabilities(), QueueAccessBits::Graphics)) {
+        stages = stages | PipelineStageBits::FragmentShader;
+    }
     if (clusterRtxEnabled_ && device_ != nullptr && device_->capabilities().rayTracingPipeline) {
         stages = stages | PipelineStageBits::RayTracingShader;
     }
@@ -2322,7 +2526,7 @@ Result<> MeshletStreamRuntime::dispatchTraversal(
         pageTableState_,
         *requestBuffer_,
         requestBufferState_,
-        streamShaderStages(),
+        streamShaderStages(commandBuffer),
         trailingConsumer);
 }
 
@@ -2337,7 +2541,7 @@ Result<> MeshletStreamRuntime::buildActiveTable(CommandBuffer& commandBuffer, co
     // once per 67 million frames, so an old unvisited group cannot alias history.
     const bool initializeState = !lodHistoryState_->initialized ||
         (lodTransitionTelemetry_ && (frameIndex_ & 0x03ffffffu) == 0u);
-    const PipelineStageBits priorShaderStages = streamShaderStages();
+    const PipelineStageBits priorShaderStages = streamShaderStages(commandBuffer);
     const auto transitionMutableBuffers = [&](PipelineStageBits nextComputeStages) {
         std::array<BufferTransitionRef, 11> entries{{
             {activeGroupBuffer_.get(), &activeGroupBufferState_},
@@ -2987,7 +3191,7 @@ Result<> MeshletStreamRuntime::cmdBeginDynamicPageWrite(CommandBuffer& commandBu
     if (!ready() || pageBuffer_ == nullptr) {
         return makeError(Error::InvalidArgument);
     }
-    const PipelineStageBits beforeStages = streamShaderStages() |
+    const PipelineStageBits beforeStages = streamShaderStages(commandBuffer) |
         (clasPool_ != nullptr ? PipelineStageBits::AccelerationStructureBuild : PipelineStageBits::None) |
         PipelineStageBits::Transfer;
     const BufferBarrierDesc barrier{
@@ -3023,8 +3227,7 @@ Result<> MeshletStreamRuntime::cmdEndDynamicPageWrite(
             fallbackBuild_->retainForDynamicGeometry = true;
         }
         if (quiescentCutState_) {
-            quiescentCutState_->valid = false;
-            quiescentCutState_->stableFrames = 0;
+            quiescentCutState_->invalidate();
         }
         if (assemblyRayShadowCache_) {
             assemblyRayShadowCache_->expandedValid = false;
@@ -3050,7 +3253,7 @@ Result<> MeshletStreamRuntime::transitionPageBufferForTraversal(CommandBuffer& c
     if (drawTaskCount() == 0 || pageBufferState_ == ResourceState::ShaderRead) {
         return {};
     }
-    const PipelineStageBits pageStages = streamShaderStages() |
+    const PipelineStageBits pageStages = streamShaderStages(commandBuffer) |
         (clasPool_ != nullptr ? PipelineStageBits::AccelerationStructureBuild : PipelineStageBits::None);
     const BufferBarrierDesc barrier{
         .buffer = pageBuffer_.get(),

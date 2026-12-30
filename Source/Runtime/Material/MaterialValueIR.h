@@ -109,6 +109,12 @@ public:
     // v3 binds closure leaf inputs to named Value outputs. Topology is validated
     // by the same Closure IR/backend profile as the resolved Slab prototype.
     const std::optional<MaterialClosureIR>& closure() const { return closure_; }
+    bool isGF2Toon() const
+    {
+        if (!closure_) { return false; }
+        const auto& root = closure_->nodes()[closure_->root()];
+        return root.op == MaterialClosureOp::Slab && root.slab.fuzzColor[3] == kSlabCustomKernelGF2Toon;
+    }
     const std::vector<std::string>& customClosures() const { return customClosures_; }
 private:
     friend struct MaterialValueIRBuilder;

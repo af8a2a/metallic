@@ -1692,6 +1692,7 @@ bool EditorApplication::initializeRhi(const std::function<void()>& onDeviceCreat
     // P2 is a separate diagnostic process; its VBuffer inputs/outputs are requalified.
     const bool enableStreamline = !smokeTest_ || startupSampleRequiresStreamline ||
         environmentFlagEnabled("METALLIC_SMOKE_TEST_REFLEX");
+    const bool requireAftermath = smokeTest_ && environmentFlagEnabled("METALLIC_SMOKE_TEST_AFTERMATH");
     spdlog::info(
         "[Startup] Streamline device integration {} for editor session "
         "(startup sample '{}', sample requires Streamline={})",
@@ -1726,7 +1727,7 @@ bool EditorApplication::initializeRhi(const std::function<void()>& onDeviceCreat
                 .enableAsyncCompute = true,
                 .memoryBudget = {.enabled = gpuDrivenScenesOnly_},
                 .enableStreamline = enableStreamline,
-                .enableAftermath = !smokeTest_ || environmentFlagEnabled("METALLIC_SMOKE_TEST_MINIZORAH_SWITCH"),
+                .enableAftermath = !smokeTest_ || requireAftermath || environmentFlagEnabled("METALLIC_SMOKE_TEST_MINIZORAH_SWITCH"),
                 .backendExtensions = metallic::render::vulkan::VulkanDeviceExtensions{
                     .shaderPrintf = shaderTrace_ ? &shaderTrace_->capture() : nullptr,
                 },
@@ -1734,6 +1735,10 @@ bool EditorApplication::initializeRhi(const std::function<void()>& onDeviceCreat
     }
     if (!result || device_ == nullptr) {
         spdlog::error("createDevice failed with Result {}", render::resultToString(result));
+        return false;
+    }
+    if (requireAftermath && !render::vulkan::deviceCapabilities(*device_).aftermath) {
+        spdlog::error("[Smoke] Requested Nsight Aftermath diagnostics are unavailable");
         return false;
     }
 

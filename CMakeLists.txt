@@ -229,6 +229,7 @@ find_package(Python3 QUIET COMPONENTS Interpreter)
 include(cmake/StaticAudits.cmake)
 
 add_subdirectory(Source)
+include(cmake/ProjectAssets.cmake)
 
 if(EXISTS "${CMAKE_SOURCE_DIR}/Tools/CMakeLists.txt")
     add_subdirectory(Tools)

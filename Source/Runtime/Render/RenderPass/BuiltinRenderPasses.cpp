@@ -230,6 +230,10 @@ void registerBuiltInRenderGraphPasses()
         "Experimental NVIDIA DLSS Neural Rendering at native resolution",
         []() { return builtin_pass::createDlssNrPass(); });
     registerRenderGraphPassType(
+        "TemporalAAPass",
+        "Built-in lightweight Temporal AA with 3x3 depth dilation, Catmull-Rom reprojection, and YCoCg variance clipping",
+        []() { return builtin_pass::createTemporalAAPass(); });
+    registerRenderGraphPassType(
         "RenderGraphBufferWritePass",
         "Write a known byte pattern into a graph buffer",
         []() { return builtin_pass::createRenderGraphBufferWritePass(); });

@@ -1,5 +1,6 @@
 #include "RHITest.h"
 #include "SharedPreviewDevice.h"
+#include "harness/Fixtures.h"
 #include "harness/ValidationRecorder.h"
 #include "Runtime/Debug/DebugHash.h"
 #include "Runtime/Environment/WorldEnvironment.h"
@@ -22,6 +23,7 @@
 #include "Runtime/Render/Subsystem/GPUScene.h"
 #include "Runtime/Render/Subsystem/GPUSceneSubsystem.h"
 #include "Runtime/Render/Subsystem/RenderSubsystem.h"
+#include "Runtime/Render/Subsystem/RenderWorld.h"
 #include "Runtime/Scene/MeshletStreamAsset.h"
 #include "Runtime/Scene/SceneDocument.h"
 
@@ -3514,6 +3516,616 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(VirtualShadowMapShadowLODFilterLightMatrixTest);
+
+// Generates a compact multi-level LOD scene whose per-instance DAG stays within
+// the packedViewLOD register-bitmask envelope (2 <= maxGroupCount <= 32), paired
+// with a constant base-only MASK caster and receiver plane to exercise both
+// packedViewMask selection and alwaysSelectedClusterBase / dynamicInstanceCount.
+std::filesystem::path writePackedViewLODFixture(const std::filesystem::path& directory)
+{
+    std::filesystem::create_directories(directory);
+    constexpr uint32_t kLon = 64u, kLat = 32u;
+    std::vector<float> spherePos, sphereNorm;
+    std::vector<uint32_t> sphereIdx;
+    spherePos.reserve((kLon + 1u) * (kLat + 1u) * 3u);
+    sphereNorm.reserve((kLon + 1u) * (kLat + 1u) * 3u);
+    sphereIdx.reserve(kLon * kLat * 6u);
+    constexpr float kRadius = 1.15f;
+    for (uint32_t iy = 0; iy <= kLat; ++iy) {
+        const float v = float(iy) / float(kLat);
+        const float theta = v * std::numbers::pi_v<float>;
+        const float st = std::sin(theta), ct = std::cos(theta);
+        for (uint32_t ix = 0; ix <= kLon; ++ix) {
+            const float u = float(ix) / float(kLon);
+            const float phi = u * 2.0f * std::numbers::pi_v<float>;
+            const float nx = st * std::cos(phi), ny = ct, nz = st * std::sin(phi);
+            sphereNorm.push_back(nx); sphereNorm.push_back(ny); sphereNorm.push_back(nz);
+            spherePos.push_back(nx * kRadius); spherePos.push_back(ny * kRadius); spherePos.push_back(nz * kRadius);
+        }
+    }
+    const uint32_t stride = kLon + 1u;
+    for (uint32_t iy = 0; iy < kLat; ++iy) {
+        for (uint32_t ix = 0; ix < kLon; ++ix) {
+            const uint32_t a = iy * stride + ix;
+            const uint32_t b = a + 1u;
+            const uint32_t c = a + stride;
+            const uint32_t d = c + 1u;
+            sphereIdx.push_back(a); sphereIdx.push_back(c); sphereIdx.push_back(b);
+            sphereIdx.push_back(b); sphereIdx.push_back(c); sphereIdx.push_back(d);
+        }
+    }
+
+    const float planePos[]{-8,-6,0, 8,-6,0, 8,6,0, -8,6,0};
+    const float planeNorm[]{0,0,1, 0,0,1, 0,0,1, 0,0,1};
+    const uint32_t quadIdx[]{0,1,2, 0,2,3};
+    const float maskPos[]{-0.7f,-0.7f,0, 0.7f,-0.7f,0, 0.7f,0.7f,0, -0.7f,0.7f,0};
+    const float maskNorm[]{0,0,1, 0,0,1, 0,0,1, 0,0,1};
+
+    std::vector<std::byte> blob;
+    auto appendBytes = [&](const void* data, size_t bytes) -> size_t {
+        while (blob.size() % 4u != 0u) { blob.push_back(std::byte{0}); }
+        const size_t offset = blob.size();
+        const auto* src = static_cast<const std::byte*>(data);
+        blob.insert(blob.end(), src, src + bytes);
+        return offset;
+    };
+    const size_t spPosOff = appendBytes(spherePos.data(), spherePos.size() * sizeof(float));
+    const size_t spNrmOff = appendBytes(sphereNorm.data(), sphereNorm.size() * sizeof(float));
+    const size_t spIdxOff = appendBytes(sphereIdx.data(), sphereIdx.size() * sizeof(uint32_t));
+    const size_t plPosOff = appendBytes(planePos, sizeof(planePos));
+    const size_t plNrmOff = appendBytes(planeNorm, sizeof(planeNorm));
+    const size_t plIdxOff = appendBytes(quadIdx, sizeof(quadIdx));
+    const size_t mkPosOff = appendBytes(maskPos, sizeof(maskPos));
+    const size_t mkNrmOff = appendBytes(maskNorm, sizeof(maskNorm));
+
+    std::ofstream bin(directory / "scene.bin", std::ios::binary);
+    bin.write(reinterpret_cast<const char*>(blob.data()), std::streamsize(blob.size()));
+    check(bin.good(), "Write packedViewLOD fixture binary");
+    bin.close();
+
+    Json doc{
+        {"asset", {{"version", "2.0"}}},
+        {"scene", 0},
+        {"scenes", Json::array({{{"nodes", Json::array({0, 1, 2, 3})}}})},
+        {"materials", Json::array({
+            {{"name", "OpaqueMatte"}, {"alphaMode", "OPAQUE"},
+             {"pbrMetallicRoughness", {{"baseColorFactor", {0.7, 0.7, 0.7, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 0.85}}}},
+            {{"name", "MaskedFoliage"}, {"alphaMode", "MASK"}, {"alphaCutoff", 0.5}, {"doubleSided", true},
+             {"pbrMetallicRoughness", {{"baseColorFactor", {0.4, 0.65, 0.35, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 0.75}}}}
+        })},
+        {"buffers", Json::array({{{"uri", "scene.bin"}, {"byteLength", blob.size()}}})},
+        {"bufferViews", Json::array({
+            {{"buffer", 0}, {"byteOffset", spPosOff}, {"byteLength", spherePos.size() * sizeof(float)}},
+            {{"buffer", 0}, {"byteOffset", spNrmOff}, {"byteLength", sphereNorm.size() * sizeof(float)}},
+            {{"buffer", 0}, {"byteOffset", spIdxOff}, {"byteLength", sphereIdx.size() * sizeof(uint32_t)}},
+            {{"buffer", 0}, {"byteOffset", plPosOff}, {"byteLength", sizeof(planePos)}},
+            {{"buffer", 0}, {"byteOffset", plNrmOff}, {"byteLength", sizeof(planeNorm)}},
+            {{"buffer", 0}, {"byteOffset", plIdxOff}, {"byteLength", sizeof(quadIdx)}},
+            {{"buffer", 0}, {"byteOffset", mkPosOff}, {"byteLength", sizeof(maskPos)}},
+            {{"buffer", 0}, {"byteOffset", mkNrmOff}, {"byteLength", sizeof(maskNorm)}}
+        })},
+        {"accessors", Json::array({
+            {{"bufferView", 0}, {"componentType", 5126}, {"count", spherePos.size() / 3u}, {"type", "VEC3"},
+             {"min", {-kRadius, -kRadius, -kRadius}}, {"max", {kRadius, kRadius, kRadius}}},
+            {{"bufferView", 1}, {"componentType", 5126}, {"count", sphereNorm.size() / 3u}, {"type", "VEC3"}},
+            {{"bufferView", 2}, {"componentType", 5125}, {"count", sphereIdx.size()}, {"type", "SCALAR"}},
+            {{"bufferView", 3}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"},
+             {"min", {-8.0, -6.0, 0.0}}, {"max", {8.0, 6.0, 0.0}}},
+            {{"bufferView", 4}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"}},
+            {{"bufferView", 5}, {"componentType", 5125}, {"count", 6}, {"type", "SCALAR"}},
+            {{"bufferView", 6}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"},
+             {"min", {-0.7, -0.7, 0.0}}, {"max", {0.7, 0.7, 0.0}}},
+            {{"bufferView", 7}, {"componentType", 5126}, {"count", 4}, {"type", "VEC3"}}
+        })},
+        {"meshes", Json::array({
+            {{"name", "LODSphere"}, {"primitives", Json::array({{
+                {"attributes", {{"POSITION", 0}, {"NORMAL", 1}}}, {"indices", 2}, {"material", 0}, {"mode", 4}}})}},
+            {{"name", "ReceiverPlane"}, {"primitives", Json::array({{
+                {"attributes", {{"POSITION", 3}, {"NORMAL", 4}}}, {"indices", 5}, {"material", 0}, {"mode", 4}}})}},
+            {{"name", "MaskCard"}, {"primitives", Json::array({{
+                {"attributes", {{"POSITION", 6}, {"NORMAL", 7}}}, {"indices", 5}, {"material", 1}, {"mode", 4}}})}}
+        })},
+        {"nodes", Json::array({
+            {{"name", "SphereNear"}, {"mesh", 0}, {"translation", {0.4, 0.0, 1.5}}},
+            {{"name", "SphereFar"}, {"mesh", 0}, {"translation", {2.6, 0.6, 1.5}}},
+            {{"name", "MaskCaster"}, {"mesh", 2}, {"translation", {-1.7, -0.2, 1.4}}},
+            {{"name", "Receiver"}, {"mesh", 1}}
+        })}
+    };
+    const auto path = directory / "scene.gltf";
+    std::ofstream(path) << doc.dump(2);
+    return path;
+}
+
+class VirtualShadowMapPackedViewLODTest final : public RHITest
+{
+public:
+    VirtualShadowMapPackedViewLODTest()
+    {
+        name = "virtual_shadow_map_shadow_lod_packed_views";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        const auto directory = std::filesystem::absolute(context.outputDirectory / "VirtualShadowMapPackedViewLOD");
+        std::filesystem::create_directories(directory);
+        Json report{{"passed", false}, {"partA", Json::array()}, {"partB", Json::object()}};
+        bench::ValidationRecorder validation;
+        const auto save = [&] { std::ofstream(directory / "VirtualShadowMapPackedViewLOD.json") << report.dump(2) << '\n'; };
+        try {
+            const auto source = writePackedViewLODFixture(directory / "Fixture");
+            const auto streamPath = directory / "PackedScene.meshstream.bin";
+            std::string log;
+            check(scene::buildMeshletStreamAssetOffline({.sourcePath = source, .outputPath = streamPath,
+                .compressionMode = scene::MeshletStreamPayloadCompression::Reference}, log), "Cook packedViewLOD fixture: " + log);
+
+            auto created = createDevice(RenderGraphPreviewRenderer::defaultDeviceDesc(
+                context.enableValidation, false, false, context.enableValidation, validation.sink()));
+            if (hasError(created, Error::Unsupported)) {
+                return RHITestResult::skip("Requires mesh shaders, bindless, and subgroup control");
+            }
+            check(created, "Create packedViewLOD device");
+            auto& device = **created;
+            if (!device.capabilities().computeSubgroupBallotArithmetic || device.capabilities().subgroupSize < 32u) {
+                return RHITestResult::skip("packedViewLOD requires Wave32+ compute subgroup ballot/arithmetic");
+            }
+
+            // ================================================================
+            // Part A: Direct VirtualShadowMaps::recordShared/projectShared A/B
+            // verifying packedViewLOD (collectLODStatistics=false) matches the
+            // unpacked reference bit-exactly across cold, warm, moving frames,
+            // and live collectLODStatistics false -> true -> false toggles.
+            // ================================================================
+            validation.phase("PartA-DirectPackedViewLOD");
+            {
+                LODCommands gpu(device);
+                std::unique_ptr<Streamer> streamer;
+                check(createStreamer(device, {.constantBufferSize = 1u << 20}).transform(
+                    [&](auto value) { streamer = std::move(value); }), "PartA streamer");
+                auto depth = device.createTexture({.usage = TextureUsageBits::Sampled | TextureUsageBits::TransferDestination,
+                    .format = Format::D32Sfloat, .width = kWidth, .height = kHeight});
+                check(depth, "PartA depth");
+                auto depthView = device.createTextureView(**depth, {.format = Format::D32Sfloat});
+                check(depthView, "PartA depth view");
+                auto depthUpload = device.createBuffer({.size = kPixels * sizeof(float),
+                    .usage = BufferUsageBits::TransferSource, .memoryLocation = MemoryLocation::HostUpload});
+                check(depthUpload, "PartA depth upload");
+                auto* depths = static_cast<float*>((*depthUpload)->map());
+                check(depths != nullptr, "Map PartA depth");
+                std::fill_n(depths, kPixels, (20.f - 8.f) / (20.f - 0.01f));
+                (*depthUpload)->flush(); (*depthUpload)->unmap();
+                gpu.begin();
+                const TextureBarrierDesc upBegin{.texture = depth->get(), .oldLayout = TextureLayout::Undefined,
+                    .newLayout = TextureLayout::TransferDestination, .after = {PipelineStageBits::Transfer, AccessBits::TransferWrite}};
+                check(gpu.commands->synchronize({.textures = {&upBegin, 1}}), "PartA depth begin");
+                check((*depthUpload)->slice().and_then([&](const auto& slice) {
+                    return gpu.commands->copyBufferToTexture({.texture = depth->get(), .buffer = slice, .width = kWidth, .height = kHeight});
+                }), "PartA depth copy");
+                const TextureBarrierDesc upReady{.texture = depth->get(), .oldLayout = TextureLayout::TransferDestination,
+                    .newLayout = TextureLayout::ShaderRead, .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                    .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead}};
+                check(gpu.commands->synchronize({.textures = {&upReady, 1}}), "PartA depth ready");
+                gpu.finish();
+
+                scene::SceneDocument scene;
+                check(scene.loadStreamMetadata(source), "PartA load metadata");
+                auto runtime = std::make_shared<MeshletStreamRuntime>();
+                runtime->setDebugReadbackEnabled(true);
+                check(runtime->initialize(device, {.sourcePath = source, .streamAssetPath = streamPath,
+                    .maxResidentBytes = 64ull << 20, .maxResidentPages = 128, .maxLockedFallbackPages = 128,
+                    .maxGpuPageRequests = 1024, .maxGpuPageUnloadRequests = 1024, .maxActiveGroups = 4096,
+                    .maxRasterCandidates = 4096, .maxTraversalWorkers = 64, .maxTraversalWorkItems = 4096,
+                    .pageLoadConcurrency = 0, .queuedFrameCount = 1}, log), "PartA runtime: " + log);
+                check(runtime->syncRuntimeScene(scene, log), "PartA sync scene: " + log);
+                for (uint32_t attempt = 0; attempt < 32 && !runtime->sceneReady(); ++attempt) {
+                    gpu.begin();
+                    check(streamer->beginFrame(gpu.frame), "PartA init frame");
+                    check(runtime->cmdLoadInitialResources(*gpu.commands, *streamer), "PartA init resources");
+                    gpu.finish(); streamer->endFrame(); runtime->prepareMaintenance();
+                }
+                check(runtime->sceneReady(), "PartA stream never became ready");
+
+                VirtualShadowMapSettings baseSettings;
+                baseSettings.pageSize = 64; baseSettings.virtualPagesPerAxis = 8; baseSettings.clipmapCount = 4;
+                baseSettings.firstClipmapExtent = 2.0f; baseSettings.physicalPageCount = 512; baseSettings.maxWorkItems = 1u << 20;
+                baseSettings.cacheEnabled = true; baseSettings.cacheLayering = true;
+                baseSettings.shadowLOD = true; baseSettings.shadowLODErrorTexels = 1.5f;
+                baseSettings.shadowLODWorldErrorTexels = 0.0f; baseSettings.shadowLODFineWorldErrorTexels = 0.0f;
+                baseSettings.shadowBias = 0.08f;
+                baseSettings.parallelStreamLOD = true; baseSettings.singleScanStreamLOD = true;
+
+                VirtualShadowMapLight sun;
+                sun.direction = {2.0f, -0.5f, -1.0f};
+                VirtualShadowMapCasterCache casterCache;
+                std::array<VirtualShadowMaps, 2> maps;
+                std::array<VirtualShadowMapPhysicalPool, 2> pools;
+
+                struct Step {
+                    const char* label;
+                    float eyeX;
+                    bool arm1CollectStats;
+                };
+                const std::array steps{
+                    Step{"ColdPacked", 0.4f, false},
+                    Step{"WarmPackedReuse", 0.4f, false},
+                    Step{"MovePackedDynamicOnly", 1.35f, false},
+                    Step{"LiveToggleToUnpacked", 1.35f, true},
+                    Step{"LiveToggleBackToPacked", 2.15f, false},
+                };
+
+                bool observedPartialViewBitmask = false;
+                for (const auto& step : steps) {
+                    RenderView camera;
+                    check(camera.setCamera({.eye = {step.eyeX, 0.0f, 8.0f}, .center = {step.eyeX, 0.0f, 0.0f},
+                        .nearPlane = 0.01f, .farPlane = 20.0f, .orthoHeight = 8.0f, .orthographic = true}), "PartA camera");
+
+                    struct ArmCapture {
+                        std::vector<uint32_t> selected;
+                        std::vector<uint32_t> lodStats;
+                        uint64_t selectionBytes = 0;
+                        bool hasStatsBuffer = false;
+                        LODCapture image;
+                    };
+                    std::array<ArmCapture, 2> armCap;
+                    uint32_t dynamicClusterCount = 0u, totalClusterCount = 0u, viewCount = 0u;
+
+                    for (uint32_t arm = 0; arm < 2; ++arm) {
+                        gpu.begin();
+                        if (arm == 0) {
+                            check(runtime->syncRuntimeScene(scene, log), "PartA sync");
+                            check(streamer->beginFrame(gpu.frame), "PartA beginFrame");
+                            MeshletStreamFrameDesc frame;
+                            frame.width = kWidth; frame.height = kHeight; frame.freezeRasterSnapshot = false;
+                            frame.camera.eye = {step.eyeX, 0.0f, 8.0f};
+                            frame.camera.center = {step.eyeX, 0.0f, 0.0f};
+                            check(runtime->cmdBeginFrame(*gpu.commands, *streamer, frame), "PartA cmdBeginFrame");
+                            check(streamer->copyStreamedData(*gpu.commands), "PartA uploads");
+                            check(runtime->cmdPreTraversal(*gpu.commands, frame), "PartA preTraversal");
+                            check(runtime->cmdPostTraversal(*gpu.commands), "PartA postTraversal");
+                            check(runtime->cmdEndFrame(*gpu.commands), "PartA cmdEndFrame");
+                        }
+                        check(runtime->cmdPrepareShadowGeometry(*gpu.commands), "PartA shadow geometry");
+                        auto stream = runtime->shadowGeometryResources();
+                        stream.owner = runtime;
+                        const VirtualShadowMapCasterSettings casterSettings{.instanceBuild = baseSettings.instanceBuild};
+                        auto base = casterCache.prepare(device, *gpu.commands, scene, &stream, log, casterSettings);
+                        check(base, "PartA caster base: " + log);
+                        auto selected = casterCache.prepareGPUShadowLOD(device, *gpu.commands, scene, &stream, *base, casterSettings, log);
+                        check(selected && selected->gpuLOD, "PartA GPU LOD: " + log);
+                        const auto& hierarchy = *selected->gpuLOD;
+                        check(hierarchy.maxGroupCount >= 2u && hierarchy.maxGroupCount <= 32u,
+                            "Packed fixture must have 2 <= maxGroupCount <= 32 to activate packedViewLOD");
+                        check(hierarchy.dynamicInstanceCount > 0u && hierarchy.dynamicInstanceCount < hierarchy.context.instanceCount,
+                            "Packed fixture must partition dynamic LOD instances ahead of constant base-only casters");
+                        check(hierarchy.dynamicClusterCount > 0u && hierarchy.dynamicClusterCount < hierarchy.context.clusterCount,
+                            "Packed fixture must exercise alwaysSelectedClusterBase");
+                        dynamicClusterCount = hierarchy.dynamicClusterCount;
+                        totalClusterCount = hierarchy.context.clusterCount;
+
+                        auto output = device.createTexture({.usage = TextureUsageBits::Storage | TextureUsageBits::TransferSource,
+                            .format = Format::R8Unorm, .width = kWidth, .height = kHeight, .layerCount = 1u});
+                        check(output, "PartA output texture");
+                        const TextureBarrierDesc outReady{.texture = output->get(), .oldLayout = TextureLayout::Undefined,
+                            .newLayout = TextureLayout::General, .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite}};
+                        check(gpu.commands->synchronize({.textures = {&outReady, 1}}), "PartA output ready");
+
+                        auto frameSettings = baseSettings;
+                        const bool collectStats = (arm == 0) ? true : step.arm1CollectStats;
+                        frameSettings.collectLODStatistics = collectStats;
+                        frameSettings.collectProjectionStatistics = collectStats;
+                        const std::array reqs{VirtualShadowMapFaceRequest{
+                            .shadow = &maps[arm], .light = sun, .output = {.shadow = output->get(), .layer = 0u}}};
+                        const auto view = camera.constants(gpu.index, kWidth, kHeight, kWidth, kHeight);
+                        auto results = VirtualShadowMaps::recordShared(pools[arm], device, *gpu.commands, **depthView, view,
+                            reqs, *selected, scene.materials(), {}, frameSettings, baseSettings.physicalPageCount, true, log);
+                        check(results && results->size() == 1u, "PartA recordShared: " + log);
+                        std::array projGroups{VirtualShadowMapProjectionGroup{}};
+                        projGroups[0].faces[0] = &maps[arm]; projGroups[0].results[0] = (*results)[0]; projGroups[0].faceCount = 1u;
+                        check(VirtualShadowMaps::projectShared(*gpu.commands, projGroups, log), "PartA projectShared: " + log);
+
+                        const auto& res = (*results)[0];
+                        viewCount = res.clipmapCount + 1u;
+                        armCap[arm].hasStatsBuffer = res.lodStatistics != nullptr;
+                        armCap[arm].selectionBytes = res.lodSelection->desc().size;
+                        const uint64_t expectedSelBytes = (collectStats ? uint64_t(viewCount) : 1ull) *
+                            uint64_t(res.lodClusterCount) * sizeof(uint32_t);
+                        check(armCap[arm].hasStatsBuffer == collectStats, "lodStatistics buffer presence mismatch");
+                        check(armCap[arm].selectionBytes >= expectedSelBytes, "lodSelection buffer smaller than expected");
+                        if (!collectStats) {
+                            // Packed mode allocates 1 uint per cluster (strictly smaller than viewCount * clusterCount).
+                            check(armCap[arm].selectionBytes < uint64_t(viewCount) * uint64_t(res.lodClusterCount) * sizeof(uint32_t),
+                                "packedViewLOD did not shrink lodSelection buffer below unpacked view-major size");
+                        }
+
+                        struct RB { std::unique_ptr<Buffer> buf; void* dst; uint64_t bytes; };
+                        std::vector<RB> rbs;
+                        auto copyBuf = [&](Buffer& src, void* dst, uint64_t bytes) {
+                            auto rb = device.createBuffer({.size = bytes, .usage = BufferUsageBits::TransferDestination,
+                                .memoryLocation = MemoryLocation::HostReadback});
+                            check(rb, "PartA readback buf");
+                            const BufferBarrierDesc b0{.buffer = &src,
+                                .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+                                .after = {PipelineStageBits::Transfer, AccessBits::TransferRead}, .range = {0, bytes}};
+                            check(gpu.commands->synchronize({.buffers = {&b0, 1}}), "PartA rb pre");
+                            auto s0 = src.slice({0, bytes}), d0 = (*rb)->slice();
+                            check(s0 && d0 && gpu.commands->copyBuffer(*s0, *d0), "PartA rb copy");
+                            const BufferBarrierDesc b1{.buffer = &src,
+                                .before = {PipelineStageBits::Transfer, AccessBits::TransferRead},
+                                .after = {PipelineStageBits::AllCommands, AccessBits::ShaderRead | AccessBits::ShaderWrite}, .range = {0, bytes}};
+                            check(gpu.commands->synchronize({.buffers = {&b1, 1}}), "PartA rb post");
+                            rbs.push_back({std::move(*rb), dst, bytes});
+                        };
+                        armCap[arm].selected.resize(size_t(expectedSelBytes / sizeof(uint32_t)));
+                        copyBuf(*res.lodSelection, armCap[arm].selected.data(), expectedSelBytes);
+                        if (collectStats) {
+                            armCap[arm].lodStats.resize(uint64_t(viewCount) * kVirtualShadowMapLODStatisticsWords);
+                            copyBuf(*res.lodStatistics, armCap[arm].lodStats.data(), armCap[arm].lodStats.size() * sizeof(uint32_t));
+                        }
+                        auto& img = armCap[arm].image;
+                        img.pages.resize(res.clipmapCount * baseSettings.virtualPagesPerAxis * baseSettings.virtualPagesPerAxis + 1u);
+                        copyBuf(*res.pageTable, img.pages.data(), img.pages.size() * sizeof(img.pages[0]));
+                        const auto atlasDesc = res.atlas->desc();
+                        img.atlasWidth = atlasDesc.width; img.physicalPagesX = res.physicalPagesX;
+                        img.atlas.resize(uint64_t(atlasDesc.width) * atlasDesc.height);
+                        img.visibility.resize(kPixels);
+                        auto copyTex = [&](Texture& tex, TextureLayout layout, void* dst, uint64_t bytes) {
+                            auto rb = device.createBuffer({.size = bytes, .usage = BufferUsageBits::TransferDestination,
+                                .memoryLocation = MemoryLocation::HostReadback});
+                            check(rb, "PartA tex rb");
+                            const auto d = tex.desc();
+                            const TextureBarrierDesc t0{.texture = &tex, .oldLayout = layout, .newLayout = TextureLayout::TransferSource,
+                                .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+                                .after = {PipelineStageBits::Transfer, AccessBits::TransferRead}};
+                            check(gpu.commands->synchronize({.textures = {&t0, 1}}), "PartA tex pre");
+                            check((*rb)->slice().and_then([&](const auto& sl) {
+                                return gpu.commands->copyTextureToBuffer({.texture = &tex, .buffer = sl, .width = d.width, .height = d.height});
+                            }), "PartA tex copy");
+                            const TextureBarrierDesc t1{.texture = &tex, .oldLayout = TextureLayout::TransferSource, .newLayout = layout,
+                                .before = {PipelineStageBits::Transfer, AccessBits::TransferRead},
+                                .after = {PipelineStageBits::AllCommands, AccessBits::ShaderRead}};
+                            check(gpu.commands->synchronize({.textures = {&t1, 1}}), "PartA tex post");
+                            rbs.push_back({std::move(*rb), dst, bytes});
+                        };
+                        copyTex(*res.atlas, TextureLayout::ShaderRead, img.atlas.data(), img.atlas.size() * sizeof(uint32_t));
+                        copyTex(**output, TextureLayout::General, img.visibility.data(), img.visibility.size());
+
+                        gpu.finish();
+                        for (auto& rb : rbs) {
+                            rb.buf->invalidate();
+                            const void* p = rb.buf->map(); check(p != nullptr, "Map PartA rb");
+                            std::memcpy(rb.dst, p, rb.bytes);
+                            rb.buf->unmap();
+                        }
+                        if (arm == 0) { streamer->endFrame(); }
+                        if (arm == 1) { runtime->prepareMaintenance(); }
+                    }
+
+                    // Compare unpacked vs packed cluster selection bit-for-bit across all views.
+                    const uint32_t allViewsMask = (1u << viewCount) - 1u;
+                    for (uint32_t c = 0; c < dynamicClusterCount; ++c) {
+                        if (!step.arm1CollectStats) {
+                            const uint32_t mask = armCap[1].selected[c];
+                            if (mask != 0u && mask != allViewsMask) { observedPartialViewBitmask = true; }
+                            for (uint32_t v = 0; v < viewCount; ++v) {
+                                const uint32_t refBit = armCap[0].selected[uint64_t(v) * totalClusterCount + c] ? 1u : 0u;
+                                const uint32_t gotBit = (mask >> v) & 1u;
+                                check(gotBit == refBit, std::string("packedViewLOD cluster bit mismatch at ") + step.label);
+                            }
+                        } else {
+                            for (uint32_t v = 0; v < viewCount; ++v) {
+                                check(armCap[1].selected[uint64_t(v) * totalClusterCount + c] ==
+                                      armCap[0].selected[uint64_t(v) * totalClusterCount + c],
+                                    std::string("Live-toggled unpacked cluster mismatch at ") + step.label);
+                            }
+                        }
+                    }
+                    if (step.arm1CollectStats) {
+                        check(armCap[1].lodStats == armCap[0].lodStats, "Live-toggled unpacked lodStatistics diverged from reference");
+                    }
+                    const auto shadowDiff = compareSameCut(armCap[0].image, armCap[1].image, baseSettings.pageSize);
+                    check(armCap[0].image.visibility == armCap[1].image.visibility,
+                        std::string("Shadow visibility differed between unpacked and packedViewLOD at ") + step.label);
+                    report["partA"].push_back({
+                        {"step", step.label}, {"arm1CollectStats", step.arm1CollectStats},
+                        {"arm0SelectionBytes", armCap[0].selectionBytes}, {"arm1SelectionBytes", armCap[1].selectionBytes},
+                        {"comparedDepthTexels", shadowDiff.at("comparedDepthTexels")},
+                        {"visibilityBytes", armCap[0].image.visibility.size()}});
+                    save();
+                }
+                check(observedPartialViewBitmask, "PartA did not observe distinct per-view bitmasks across clipmaps");
+                (void)device.waitIdle();
+            }
+
+            // ================================================================
+            // Part B: Full RenderGraphExecutor + VirtualShadowMapLightsPass
+            // compiled with enableDebugReadback=true (Editor default) and
+            // unconnected Shadows.lodStatistics / Shadows.statistics:
+            // verify live setDebugObserver(nullptr -> &observer -> nullptr)
+            // toggles GPU stats collection OFF -> ON -> OFF without recompile
+            // while keeping Output.color bit-exact.
+            // ================================================================
+            validation.phase("PartB-LiveDebugObserverToggle");
+            {
+                constexpr uint32_t kGraphW = 192u, kGraphH = 144u;
+                scene::SceneDocument scene;
+                check(scene.loadStreamMetadata(source), "PartB load metadata");
+                RenderSubsystemHost subsystemHost;
+                RenderWorld world;
+                RenderView view;
+                RenderGraphExecutor executor(subsystemHost, world);
+                executor.bindRuntimeScene(&scene);
+                executor.bindRenderView(&view);
+                world.setEnvironment({.enabled = false});
+                environment::WorldEnvironment env;
+                env.sun.enabled = true; env.sun.direction = float3(0.75f, -0.35f, -1.0f);
+                env.sun.illuminance = 3.f; env.sun.angularRadius = 0.02f;
+                env.moon.enabled = false;
+                check(world.setWorldEnvironment(env), "PartB setWorldEnvironment");
+                check(view.setRenderResolution(kGraphW, kGraphH), "PartB setRenderResolution");
+
+                Json shadowProps{
+                    {"enabled", true}, {"lightCapacity", 4}, {"physicalPageBudget", 512},
+                    {"pageSize", 64}, {"virtualPagesPerAxis", 8}, {"clipmapCount", 4},
+                    {"firstClipmapExtent", 2.0}, {"shadowBias", 0.08},
+                    {"cacheEnabled", true}, {"cacheLayering", true}, {"compactOutputs", true},
+                    {"filter", "pcf"}, {"pcfRadius", 1.25},
+                    {"shadowLOD", true}, {"shadowLODErrorTexels", 1.5},
+                    {"shadowLODWorldErrorTexels", 0.0}, {"shadowLODFineWorldErrorTexels", 0.0},
+                    {"shadowLODAllowMask", false}, {"parallelStreamLOD", true}};
+                auto graph = makeShadowLODLightsGraph(source, streamPath, kGraphW, kGraphH, 128, 128, 128, false, shadowProps, true);
+                const RenderGraphCompileOptions compileOptions{
+                    .extraOutputs = {"Output.color"},
+                    .enableDebugReadback = true,
+                };
+                check(executor.compile(device, graph, kGraphW, kGraphH, compileOptions, log), "PartB compile: " + log);
+                auto* graphicsQueue = device.getQueue(QueueType::Graphics);
+                check(graphicsQueue != nullptr, "PartB graphics queue");
+                const RenderGraphSubmitDesc submit{.graphicsQueue = graphicsQueue};
+
+                auto readOutputColor = [&]() -> std::vector<uint8_t> {
+                    const auto* res = executor.outputResource("Output.color");
+                    check(res && res->texture, "PartB Output.color missing");
+                    const auto d = res->texture->desc();
+                    const uint64_t bytes = uint64_t(d.width) * d.height * 4u;
+                    auto rb = device.createBuffer({.size = bytes, .usage = BufferUsageBits::TransferDestination,
+                        .memoryLocation = MemoryLocation::HostReadback});
+                    check(rb, "PartB Output.color readback");
+                    bench::GPUCommands cap(*graphicsQueue);
+                    check(cap.initialize(device), "PartB cap init");
+                    check(executor.transitionOutput(*cap.commands, "Output.color", ResourceState::TransferSource), "PartB transition Output.color");
+                    check((*rb)->slice().and_then([&](const auto& sl) {
+                        return cap.commands->copyTextureToBuffer({.texture = res->texture, .buffer = sl, .width = d.width, .height = d.height});
+                    }), "PartB copy Output.color");
+                    const BufferBarrierDesc host{.buffer = rb->get(),
+                        .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                        .after = {PipelineStageBits::Host, AccessBits::HostRead}};
+                    check(cap.commands->synchronize({.buffers = {&host, 1}}) && cap.submitAndWait(), "PartB submit Output.color");
+                    (*rb)->invalidate();
+                    const void* p = (*rb)->map(); check(p != nullptr, "Map PartB Output.color");
+                    std::vector<uint8_t> out(static_cast<size_t>(bytes));
+                    std::memcpy(out.data(), p, static_cast<size_t>(bytes));
+                    (*rb)->unmap();
+                    return out;
+                };
+
+                auto readLODStatsDirect = [&]() -> std::array<uint32_t, 32> {
+                    const auto* res = executor.outputResource("Shadows.lodStatistics");
+                    check(res && res->buffer, "PartB Shadows.lodStatistics missing");
+                    constexpr uint64_t bytes = 32u * sizeof(uint32_t);
+                    auto rb = device.createBuffer({.size = bytes, .usage = BufferUsageBits::TransferDestination,
+                        .memoryLocation = MemoryLocation::HostReadback});
+                    check(rb, "PartB lodStatistics readback");
+                    bench::GPUCommands cap(*graphicsQueue);
+                    check(cap.initialize(device), "PartB lod cap init");
+                    const BufferBarrierDesc b0{.buffer = res->buffer,
+                        .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+                        .after = {PipelineStageBits::Transfer, AccessBits::TransferRead}, .range = {0, bytes}};
+                    check(cap.commands->synchronize({.buffers = {&b0, 1}}), "PartB lod pre");
+                    auto src = res->buffer->slice({0, bytes}), dst = (*rb)->slice();
+                    check(src && dst && cap.commands->copyBuffer(*src, *dst), "PartB lod copy");
+                    const BufferBarrierDesc host{.buffer = rb->get(),
+                        .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                        .after = {PipelineStageBits::Host, AccessBits::HostRead}};
+                    check(cap.commands->synchronize({.buffers = {&host, 1}}) && cap.submitAndWait(), "PartB lod submit");
+                    (*rb)->invalidate();
+                    const void* p = (*rb)->map(); check(p != nullptr, "Map PartB lodStatistics");
+                    std::array<uint32_t, 32> words{};
+                    std::memcpy(words.data(), p, bytes);
+                    (*rb)->unmap();
+                    return words;
+                };
+
+                auto setCam = [&](float eyeX) {
+                    check(view.setCamera({.eye = {eyeX, -0.5f, 7.5f}, .center = {eyeX * 0.5f, 0.0f, 0.5f},
+                        .fovDegrees = 50.0f, .nearPlane = 0.05f, .farPlane = 40.0f}), "PartB setCamera");
+                };
+                auto runFrame = [&]() {
+                    check(executor.execute(submit), "PartB execute");
+                    check(executor.waitForSubmittedWork(5'000'000'000ull), "PartB wait");
+                };
+
+                // Phase 1: No debug observer, enableDebugReadback=true -> uncollected GPU LOD stats (packedViewLOD active).
+                setCam(0.2f);
+                runFrame();
+                runFrame();
+                setCam(1.1f);
+                runFrame();
+                const auto phase1Color = readOutputColor();
+                const auto phase1Stats = readLODStatsDirect();
+                check(phase1Stats[0] == 3u && phase1Stats[1] == 1u, "Phase 1 lodStatistics header missing");
+                check(phase1Stats[4] == 0u, "Phase 1 without debugObserver should skip GPU LOD statistics collection");
+
+                // Phase 2: Attach debugObserver at runtime WITHOUT recompiling -> GPU LOD stats turn ON, color stays bit-exact.
+                ShadowLODStudyObserver observer;
+                observer.captureTextures = true;
+                struct ExecutorObserverGuard {
+                    RenderGraphExecutor& executor;
+                    ~ExecutorObserverGuard() { executor.setDebugObserver(nullptr); }
+                } observerGuard{executor};
+                check(!executor.setDebugObserver(&observer) && executor.compiled(),
+                    "Attaching debugObserver to enableDebugReadback graph must not force recompile");
+                runFrame(); // Same camera as end of Phase 1 (eyeX = 1.1f)
+                const auto phase2SteadyColor = readOutputColor();
+                const auto phase2ObsStats = observer.readTyped<uint32_t>("Shadows.lodStatistics");
+                const auto phase2Shadows = observer.readTyped<uint8_t>("Shadows.shadows");
+                uint64_t shadowedPx = 0u, litPx = 0u;
+                for (uint32_t p = 0; p < kGraphW * kGraphH && p < phase2Shadows.size(); ++p) {
+                    if (phase2Shadows[p] < 128u) { ++shadowedPx; } else { ++litPx; }
+                }
+                check(shadowedPx > 100u && litPx > 100u,
+                    "PartB sun light did not cast non-trivial shadows onto the scene (shadowed=" +
+                    std::to_string(shadowedPx) + ", lit=" + std::to_string(litPx) + ")");
+                check(phase2ObsStats.size() >= 32u && phase2ObsStats[0] == 3u && phase2ObsStats[1] == 1u,
+                    "Phase 2 observer lodStatistics header invalid");
+                check(phase2ObsStats[4] > 0u && phase2ObsStats[5] > 0u,
+                    "Phase 2 live-attached debugObserver did not activate GPU LOD statistics collection");
+                check(phase2SteadyColor == phase1Color,
+                    "Output.color differed between packedViewLOD (Phase 1) and live-attached observer unpacked LOD (Phase 2)");
+                setCam(1.9f);
+                runFrame();
+                const auto phase2MovedColor = readOutputColor();
+                const auto phase2MovedStats = observer.readTyped<uint32_t>("Shadows.lodStatistics");
+                check(phase2MovedStats[4] > 0u && phase2MovedStats[5] > 0u,
+                    "Phase 2 moved-camera frame lost GPU LOD statistics collection");
+
+                // Phase 3: Detach debugObserver at runtime WITHOUT recompiling -> returns cleanly to packedViewLOD.
+                check(!executor.setDebugObserver(nullptr) && executor.compiled(),
+                    "Detaching debugObserver must not force recompile");
+                runFrame(); // Same camera as end of Phase 2 (eyeX = 1.9f)
+                const auto phase3SteadyColor = readOutputColor();
+                const auto phase3Stats = readLODStatsDirect();
+                check(phase3SteadyColor == phase2MovedColor,
+                    "Output.color differed after live detaching debugObserver (Phase 3 vs Phase 2)");
+                check(phase3Stats[0] == 3u && phase3Stats[1] == 1u && phase3Stats[4] == 0u,
+                    "Phase 3 after detaching debugObserver did not resume skipping unconsumed GPU LOD stats");
+                setCam(0.6f);
+                runFrame();
+
+                report["partB"] = {
+                    {"phase1SelectedClusters", phase1Stats[4]},
+                    {"phase2ObserverSelectedClusters", phase2ObsStats[4]},
+                    {"phase2ObserverSelectedTriangles", phase2ObsStats[5]},
+                    {"phase3SelectedClusters", phase3Stats[4]},
+                    {"phase1To2ColorBitExact", phase2SteadyColor == phase1Color},
+                    {"phase2To3ColorBitExact", phase3SteadyColor == phase2MovedColor}};
+                (void)device.waitIdle();
+            }
+
+            report["validation"] = validation.snapshot();
+            check(!validation.failed(), "packedViewLOD Vulkan validation error");
+            report["passed"] = true;
+            save();
+            return RHITestResult::pass("packedViewLOD 10x packed bitmask selection matches unpacked reference bit-exactly and live setDebugObserver toggles GPU stats OFF->ON->OFF without recompile or VVL errors");
+        } catch (const std::exception& e) {
+            report["error"] = e.what();
+            report["validation"] = validation.snapshot();
+            save();
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(VirtualShadowMapPackedViewLODTest);
 
 } // namespace vsm_lod_tests
 } // namespace

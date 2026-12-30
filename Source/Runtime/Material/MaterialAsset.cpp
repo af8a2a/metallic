@@ -734,8 +734,10 @@ bool lowerMaterialInstance(const ResolvedMaterialInstance& instance, const Mater
         candidate.alphaMode = mode == "opaque" ? "OPAQUE" : mode == "mask" ? "MASK" : "BLEND";
         candidate.doubleSided = instance.features.at("doubleSided").get<bool>();
         candidate.unlit = instance.features.at("unlit").get<bool>();
+        bool gf2Toon = false;
         if (slab || value) {
             const auto ir = render::MaterialValueIR::parse(candidate.valueProgram);
+            gf2Toon = ir.isGF2Toon();
             require(!candidate.unlit &&
                 (candidate.transmissionFactor == 0 || (!slab && ir.outputs().contains("attenuationColor"))) &&
                 candidate.diffuseTransmissionFactor == 0, "IR assets require lit Surface; transmission requires explicit OpenPBR attenuationColor");
@@ -791,6 +793,14 @@ bool lowerMaterialInstance(const ResolvedMaterialInstance& instance, const Mater
             const render::TextureColorMetadata defaultMeta =
                 (validated.is_object() && validated.contains("colorSpace")) ? render::ksRGBColorTexture : render::TextureColorMetadata{};
             candidate.customTextures[i] = lowerTexture(validated, resolver, defaultMeta);
+        }
+        if (gf2Toon) {
+            const auto bound = [&](size_t slot) { return candidate.customTextures[slot].textureIndex >= 0; };
+            const float row = candidate.valueParameters[4 * 4 + 3];
+            require(row >= 0 && row < 1 && (row == 0 || bound(1)),
+                "GF2Toon requires a normalized ramp row and customTexture1 for a nonzero row");
+            require(!bound(0) || bound(3), "GF2Toon face SDF requires customTexture3 (omni map)");
+            require(!bound(3) || bound(2), "GF2Toon face/hair maps require customTexture2 (UV1 lookup)");
         }
         require(scene::validMaterialProperties(candidate), "Resolved material is invalid");
         output = std::move(candidate);

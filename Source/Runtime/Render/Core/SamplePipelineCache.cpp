@@ -4,6 +4,7 @@
 #include "Runtime/Render/Core/ShaderRegistry.h"
 #include "Runtime/Render/Core/ShaderRequests.h"
 #include "Runtime/Render/GAPI/PipelineStateHash.h"
+#include "Runtime/Render/GAPI/Vulkan/DescriptorHeapShaderABI.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanDeviceExtensions.h"
 #include "Runtime/Render/GAPI/Vulkan/VulkanNative.h"
 #include "Runtime/Render/RenderGraph/RenderGraphNode.h"
@@ -53,6 +54,57 @@ std::string hashWords(std::span<const uint32_t> spirv)
 std::string recipeName(PipelineRecipeType type, uint64_t hash)
 {
     return std::to_string(static_cast<uint32_t>(type)) + "-" + std::to_string(hash) + ".recipe.json";
+}
+
+bool recipePushDataAbiMatches(const PipelineRecipe& recipe, std::string& reason)
+{
+    reason.clear();
+    if (!recipe.usesBindlessHeap) {
+        if (recipe.bindlessUserPushDataSize != 0u) {
+            reason = "non-bindless recipe declares non-zero bindlessUserPushDataSize";
+            return false;
+        }
+        return true;
+    }
+    if (recipe.type == PipelineRecipeType::Compute) {
+        if ((recipe.bindlessUserPushDataSize & 3u) != 0u) {
+            reason = "unaligned bindlessUserPushDataSize";
+            return false;
+        }
+        return vulkan::validateBindlessPushDataSize(
+            recipe.computeShader.spirv,
+            recipe.computeShader.entryPoint.c_str(),
+            recipe.bindlessUserPushDataSize,
+            reason);
+    }
+    if (recipe.type == PipelineRecipeType::Graphics) {
+        for (const PipelineRecipeShader* stage : {
+                 &recipe.vertexShader, &recipe.taskShader, &recipe.meshShader, &recipe.fragmentShader}) {
+            if (stage->spirv.empty()) { continue; }
+            uint32_t requiredBytes = 0;
+            if (!vulkan::inspectSpirvPushConstantSize(
+                    stage->spirv, stage->entryPoint.c_str(), requiredBytes, reason)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return true;
+}
+
+std::string recipeShaderLabel(const PipelineRecipe& recipe)
+{
+    if (recipe.type == PipelineRecipeType::Compute) {
+        return !recipe.computeShader.sourceEntryPoint.empty()
+            ? recipe.computeShader.sourceEntryPoint : recipe.computeShader.entryPoint;
+    }
+    for (const PipelineRecipeShader* stage : {
+             &recipe.meshShader, &recipe.vertexShader, &recipe.fragmentShader, &recipe.taskShader}) {
+        if (!stage->spirv.empty()) {
+            return !stage->sourceEntryPoint.empty() ? stage->sourceEntryPoint : stage->entryPoint;
+        }
+    }
+    return "<unnamed>";
 }
 
 Json shaderRequest(const SlangShaderDesc& desc, const std::string& identity)
@@ -151,6 +203,7 @@ struct SamplePipelineCache::Prefetch {
     std::unordered_set<std::string> observedSourceIdentities;
     std::unordered_set<std::string> currentShaders;
     std::vector<ParsedRecipe> recipes;
+    std::vector<std::string> evictedPipelineNames;
     std::vector<std::string> deferredNames;
     size_t shaderCompilations = 0;
     size_t skippedShaders = 0;
@@ -290,6 +343,8 @@ std::shared_ptr<SamplePipelineCache::Prefetch> SamplePipelineCache::prefetch(std
     struct CandidateFile {
         std::string name;
         std::optional<PipelineRecipe> recipe;
+        std::string shaderLabel;
+        std::string evictionReason;
     };
     std::vector<CandidateFile> candidates;
     std::unordered_set<std::string> seenManifestNames;
@@ -326,6 +381,12 @@ std::shared_ptr<SamplePipelineCache::Prefetch> SamplePipelineCache::prefetch(std
             } else {
                 return;
             }
+            std::string pushReason;
+            if (!recipePushDataAbiMatches(*recipe, pushReason)) {
+                candidate.shaderLabel = recipeShaderLabel(*recipe);
+                candidate.evictionReason = std::move(pushReason);
+                return;
+            }
             candidate.recipe = std::move(*recipe);
         };
         const size_t parseThreads = std::min(workerBudget, candidates.size());
@@ -352,6 +413,11 @@ std::shared_ptr<SamplePipelineCache::Prefetch> SamplePipelineCache::prefetch(std
         if (candidate.recipe) {
             result->recipes.push_back({std::move(candidate.name), std::move(*candidate.recipe)});
         } else {
+            if (!candidate.evictionReason.empty()) {
+                spdlog::info("[Sample PSO] Evicting stale recipe '{}' ({}): {}",
+                    candidate.name, candidate.shaderLabel, candidate.evictionReason);
+            }
+            result->evictedPipelineNames.push_back(std::move(candidate.name));
             ++result->skippedPipelines;
         }
     }
@@ -384,6 +450,7 @@ void SamplePipelineCache::Recording::warmup(const std::shared_ptr<Prefetch>& pre
     size_t skippedShaders = 0;
     size_t skippedPipelines = 0;
     std::vector<PipelineWarmupJob> jobs;
+    std::vector<std::string> evictedRecipeFiles;
     std::vector<std::string> deferredNames;
 
     if (prefetched && prefetched->directory == directory) {
@@ -393,6 +460,7 @@ void SamplePipelineCache::Recording::warmup(const std::shared_ptr<Prefetch>& pre
         shaderCompilations = prefetched->shaderCompilations;
         skippedShaders = prefetched->skippedShaders;
         skippedPipelines = prefetched->skippedPipelines;
+        evictedRecipeFiles = prefetched->evictedPipelineNames;
         deferredNames = prefetched->deferredNames;
 
         std::vector<std::optional<PipelineWarmupJob>> prepared(prefetched->recipes.size());
@@ -441,9 +509,13 @@ void SamplePipelineCache::Recording::warmup(const std::shared_ptr<Prefetch>& pre
             for (size_t idx = 0; idx < prefetched->recipes.size(); ++idx) { prepareFromPrefetch(idx); }
         }
         jobs.reserve(prepared.size());
-        for (auto& slot : prepared) {
-            if (slot) { jobs.push_back(std::move(*slot)); }
-            else { ++skippedPipelines; }
+        for (size_t idx = 0; idx < prepared.size(); ++idx) {
+            if (prepared[idx]) {
+                jobs.push_back(std::move(*prepared[idx]));
+            } else {
+                evictedRecipeFiles.push_back(prefetched->recipes[idx].name);
+                ++skippedPipelines;
+            }
         }
     } else {
         const auto path = directory / "manifest.json";
@@ -530,6 +602,8 @@ void SamplePipelineCache::Recording::warmup(const std::shared_ptr<Prefetch>& pre
         struct CandidateRecipe {
             std::string name;
             std::optional<PipelineWarmupJob> job;
+            std::string shaderLabel;
+            std::string evictionReason;
         };
         std::vector<CandidateRecipe> candidates;
         std::unordered_set<std::string> seenManifestNames;
@@ -556,6 +630,12 @@ void SamplePipelineCache::Recording::warmup(const std::shared_ptr<Prefetch>& pre
                 if (!recipe || candidate.name != recipeName(recipe->type, recipe->expectedPsoHash)) { return; }
                 if (recipe->type == PipelineRecipeType::Compute) {
                     if (recipe->computeShader.spirv.empty() || !stageMatchesCurrent(recipe->computeShader)) { return; }
+                    std::string pushReason;
+                    if (!recipePushDataAbiMatches(*recipe, pushReason)) {
+                        candidate.shaderLabel = recipeShaderLabel(*recipe);
+                        candidate.evictionReason = std::move(pushReason);
+                        return;
+                    }
                     auto module = registry.getShaderModule(*device, {
                         .spirv = recipe->computeShader.spirv,
                         .debugName = recipe->computeShader.sourceEntryPoint.c_str(),
@@ -578,6 +658,12 @@ void SamplePipelineCache::Recording::warmup(const std::shared_ptr<Prefetch>& pre
                         !stageMatchesCurrent(recipe->taskShader) ||
                         !stageMatchesCurrent(recipe->meshShader) ||
                         !stageMatchesCurrent(recipe->fragmentShader)) {
+                        return;
+                    }
+                    std::string pushReason;
+                    if (!recipePushDataAbiMatches(*recipe, pushReason)) {
+                        candidate.shaderLabel = recipeShaderLabel(*recipe);
+                        candidate.evictionReason = std::move(pushReason);
                         return;
                     }
                     candidate.job = PipelineWarmupJob{
@@ -610,6 +696,11 @@ void SamplePipelineCache::Recording::warmup(const std::shared_ptr<Prefetch>& pre
             if (candidate.job) {
                 jobs.push_back(std::move(*candidate.job));
             } else {
+                if (!candidate.evictionReason.empty()) {
+                    spdlog::info("[Sample PSO] Evicting stale recipe '{}' ({}): {}",
+                        candidate.name, candidate.shaderLabel, candidate.evictionReason);
+                }
+                evictedRecipeFiles.push_back(std::move(candidate.name));
                 ++skippedPipelines;
             }
         }
@@ -672,7 +763,11 @@ void SamplePipelineCache::Recording::warmup(const std::shared_ptr<Prefetch>& pre
         }
 
         for (auto& job : jobs) {
-            if (!job.succeeded) { ++skippedPipelines; continue; }
+            if (!job.succeeded) {
+                evictedRecipeFiles.push_back(std::move(job.name));
+                ++skippedPipelines;
+                continue;
+            }
             if (job.computePipeline) { computePipelines.push_back(std::move(job.computePipeline)); }
             if (job.graphicsPipeline) { graphicsPipelines.push_back(std::move(job.graphicsPipeline)); }
             pipelineKeys.insert(job.name);
@@ -685,6 +780,36 @@ void SamplePipelineCache::Recording::warmup(const std::shared_ptr<Prefetch>& pre
     }
 
     dirty = skippedShaders != 0 || skippedPipelines != 0;
+    if (dirty || !evictedRecipeFiles.empty()) {
+        size_t removedFiles = 0;
+        for (const auto& evictedName : evictedRecipeFiles) {
+            if (pipelineKeys.contains(evictedName)) { continue; }
+            const std::filesystem::path filename(evictedName);
+            if (filename.empty() || filename != filename.filename() || filename.extension() != ".json") { continue; }
+            std::error_code removeError;
+            if (std::filesystem::remove(directory / filename, removeError) && !removeError) {
+                ++removedFiles;
+            }
+        }
+        const auto manifestPath = directory / "manifest.json";
+        try {
+            if (pipelineNames.empty() || sourceRequests.empty()) {
+                std::error_code removeError;
+                std::filesystem::remove(manifestPath, removeError);
+                spdlog::info("[Sample PSO] Cleared stale manifest '{}' (evictedFiles={})",
+                    manifestPath.string(), removedFiles);
+            } else {
+                writeManifest(manifestPath, {{"version", kManifestVersion}, {"sample", sampleId},
+                    {"shaders", sourceRequests}, {"pipelines", pipelineNames}});
+                spdlog::info("[Sample PSO] Pruned stale manifest '{}' (shaders={}, pipelines={}, evictedFiles={})",
+                    manifestPath.string(), sourceRequests.size(), pipelineNames.size(), removedFiles);
+            }
+            dirty = false;
+        } catch (const std::exception& error) {
+            spdlog::warn("[Sample PSO] Could not rewrite pruned manifest '{}': {}",
+                manifestPath.string(), error.what());
+        }
+    }
     spdlog::info("[Sample PSO] End warmup '{}' shaders={} sourceCompiles={} compute={} graphics={} skippedShaders={} skippedPipelines={} budgetDeferred={} ms={:.1f}",
         sampleId, sourceRequests.size(), shaderCompilations, computePipelines.size(), graphicsPipelines.size(), skippedShaders,
         skippedPipelines, pipelineNames.size() - computePipelines.size() - graphicsPipelines.size(),

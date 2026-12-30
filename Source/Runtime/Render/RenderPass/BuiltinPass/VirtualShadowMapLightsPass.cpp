@@ -208,6 +208,8 @@ public:
             runtimeFloatSetting("shadowLODErrorTexels", "Shadow LOD Error (texels)", 1, 0, 16),
             runtimeFloatSetting("shadowLODWorldErrorTexels", "Directional Coarse LOD World Error (texels)", VirtualShadowMapSettings{}.shadowLODWorldErrorTexels, 0, 16),
             runtimeFloatSetting("shadowLODFineWorldErrorTexels", "Directional Fine LOD World Error (texels)", VirtualShadowMapSettings{}.shadowLODFineWorldErrorTexels, 0, 16),
+            runtimeFloatSetting("shadowMinInstanceTexels", "Directional Fine Min Instance Extent (texels)", VirtualShadowMapSettings{}.minInstanceTexels, 0, 64),
+            runtimeBoolSetting("shadowLODAllowMask", "Allow Shadow LOD on MASK Casters", false),
             runtimeBoolSetting("forceRedraw", "Force Shadow Redraw", false),
             runtimeIntSetting("physicalPageBudget", "Total Physical Page Budget", 256, 0, 262144),
             runtimeBoolSetting("demandDrivenBudget", "Distribute Pages by Receiver Demand", true),
@@ -435,6 +437,9 @@ public:
         }
         settings.forceRedraw = boolProperty(&properties, "forceRedraw", false);
         settings.collectGPUWork = collectGPUWork_;
+        settings.collectLODStatistics = context.isOutputGraphConsumed("lodStatistics") || context.debugEnabled();
+        settings.collectProjectionStatistics = context.isOutputGraphConsumed("statistics") || context.debugEnabled();
+        settings.minInstanceTexels = std::max(0.0f, properties.value("shadowMinInstanceTexels", settings.minInstanceTexels));
         settings.collectReceiverCoverage = receiverCoverageRecords_;
         settings.profileBuildSubstages = boolProperty(&properties, "benchmarkBuildSubstages", false);
         settings.optimizeProjectionStatistics = boolProperty(&properties, "benchmarkProjectionStatistics", settings.optimizeProjectionStatistics);
@@ -807,6 +812,7 @@ public:
                     .subdivisionDepth = properties.value("tessellationSubdivisionDepth", 0u), .displacementTextures = displacementTextures,
                     .texturePublicationRevision = textureDependent ? materialResources.materialTexturePublicationRevision() : 0,
                     .instanceBuild = settings.instanceBuild || casterHierarchy, .hierarchyHZB = casterHierarchy,
+                    .shadowLODAllowMask = boolProperty(&properties, "shadowLODAllowMask", false),
                     .materialTextureRevisions = textureRevisions};
                 CPUProfileScope casterCPU(cpu, "VSM prepare base casters");
                 const MeshletStreamShadowGeometryView* activeStream = scene->hasStreamGeometry()
@@ -826,6 +832,9 @@ public:
                     casters = casterCache_.prepareGPUShadowLOD(*device_, commands, *scene,
                         activeStream, *casters, casterSettings, log, cpu);
                     if (!casters) { spdlog::error("VirtualShadowMapLightsPass shadow LOD: {}", log); return makeError(casters.error()); }
+                }
+                if (activeStream != nullptr && activeStream->owner != nullptr && casters->observedStreamPages) {
+                    activeStream->owner->setShadowObservedPageMask(casters->observedStreamPages);
                 }
                 if (settings.streamCandidateCache && activeStream != nullptr &&
                     casters->streamed && !casters->displacedGeometry) {
@@ -933,10 +942,12 @@ public:
                 if (auto recorded = resolution_.record(*device_, commands, *sharedResults, budget, &physicalPool_, motionBiased); !recorded) {
                     return recorded;
                 }
-                cpuPhase.next("Record VSM LOD statistics");
-                auto aggregatedLOD = VirtualShadowMaps::aggregateLODStatistics(*device_, commands, *sharedResults, lodStatisticsPipeline_, log);
-                if (!aggregatedLOD) { spdlog::error("VirtualShadowMapLightsPass LOD statistics: {}", log); return makeError(aggregatedLOD.error()); }
-                gpuLODStatistics = *aggregatedLOD;
+                if (settings.collectLODStatistics) {
+                    cpuPhase.next("Record VSM LOD statistics");
+                    auto aggregatedLOD = VirtualShadowMaps::aggregateLODStatistics(*device_, commands, *sharedResults, lodStatisticsPipeline_, log);
+                    if (!aggregatedLOD) { spdlog::error("VirtualShadowMapLightsPass LOD statistics: {}", log); return makeError(aggregatedLOD.error()); }
+                    gpuLODStatistics = *aggregatedLOD;
+                }
                 cpuPhase.next("Prepare VSM publication records");
                 size_t resultIndex = 0;
                 for (uint32_t index : order) {

@@ -67,7 +67,7 @@ if ! PYTHON_CMD=$(resolve_python3); then
 fi
 
 # Redirect stdin from /dev/null so git push ref lines remain intact for git-lfs below.
-"$PYTHON_CMD" -B "$REPO_ROOT/Tools/RunCIStaticAudits.py" --root "$REPO_ROOT" < /dev/null
+"$PYTHON_CMD" -B "$REPO_ROOT/Tools/RunCIStaticAudits.py" --root "$REPO_ROOT" --pre-push < /dev/null
 
 # Preserve standard Git LFS pre-push hook behavior.
 command -v git-lfs >/dev/null 2>&1 || {

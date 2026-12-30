@@ -79,8 +79,8 @@ void printRhiUsage()
         "  --rhi-bindless           Enable bindless heap without Streamline\n"
         "  --rhi-optimal-layouts    Force optimal layouts on the shared test device\n"
         "  --rhi-realtime           Enable the realtime raster + DLSS test device\n"
-        "  --rhi-nsight-capture     Inject Nsight Graphics before creating test devices\n"
-        "  --rhi-nsight-export      Also export a Sponza realtime frame for replay testing\n"
+        "  --rhi-nsight-capture     Inject Nsight Graphics for local diagnostics\n"
+        "  --rhi-nsight-export      Inject and export a portable Sponza realtime frame\n"
         "  --rhi-async-compute      Enable an independent compute queue like the editor\n"
         "  --rhi-aftermath          Enable Aftermath GPU crash diagnostics like the editor\n"
         "  --rhi-require-all        Fail with non-zero exit if any selected test is skipped\n"
@@ -274,6 +274,10 @@ public:
             return;
         }
 
+        if (options_.enableAftermath && !render::vulkan::deviceCapabilities(*device_).aftermath) {
+            skipReason_ = "Requested Nsight Aftermath diagnostics are unavailable";
+            return;
+        }
         graphicsQueue_ = device_->getQueue(render::QueueType::Graphics);
         if (graphicsQueue_ == nullptr) {
             setupFailure_ = "no graphics queue is available";
@@ -833,12 +837,19 @@ int main(int argc, char** argv)
     render::profiling::NsightGraphicsCapture nsightCapture;
     if (options.enableNsightCapture && !GTEST_FLAG_GET(list_tests)) {
         std::string error;
+        // Nsight write-watch adds a host import to dedicated allocations,
+        // which violates VUID-VkMemoryAllocateInfo-pNext-02806 under validation.
+        // Nsight 2026.4.0/1 retains VkEvents for portable CLAS tracking until
+        // device destruction. Only exported captures need cross-machine replay.
         if (!nsightCapture.initializeBeforeGraphics(
-                {.outputDirectory = options.outputDirectory / "nsight", .showHud = false}, error)) {
+                {.outputDirectory = options.outputDirectory / "nsight", .showHud = false,
+                    .disableVulkanWriteWatch = options.enableValidation,
+                    .nonPortable = !options.exportNsightCapture}, error)) {
             spdlog::error("RHI Nsight Graphics capture initialization failed: {}", error);
             return 1;
         }
-        spdlog::info("RHI Nsight Graphics capture injection enabled before test device creation");
+        spdlog::info("RHI Nsight Graphics capture injection enabled before test device creation (portable={})",
+            options.exportNsightCapture);
     }
 
     registerRhiTests();

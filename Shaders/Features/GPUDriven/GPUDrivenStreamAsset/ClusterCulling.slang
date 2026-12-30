@@ -263,7 +263,10 @@ void cullStreamClusterCandidates(uint3 group, uint lane, GPUDrivenStreamAssetPus
     // Publish exactly the same survivors/records without a geometry-classify dispatch.
     float maxPixels = asfloat(bins[kHybridBinMaxPixelsWord]);
     if (maxPixels == 0.0) {
-        if (visible) { hybridClassifyCluster(bins, kHybridHardwareBin, bins[hybridCandidateBase(capacity) + candidate * 2u], candidate); }
+        if (visible) {
+            uint hwBin = resolveStreamHardwareBin(cluster.instanceFlags, cullInfo.classificationFlags);
+            hybridClassifyCluster(bins, hwBin, bins[hybridCandidateBase(capacity) + candidate * 2u], candidate);
+        }
         return;
     }
     StructuredBuffer<ViewConstants> views =
@@ -290,7 +293,10 @@ void cullStreamClusterCandidates(uint3 group, uint lane, GPUDrivenStreamAssetPus
         }
     }
     if (fastHardware || fastSoftware) {
-        hybridClassifyCluster(bins, fastHardware ? kHybridHardwareBin : kHybridSoftwareBin,
+        uint targetBin = fastHardware
+            ? resolveStreamHardwareBin(cluster.instanceFlags, cullInfo.classificationFlags)
+            : kHybridSoftwareBin;
+        hybridClassifyCluster(bins, targetBin,
             bins[hybridCandidateBase(capacity) + candidate * 2u], candidate);
     }
     // These counters are diagnostic until stable binning replaces all five.

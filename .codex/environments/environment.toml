@@ -125,6 +125,11 @@ icon = "run"
 command = "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File ./scripts/RunMetallic.ps1 -Target HighQualityCharacter"
 
 [[actions]]
+name = "HighQualityCharacter - Lisbeth GF2 Toon"
+icon = "run"
+command = "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command \"& './scripts/RunMetallic.ps1' -Target HighQualityCharacter -ProgramArguments @('--character', 'lisbethgf2', '--pose', 'bind')\""
+
+[[actions]]
 name = "HighQualityCharacter - Gemini Walk"
 icon = "run"
 command = "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command \"& './scripts/RunMetallic.ps1' -Target HighQualityCharacter -ProgramArguments @('--lumen-dlss', '--lookdev-preset', 'Asset/Characters/Gemini/GeminiWalk.lookdev_preset.json')\""

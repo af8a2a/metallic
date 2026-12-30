@@ -313,6 +313,9 @@ Result<> StreamAssemblyRuntime::rebuildSlotTable(std::string& log)
             std::memcmp(inst.currWorld2, inst.prevWorld2, sizeof(inst.currWorld2)) != 0 ||
             std::memcmp(inst.currWorld3, inst.prevWorld3, sizeof(inst.currWorld3)) != 0;
 
+        const bool hasVoxelProxy =
+            desc.voxelClusterIndex != METALLIC_STREAM_ASSEMBLY_INVALID_INDEX ||
+            desc.ultraFarVoxelClusterIndex != METALLIC_STREAM_ASSEMBLY_INVALID_INDEX;
         const bool keepBase = desc.basePrimitiveIndex != METALLIC_STREAM_ASSEMBLY_INVALID_INDEX &&
             ((desc.flags & METALLIC_STREAM_ASSEMBLY_FLAG_KEEP_BASE_WHEN_EXPANDED) != 0u || desc.partCount == 0u);
         if (keepBase) {
@@ -332,6 +335,7 @@ Result<> StreamAssemblyRuntime::rebuildSlotTable(std::string& log)
             sh.templateInstanceIndex = inst.templateInstanceIndex;
             sh.visible = visible;
             sh.dynamic = instDynamic;
+            sh.hasVoxelProxy = hasVoxelProxy;
             transformWorldSphereAabb(
                 inst.currWorld0, inst.currWorld1, inst.currWorld2, inst.currWorld3,
                 desc.boundsCenterX, desc.boundsCenterY, desc.boundsCenterZ, desc.boundsRadius,
@@ -390,6 +394,7 @@ Result<> StreamAssemblyRuntime::rebuildSlotTable(std::string& log)
             sh.templateInstanceIndex = inst.templateInstanceIndex;
             sh.visible = visible;
             sh.dynamic = instDynamic || partSkinned || partWind;
+            sh.hasVoxelProxy = hasVoxelProxy;
             transformWorldSphereAabb(
                 inst.currWorld0, inst.currWorld1, inst.currWorld2, inst.currWorld3,
                 ax, ay, az, partAsmRadius, extraPad, sh.boundsMin, sh.boundsMax);

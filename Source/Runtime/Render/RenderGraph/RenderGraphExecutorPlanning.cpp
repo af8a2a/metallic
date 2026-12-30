@@ -445,6 +445,8 @@ void RenderGraphExecutor::Impl::buildPassThroughAndLivenessPlan(
     outputAliases.clear();
     unusedPassFields.clear();
     consumedOutputs.clear();
+    graphConsumedOutputs.clear();
+    proceduralAccelerationStructureOutputs.clear();
 
     const RenderGraphCompileContext compileContext{
         .device = &graphDevice,
@@ -528,8 +530,23 @@ void RenderGraphExecutor::Impl::buildPassThroughAndLivenessPlan(
                 }
             }
 
+            if (passThrough.readsInput) {
+                const bool inputReadOnly =
+                    inField->access == RenderGraphResourceAccess::TextureSampleRead ||
+                    inField->access == RenderGraphResourceAccess::TextureSampleReadGeneral ||
+                    inField->access == RenderGraphResourceAccess::TextureStorageRead ||
+                    inField->access == RenderGraphResourceAccess::TextureTransferRead ||
+                    inField->access == RenderGraphResourceAccess::BufferShaderRead ||
+                    inField->access == RenderGraphResourceAccess::BufferStorageRead ||
+                    inField->access == RenderGraphResourceAccess::BufferConstantRead ||
+                    inField->access == RenderGraphResourceAccess::BufferTransferRead ||
+                    inField->access == RenderGraphResourceAccess::BufferIndirectRead;
+                if (!inputReadOnly) { continue; }
+            }
             outputAliases.emplace(outputFull, canonical);
-            unusedPassFields.insert(makeFieldUsageKey(node.name, RenderGraphFieldVisibility::Input, inField->name));
+            if (!passThrough.readsInput) {
+                unusedPassFields.insert(makeFieldUsageKey(node.name, RenderGraphFieldVisibility::Input, inField->name));
+            }
             unusedPassFields.insert(makeFieldUsageKey(node.name, RenderGraphFieldVisibility::Output, outField->name));
         }
     }
@@ -538,12 +555,18 @@ void RenderGraphExecutor::Impl::buildPassThroughAndLivenessPlan(
         for (const RenderGraphField& field : node.reflection.fields()) {
             if (field.isTemporal() || field.visibility != RenderGraphFieldVisibility::Output) { continue; }
             const std::string outFull = makeRenderGraphFieldName(node.name, field.name);
-            const bool externallyObserved = field.presentationOutput ||
-                debugReadback ||
+            const bool explicitlyExported = field.presentationOutput ||
                 isOutputMarked(graph, outFull) ||
                 std::find(options.extraOutputs.begin(), options.extraOutputs.end(), outFull) != options.extraOutputs.end();
+            const bool externallyObserved = explicitlyExported || debugReadback;
             if (externallyObserved) {
                 consumedOutputs.insert(std::string(canonicalResourceName(outFull)));
+            }
+            if (explicitlyExported) {
+                graphConsumedOutputs.insert(std::string(canonicalResourceName(outFull)));
+            }
+            if (field.resourceType == RenderGraphResourceType::AccelerationStructure && explicitlyExported) {
+                proceduralAccelerationStructureOutputs.insert(std::string(canonicalResourceName(outFull)));
             }
         }
     }
@@ -556,7 +579,16 @@ void RenderGraphExecutor::Impl::buildPassThroughAndLivenessPlan(
             continue;
         }
         const std::string srcFull = makeRenderGraphFieldName(edge.srcPass, edge.srcField);
-        consumedOutputs.insert(std::string(canonicalResourceName(srcFull)));
+        const std::string canonicalSrc(canonicalResourceName(srcFull));
+        consumedOutputs.insert(canonicalSrc);
+        graphConsumedOutputs.insert(canonicalSrc);
+        if (const RenderGraphField* dstField = reflectedField(
+                edge.dstPass, edge.dstField, RenderGraphFieldVisibility::Input);
+            dstField != nullptr &&
+            dstField->resourceType == RenderGraphResourceType::AccelerationStructure &&
+            !dstField->accelerationStructureTriangleOnly) {
+            proceduralAccelerationStructureOutputs.insert(canonicalSrc);
+        }
     }
 }
 
@@ -642,6 +674,8 @@ void RenderGraphExecutor::Impl::rebuildInputAliases(const RenderGraph& graph, co
     outputAliases.clear();
     unusedPassFields.clear();
     consumedOutputs.clear();
+    graphConsumedOutputs.clear();
+    proceduralAccelerationStructureOutputs.clear();
     for (const RenderGraphEdge& edge : graph.edges()) {
         if (!activeGraph.activePasses.contains(edge.srcPass) ||
             !activeGraph.activePasses.contains(edge.dstPass)) {

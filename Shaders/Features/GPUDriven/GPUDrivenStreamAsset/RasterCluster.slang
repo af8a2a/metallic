@@ -19,12 +19,26 @@ public static const uint kStreamClusterIndexMask = 0x1fu;
 public static const uint kStreamClusterFlagPositionStride3 = 1u << 29u;
 public static const uint kStreamClusterFlagReflected = 1u << 30u;
 public static const uint kStreamClassificationFusedHeuristic = 1u << 1u;
+public static const uint kStreamClassificationSplitHardware  = 1u << 2u;
 public static const uint kStreamAssemblyGroupFlagLateRecovered = 1u << 9u;
 public static const uint kStreamAssemblyGroupFlagHasMatFlags   = 1u << 10u;
 public static const uint kStreamAssemblyGroupFlagDoubleSided   = 1u << 11u;
 public static const uint kStreamAssemblyGroupFlagAlphaMasked   = 1u << 12u;
 public static const uint kStreamAssemblyGroupFlagAlphaBlend    = 1u << 13u;
 public static const uint kStreamVertexFlagAssemblyPart         = 1u << 2u;
+
+public uint resolveStreamHardwareBin(uint instanceFlags, uint classificationFlags)
+{
+    if ((classificationFlags & kStreamClassificationSplitHardware) == 0u) {
+        return kHybridHardwareBin;
+    }
+    if ((instanceFlags & kInstanceAlphaCoverage) != 0u) {
+        return kHybridHardwareAlphaBin;
+    }
+    return (instanceFlags & kInstanceDoubleSided) != 0u
+        ? kHybridHardwareTwoSidedBin
+        : kHybridHardwareBin;
+}
 
 public uint resolveStreamGroupInstanceFlags(uint groupFlags, uint baseInstanceFlags)
 {
@@ -186,12 +200,27 @@ public bool streamSphereFusedSoftware(StreamClusterCullInfo cull, ViewConstants 
     return spherePx <= maxPixels * scaleFactor;
 }
 
+// Compact 64 B current-frame world transform + metadata (omits prevWorld0..3 to keep VGPR/LDS lean).
+public struct StreamRasterWorldInfo
+{
+    public float3 world0;
+    public uint pageIndex;
+    public float3 world1;
+    public uint gpuSceneInstanceIndex;
+    public float3 world2;
+    public uint materialIndex;
+    public float3 world3;
+    public uint flags;
+};
+
 // Geometry-only cluster loader for prebinned/already-visible raster & tessellation
 // stages: skips params struct copy, bounding-sphere transform, frustum/cone/HZB
-// culling, and page requests.
-public bool loadStreamRasterCluster(uint localRecordIndex, GPUDrivenStreamAssetPush push, out StreamRasterCluster output)
+// culling, page requests, and unused prevWorld0..3 reads.
+public bool loadStreamRasterClusterWithWorld(uint localRecordIndex, GPUDrivenStreamAssetPush push,
+    out StreamRasterCluster output, out StreamRasterWorldInfo outWorld)
 {
     output = (StreamRasterCluster)0;
+    outWorld = (StreamRasterWorldInfo)0;
     StructuredBuffer<uint> pageWords =
         resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.pageBuffer));
     StructuredBuffer<GPUDrivenStreamAssetActiveGroup> activeGroups =
@@ -218,7 +247,9 @@ public bool loadStreamRasterCluster(uint localRecordIndex, GPUDrivenStreamAssetP
     }
 
     uint maxActiveGroupClusters = max(activeHeader[0].maxActiveGroupClusters, 1u);
-    uint activeGroupIndex = localRecordIndex / maxActiveGroupClusters;
+    uint activeGroupIndex = (maxActiveGroupClusters & (maxActiveGroupClusters - 1u)) == 0u
+        ? (localRecordIndex >> firstbitlow(maxActiveGroupClusters))
+        : (localRecordIndex / maxActiveGroupClusters);
     uint clusterIndex = localRecordIndex - activeGroupIndex * maxActiveGroupClusters;
     if (activeGroupIndex >= min(activeHeader[0].activeGroupCount, activeHeader[0].activeGroupCapacity)) {
         return false;
@@ -226,26 +257,33 @@ public bool loadStreamRasterCluster(uint localRecordIndex, GPUDrivenStreamAssetP
 
     uint pageIndex = activeGroups[activeGroupIndex].pageIndex;
     uint instanceIndex = activeGroups[activeGroupIndex].gpuSceneInstanceIndex;
+    uint groupFlags = activeGroups[activeGroupIndex].flags;
     if (pageIndex >= paramsBuffer[0].scenePageCount ||
         instanceIndex == kInvalidClusterIndex ||
         clusterIndex >= activeGroups[activeGroupIndex].clusterCount ||
         clusterIndex >= 32u ||
-        (activeGroups[activeGroupIndex].flags & (kActiveGroupLoadRequest | kActiveGroupUnloadRequest)) != 0u ||
+        (groupFlags & (kActiveGroupLoadRequest | kActiveGroupUnloadRequest)) != 0u ||
         ((activeGroups[activeGroupIndex].clusterSelectionMask >> clusterIndex) & 1u) == 0u) {
         return false;
     }
 
-    uint instanceBufferHandle = rasterBindingsBuffer[0].gpuSceneInstanceBuffer;
     uint instanceFlags = 0u;
-    if (instanceBufferHandle != 0xffffffffu) {
-        StructuredBuffer<GPUDrivenPreviewInstance> instances =
-            resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewInstance>>(instanceBufferHandle));
-        uint count, stride;
-        instances.GetDimensions(count, stride);
-        if (instanceIndex >= count) { return false; }
-        instanceFlags = instances[instanceIndex].identity.w;
+    if ((groupFlags & (kStreamAssemblyGroupFlagPart | kStreamAssemblyGroupFlagHasMatFlags)) ==
+        (kStreamAssemblyGroupFlagPart | kStreamAssemblyGroupFlagHasMatFlags)) {
+        // Assembly parts carry validated material flags in group.flags; skip random GPUScene read.
+        instanceFlags = resolveStreamGroupInstanceFlags(groupFlags, 0u);
+    } else {
+        uint instanceBufferHandle = rasterBindingsBuffer[0].gpuSceneInstanceBuffer;
+        if (instanceBufferHandle != 0xffffffffu) {
+            StructuredBuffer<GPUDrivenPreviewInstance> instances =
+                resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewInstance>>(instanceBufferHandle));
+            uint count, stride;
+            instances.GetDimensions(count, stride);
+            if (instanceIndex >= count) { return false; }
+            instanceFlags = instances[instanceIndex].identity.w;
+        }
+        instanceFlags = resolveStreamGroupInstanceFlags(groupFlags, instanceFlags);
     }
-    instanceFlags = resolveStreamGroupInstanceFlags(activeGroups[activeGroupIndex].flags, instanceFlags);
 
     GPUDrivenStreamAssetPageTableEntry pageEntry = pageTable[pageIndex];
     uint pageState = streamPageState(pageEntry);
@@ -297,13 +335,14 @@ public bool loadStreamRasterCluster(uint localRecordIndex, GPUDrivenStreamAssetP
         vertexCount > payloadVertexCount - vertexOffset ||
         clusterTriangleCount > kMaxMeshletTriangles ||
         triangleOffset > triangleIndexCount ||
-        clusterTriangleCount > (triangleIndexCount - triangleOffset) / 3u) {
+        clusterTriangleCount * 3u > triangleIndexCount - triangleOffset) {
         return false;
     }
 
     float3 w0 = activeGroups[activeGroupIndex].world0.xyz;
     float3 w1 = activeGroups[activeGroupIndex].world1.xyz;
     float3 w2 = activeGroups[activeGroupIndex].world2.xyz;
+    float3 w3 = activeGroups[activeGroupIndex].world3.xyz;
     bool reflected = dot(cross(w0, w1), w2) < 0.0;
 
     output.groupIndex = activeGroupIndex;
@@ -315,6 +354,111 @@ public bool loadStreamRasterCluster(uint localRecordIndex, GPUDrivenStreamAssetP
     output.instanceFlags = instanceFlags;
     output.packedMeta = packStreamClusterMeta(vertexCount, clusterTriangleCount, clusterIndex, stride3, reflected);
     output.viewConstantsBuffer = rasterBindingsBuffer[0].viewConstantsBuffer;
+    outWorld.world0 = w0;
+    outWorld.pageIndex = pageIndex;
+    outWorld.world1 = w1;
+    outWorld.gpuSceneInstanceIndex = instanceIndex;
+    outWorld.world2 = w2;
+    outWorld.materialIndex = activeGroups[activeGroupIndex].materialIndex;
+    outWorld.world3 = w3;
+    outWorld.flags = groupFlags;
+    return true;
+}
+
+public bool loadStreamRasterCluster(uint localRecordIndex, GPUDrivenStreamAssetPush push, out StreamRasterCluster output)
+{
+    StreamRasterWorldInfo ignoredWorld;
+    return loadStreamRasterClusterWithWorld(localRecordIndex, push, output, ignoredWorld);
+}
+
+// Fast pre-validated cluster loader for kHybridSoftwareBin consumers (already validated by
+// loadStreamRasterClusterForCullFast in the same command buffer): skips paramsBuffer reads,
+// 9-word payload header re-validation, and all 32-bit integer divisions.
+public bool loadStreamRasterClusterPrevalidated(uint localRecordIndex, GPUDrivenStreamAssetPush push,
+    out StreamRasterCluster output, out StreamRasterWorldInfo outWorld)
+{
+    output = (StreamRasterCluster)0;
+    outWorld = (StreamRasterWorldInfo)0;
+    StructuredBuffer<GPUDrivenStreamAssetActiveHeader> activeHeader =
+        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetActiveHeader>>(push.activeHeaderBuffer));
+    uint maxActiveGroupClusters = max(activeHeader[0].maxActiveGroupClusters, 1u);
+    uint activeGroupIndex = (maxActiveGroupClusters & (maxActiveGroupClusters - 1u)) == 0u
+        ? (localRecordIndex >> firstbitlow(maxActiveGroupClusters))
+        : (localRecordIndex / maxActiveGroupClusters);
+    uint clusterIndex = localRecordIndex - activeGroupIndex * maxActiveGroupClusters;
+    if (activeGroupIndex >= min(activeHeader[0].activeGroupCount, activeHeader[0].activeGroupCapacity)) {
+        return false;
+    }
+
+    StructuredBuffer<GPUDrivenStreamAssetActiveGroup> activeGroups =
+        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetActiveGroup>>(push.activeGroupBuffer));
+    uint pageIndex = activeGroups[activeGroupIndex].pageIndex;
+    uint groupFlags = activeGroups[activeGroupIndex].flags;
+    uint instanceIndex = activeGroups[activeGroupIndex].gpuSceneInstanceIndex;
+    float3 w0 = activeGroups[activeGroupIndex].world0.xyz;
+    float3 w1 = activeGroups[activeGroupIndex].world1.xyz;
+    float3 w2 = activeGroups[activeGroupIndex].world2.xyz;
+    float3 w3 = activeGroups[activeGroupIndex].world3.xyz;
+
+    StructuredBuffer<GPUDrivenStreamAssetRasterBindings> rasterBindingsBuffer =
+        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetRasterBindings>>(push.rasterBindingsBuffer));
+    uint recordBase = rasterBindingsBuffer[0].visibleRecordBase;
+    uint viewConstantsBuffer = rasterBindingsBuffer[0].viewConstantsBuffer;
+
+    uint instanceFlags = 0u;
+    if ((groupFlags & (kStreamAssemblyGroupFlagPart | kStreamAssemblyGroupFlagHasMatFlags)) ==
+        (kStreamAssemblyGroupFlagPart | kStreamAssemblyGroupFlagHasMatFlags)) {
+        instanceFlags = resolveStreamGroupInstanceFlags(groupFlags, 0u);
+    } else {
+        uint instanceBufferHandle = rasterBindingsBuffer[0].gpuSceneInstanceBuffer;
+        if (instanceBufferHandle != 0xffffffffu) {
+            StructuredBuffer<GPUDrivenPreviewInstance> instances =
+                resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewInstance>>(instanceBufferHandle));
+            instanceFlags = instances[instanceIndex].identity.w;
+        }
+        instanceFlags = resolveStreamGroupInstanceFlags(groupFlags, instanceFlags);
+    }
+
+    StructuredBuffer<GPUDrivenStreamAssetPageTableEntry> pageTable =
+        resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetPageTableEntry>>(push.pageTableBuffer));
+    uint pageDeviceOffset = streamPageDeviceOffset(pageTable[pageIndex]);
+    uint pageWord = pageDeviceOffset >> 2u;
+
+    StructuredBuffer<uint> pageWords =
+        resolveUniform(ResourceHandle<StructuredBuffer<uint>>(push.pageBuffer));
+    uint clusterOffsetBytes = pageWords[pageWord + 9u];
+    uint positionOffsetBytes = pageWords[pageWord + 10u];
+    uint triangleOffsetBytes = pageWords[pageWord + 11u];
+    bool stride3 = pageWords[pageWord + 20u] == kPayloadFormatFloat32x3;
+    uint positionStrideWords = stride3 ? 3u : 4u;
+
+    uint clusterWord = pageWord + (clusterOffsetBytes >> 2u) + clusterIndex * kPayloadClusterWords;
+    uint vertexOffset = pageWords[clusterWord + 0u];
+    uint vertexCount = pageWords[clusterWord + 1u];
+    uint triangleOffset = pageWords[clusterWord + 2u];
+    uint clusterTriangleCount = pageWords[clusterWord + 3u];
+    if (vertexCount == 0u || vertexCount > kMaxMeshletVertices || clusterTriangleCount > kMaxMeshletTriangles) {
+        return false;
+    }
+
+    bool reflected = dot(cross(w0, w1), w2) < 0.0;
+    output.groupIndex = activeGroupIndex;
+    output.pageWord = pageWord;
+    output.positionWord = pageWord + (positionOffsetBytes >> 2u) + vertexOffset * positionStrideWords;
+    output.vertexOffset = vertexOffset;
+    output.triangleBaseByte = pageDeviceOffset + triangleOffsetBytes + triangleOffset;
+    output.recordIndex = recordBase + localRecordIndex;
+    output.instanceFlags = instanceFlags;
+    output.packedMeta = packStreamClusterMeta(vertexCount, clusterTriangleCount, clusterIndex, stride3, reflected);
+    output.viewConstantsBuffer = viewConstantsBuffer;
+    outWorld.world0 = w0;
+    outWorld.pageIndex = pageIndex;
+    outWorld.world1 = w1;
+    outWorld.gpuSceneInstanceIndex = instanceIndex;
+    outWorld.world2 = w2;
+    outWorld.materialIndex = 0u;
+    outWorld.world3 = w3;
+    outWorld.flags = groupFlags;
     return true;
 }
 
@@ -462,7 +606,7 @@ public bool loadStreamRasterClusterForCull(uint localRecordIndex, bool testVisib
         vertexCount > payloadVertexCount - vertexOffset ||
         clusterTriangleCount > kMaxMeshletTriangles ||
         triangleOffset > triangleIndexCount ||
-        clusterTriangleCount > (triangleIndexCount - triangleOffset) / 3u) {
+        clusterTriangleCount * 3u > triangleIndexCount - triangleOffset) {
         return false;
     }
     float3 localSphereCenter = float3(
@@ -597,13 +741,18 @@ public bool loadStreamRasterClusterForCullFast(uint localRecordIndex, StreamCull
         resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenStreamAssetActiveGroup>>(push.activeGroupBuffer));
     GPUDrivenStreamAssetActiveGroup group = activeGroups[activeGroupIndex];
     uint instanceFlags = 0u;
-    if (cache.gpuSceneInstanceBuffer != 0xffffffffu) {
-        if (group.gpuSceneInstanceIndex >= cache.instanceCount) { return false; }
-        StructuredBuffer<GPUDrivenPreviewInstance> instances =
-            resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewInstance>>(cache.gpuSceneInstanceBuffer));
-        instanceFlags = instances[group.gpuSceneInstanceIndex].identity.w;
+    if ((group.flags & (kStreamAssemblyGroupFlagPart | kStreamAssemblyGroupFlagHasMatFlags)) ==
+        (kStreamAssemblyGroupFlagPart | kStreamAssemblyGroupFlagHasMatFlags)) {
+        instanceFlags = resolveStreamGroupInstanceFlags(group.flags, 0u);
+    } else {
+        if (cache.gpuSceneInstanceBuffer != 0xffffffffu) {
+            if (group.gpuSceneInstanceIndex >= cache.instanceCount) { return false; }
+            StructuredBuffer<GPUDrivenPreviewInstance> instances =
+                resolveUniform(ResourceHandle<StructuredBuffer<GPUDrivenPreviewInstance>>(cache.gpuSceneInstanceBuffer));
+            instanceFlags = instances[group.gpuSceneInstanceIndex].identity.w;
+        }
+        instanceFlags = resolveStreamGroupInstanceFlags(group.flags, instanceFlags);
     }
-    instanceFlags = resolveStreamGroupInstanceFlags(group.flags, instanceFlags);
     if (group.pageIndex >= cache.scenePageCount ||
         group.gpuSceneInstanceIndex == kInvalidClusterIndex ||
         clusterIndex >= group.clusterCount ||
@@ -691,7 +840,7 @@ public bool loadStreamRasterClusterForCullFast(uint localRecordIndex, StreamCull
         vertexCount > payloadVertexCount - vertexOffset ||
         clusterTriangleCount > kMaxMeshletTriangles ||
         triangleOffset > triangleIndexCount ||
-        clusterTriangleCount > (triangleIndexCount - triangleOffset) / 3u) {
+        clusterTriangleCount * 3u > triangleIndexCount - triangleOffset) {
         return false;
     }
 

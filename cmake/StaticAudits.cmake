@@ -1,16 +1,17 @@
 include_guard(GLOBAL)
 
-# Enforce the 6 CI static source/shader/color/boundary audits during local and CI builds.
+# Enforce the 8 CI static source/shader/color/boundary/pipeline/unity audits during local and CI builds.
 # Keeps MetallicShaderCodegen and ShaderCompilerBuildIdentity untouched so shader cache
 # identity remains invariant.
 option(METALLIC_ENFORCE_CI_AUDITS_ON_BUILD
-    "Enforce CI static repository, color, shader, and boundary audits during every build"
+    "Enforce CI static repository, color, shader, boundary, pipeline, and unity audits during every build"
     ON)
 
 if(METALLIC_ENFORCE_CI_AUDITS_ON_BUILD AND NOT Python3_FOUND)
     message(FATAL_ERROR
         "METALLIC_ENFORCE_CI_AUDITS_ON_BUILD=ON requires Python 3 to run CI static audits "
-        "(CheckRepositoryConventions.py, CheckShaderModules.py, CheckSceneStreamingBoundary.py). "
+        "(CheckRepositoryConventions.py, CheckShaderModules.py, CheckSceneStreamingBoundary.py, "
+        "CheckPipelineInventory.py, CheckUnityBuildCollisions.py). "
         "Pass -DPython3_EXECUTABLE=<path> or set -DMETALLIC_ENFORCE_CI_AUDITS_ON_BUILD=OFF to opt out locally.")
 endif()
 
@@ -75,10 +76,30 @@ if(Python3_FOUND)
         VERBATIM
     )
 
+    add_custom_target(MetallicStaticAuditPipelineInventory
+        COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_SOURCE_DIR}/Tools/CheckPipelineInventory.py"
+            --root "${CMAKE_SOURCE_DIR}"
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        COMMENT "Running CI static audit: PipelineInventory"
+        VERBATIM
+    )
+
+    add_custom_target(MetallicStaticAuditUnityBuildCollisions
+        COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_SOURCE_DIR}/Tools/CheckUnityBuildCollisions.py"
+            --root "${CMAKE_SOURCE_DIR}"
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        COMMENT "Running CI static audit: UnityBuildCollisions"
+        VERBATIM
+    )
+
     list(APPEND _metallic_ci_static_audit_targets
         MetallicStaticAuditShaderModules
         MetallicStaticAuditRepositoryConventions
         MetallicStaticAuditSceneStreamingBoundary
+        MetallicStaticAuditPipelineInventory
+        MetallicStaticAuditUnityBuildCollisions
     )
 endif()
 

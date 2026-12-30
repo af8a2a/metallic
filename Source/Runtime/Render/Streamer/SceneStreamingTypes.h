@@ -65,6 +65,7 @@ struct PreparedSceneResources {
     std::filesystem::path streamAssetPath;
     std::shared_ptr<MeshletStreamRuntime> geometry;
     std::vector<uint32_t> geometryOwnerMask;
+    uint64_t geometryOwnerMaskRevision = 0;
     uint32_t mappedInstanceCount = 0;
     TextureFeedbackResources textureFeedback;
     bool textureFeedbackEnabled = false;

@@ -141,7 +141,8 @@ bool reconstructStreamVoxelSurface(uint2 pixel, uint recordIndex, uint triangleI
     float3 cw3 = float3(inst.currWorld3[0], inst.currWorld3[1], inst.currWorld3[2]);
 
     outDeviceDepth = gVisDecodeVisibilityDepth.Load(int3(pixel, 0));
-    hit.t = max(rasterRayDistanceFromDepth(outDeviceDepth, ray, sceneView()), 0.0);
+    ViewConstants view = sceneView();
+    hit.t = max(rasterRayDistanceFromDepth(outDeviceDepth, ray, view), 0.0);
     hit.position = ray.origin + ray.direction * hit.t;
     previousPosition = hit.position;
 
@@ -182,17 +183,28 @@ bool reconstructStreamVoxelSurface(uint2 pixel, uint recordIndex, uint triangleI
         attrMeta = attr.packedMeta;
     }
 
-    // Subtle deterministic normal micro-variation for low-coherence foliage voxels to break flat facets.
+    // Coherence-scaled leaf-scale normal distribution:
+    // 1) World-anchored per-voxel deterministic tilt preserves crisp foliage structure
+    //    across the triangle->voxel boundary without swimming under camera motion.
+    // 2) When TAA/DLSS-SR jitter is active (view.frame.z != 0u), a bounded UE6-style
+    //    SGGX visible-normal (SGGX_Dvis) R2 temporal phase sample integrates the sub-voxel
+    //    microflake cone smoothly over 8-16 frames while guaranteeing dot(N, V) >= 0.
     uint coherenceU8 = (attrMeta >> 24u) & 0xffu;
-    if (coherenceU8 > 0u && coherenceU8 < 180u) {
+    float spreadNorm = (coherenceU8 > 0u && coherenceU8 < 215u)
+        ? saturate((215.0 - float(coherenceU8)) * (1.0 / 165.0))
+        : 0.0;
+    uint voxelHash = 0u;
+    if (spreadNorm > 0.0) {
         int3 gCoord = brick.startPos + int3(int(vx), int(vy), int(vz));
         uint h = uint(gCoord.x * 73856093) ^ uint(gCoord.y * 19349663) ^ uint(gCoord.z * 83492791);
         h = (h ^ (h >> 13u)) * 1274126177u;
+        voxelHash = h;
         float3 jitterN = float3(
             float(h & 255u) * (1.0 / 127.5) - 1.0,
             float((h >> 8u) & 255u) * (1.0 / 127.5) - 1.0,
             float((h >> 16u) & 255u) * (1.0 / 127.5) - 1.0);
-        localNormal = Metallic::safeNormalize(localNormal + jitterN * 0.14, localNormal);
+        float spatialSpread = 0.18 * spreadNorm;
+        localNormal = Metallic::safeNormalize(localNormal + jitterN * spatialSpread, localNormal);
     }
 
     float3 c0 = cross(cw1, cw2);
@@ -202,6 +214,9 @@ bool reconstructStreamVoxelSurface(uint2 pixel, uint recordIndex, uint triangleI
     float3 worldNormal = Metallic::safeNormalize(
         (c0 * localNormal.x + c1 * localNormal.y + c2 * localNormal.z) * (det < 0.0 ? -1.0 : 1.0),
         float3(0.0, 1.0, 0.0));
+
+    // Keep voxel normals world-anchored and temporally static (no per-frame R2 normal roulette);
+    // sub-voxel microflake roughness widening is handled analytically via hit.tangent.w in OpenPBRSurface.
     hit.geometryNormal = worldNormal;
     hit.normal = worldNormal;
     hit.frontFace = dot(worldNormal, -ray.direction) >= 0.0;

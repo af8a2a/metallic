@@ -47,10 +47,12 @@ public:
     Buffer* visibleBricksBuffer() const;
     Buffer* dynamicInstancesBuffer() const;
     Buffer* statsBuffer() const;
+    Buffer* proxyStatsBuffer() const;
     uint32_t dynamicInstanceCapacity() const;
     uint32_t visibleBrickCapacity() const;
     uint32_t dynamicInstancesHandle() const;
     uint32_t statsHandle() const;
+    uint32_t proxyStatsHandle() const;
 
 private:
     struct Impl;

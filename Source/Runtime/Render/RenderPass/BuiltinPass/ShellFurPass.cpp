@@ -1754,6 +1754,7 @@ public:
         auto hzbPipe = ShaderRegistry::instance().getComputePipeline(*device_, ComputePipelineDesc{
             .computeShader = {hzbShader_.get()},
             .usesBindlessHeap = true,
+            .bindlessUserPushDataSize = sizeof(GPUBufferSpan),
         });
         if (!hzbPipe) {
             log = "ShellFurVisibilityPass failed to create HZB downsample pipeline";
@@ -2467,6 +2468,7 @@ public:
         auto hzbPipe = ShaderRegistry::instance().getComputePipeline(*device_, ComputePipelineDesc{
             .computeShader = {hzbShader_.get()},
             .usesBindlessHeap = true,
+            .bindlessUserPushDataSize = sizeof(GPUBufferSpan),
         });
         if (!hzbPipe) {
             log = "ShellFurBlendPass failed to create HZB downsample pipeline";

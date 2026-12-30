@@ -304,6 +304,7 @@ Result<> MeshletStreamRuntime::initialize(Device& device, const MeshletStreamRun
     phase.next("streamInit.boundsAndBudget");
     asset_ = std::move(openedAsset);
     shadowGeometryRevision_ = nextShadowGeometryRevision.fetch_add(1, std::memory_order_relaxed);
+    rebuildShadowTrianglePageMask();
     if (desc.compactShadingAttributes && !asset_.compactShadingForDevice(reason)) {
         log = "MeshletStreamRuntime compact shading: " + reason;
         return makeError(Error::InvalidArgument);

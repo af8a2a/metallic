@@ -252,6 +252,11 @@ struct RenderGraphField {
     // Opt into exclusive queue-family sharing so cross-queue access uses paired
     // release/acquire ownership transfers instead of concurrent sharing.
     bool exclusiveQueueOwnership = false;
+    // AccelerationStructure input hint: set when the pass provably skips or culls
+    // all procedural primitives in hardware (e.g. RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES
+    // or RAY_FLAG_CULL_NON_OPAQUE), allowing producers to omit procedural voxel AABBs
+    // from the TLAS when no active consumer reads them.
+    bool accelerationStructureTriangleOnly = false;
     // Output element schema registered by renderDebugLayouts(). Empty means raw;
     // stride alone never identifies a type. Input aliases inherit the producer schema.
     std::string debugLayout;
@@ -318,6 +323,11 @@ struct RenderGraphField {
     RenderGraphField& exclusiveQueue(bool value = true)
     {
         exclusiveQueueOwnership = value;
+        return *this;
+    }
+    RenderGraphField& triangleOnly(bool value = true)
+    {
+        accelerationStructureTriangleOnly = value;
         return *this;
     }
 };
@@ -655,7 +665,13 @@ public:
     RenderGraphResource* output(std::string_view fieldName) const;
     // Compile-time liveness and zero-copy forwarding queries for reflected outputs.
     bool isOutputConsumed(std::string_view fieldName) const;
+    // True when the output has an active graph edge, explicit export, or temporal consumer
+    // (excludes blanket enableDebugReadback allocation-capability pinning).
+    bool isOutputGraphConsumed(std::string_view fieldName) const;
     bool isOutputPassThrough(std::string_view fieldName) const;
+    // Returns true unless every active downstream reader of this AccelerationStructure
+    // output declared triangleOnly() and the output is not externally exported.
+    bool accelerationStructureNeedsProceduralPrimitives(std::string_view fieldName) const;
     TextureHandle texture(std::string_view fieldName) const;
     TextureHandle inputTexture(std::string_view fieldName) const;
     TextureHandle outputTexture(std::string_view fieldName) const;
@@ -744,7 +760,9 @@ private:
         SyncScope scope;
         bool internalLayouts = false;
         bool outputConsumed = true;
+        bool outputGraphConsumed = true;
         bool passThrough = false;
+        bool outputNeedsProceduralPrimitives = true;
         BindlessHandle bindlessHandle;
         BindlessHandle sampledImageBindlessHandle;
         LogicalResourceId logicalId;
@@ -843,6 +861,10 @@ enum class CPURecordingPolicy { Serial, ParallelJoined };
 struct RenderGraphPassThrough {
     std::string inputField;
     std::string outputField;
+    // Set true when the pass still reads inputField (read-only) while aliasing
+    // outputField zero-copy to the same backing resource (e.g. native 1:1 TAA
+    // reading motionVectors/depth and forwarding them unchanged).
+    bool readsInput = false;
     bool operator==(const RenderGraphPassThrough&) const = default;
 };
 

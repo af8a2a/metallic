@@ -5,6 +5,9 @@ namespace Metallic.GPUDriven
 {
 public static const uint kHybridBinCount = 5u;
 public static const uint kHybridHardwareBin = 0u;
+public static const uint kHybridHardwareAlphaBin = 1u;
+public static const uint kHybridHardwareTwoSidedBin = 2u;
+public static const uint kHybridSoftwareDualArgsSlot = 3u;
 public static const uint kHybridSoftwareBin = 4u;
 public static const uint kHybridBinHeaderWords = 16u;
 public static const uint kHybridDispatchWidth = 65535u;
@@ -26,6 +29,8 @@ public static const uint kHybridBinActiveGroupCountWord = 15u;
 public static const uint kHybridStreamModeEnabled = 1u << 0u;
 public static const uint kHybridStreamModeTessellation = 1u << 1u;
 public static const uint kHybridStreamModeUnconditionalResolve = 1u << 2u;
+public static const uint kHybridStreamModeSplitHardware = 1u << 3u;
+public static const uint kHybridStreamModeDualWave32 = 1u << 4u;
 
 // Header: five counters, capacity, width, height, maxPixels, empty late bin flag,
 // subpixelBits, producer pixel descriptor, candidate count, max group clusters,
@@ -52,6 +57,16 @@ public bool hybridBinRecord(StructuredBuffer<uint> bins, uint bin, uint item, ou
 public bool hybridStreamHardwareRecord(StructuredBuffer<uint> bins, uint item, out uint record)
 {
     if (bins[kHybridBinOverflowWord] == 0u) { return hybridBinRecord(bins, kHybridHardwareBin, item, record); }
+    record = item;
+    uint maxGroupClusters = bins[kHybridBinMaxGroupClustersWord];
+    if (item >= bins[kHybridBinActiveGroupCountWord] * maxGroupClusters) { return false; }
+    return (bins[kHybridBinHeaderWords + item / maxGroupClusters] & (1u << (item % maxGroupClusters))) != 0u;
+}
+
+public bool hybridStreamHardwareBinRecord(StructuredBuffer<uint> bins, uint bin, uint item, out uint record)
+{
+    if (bins[kHybridBinOverflowWord] == 0u) { return hybridBinRecord(bins, bin, item, record); }
+    if (bin != kHybridHardwareAlphaBin) { record = 0u; return false; }
     record = item;
     uint maxGroupClusters = bins[kHybridBinMaxGroupClustersWord];
     if (item >= bins[kHybridBinActiveGroupCountWord] * maxGroupClusters) { return false; }

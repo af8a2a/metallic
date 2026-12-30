@@ -22,7 +22,7 @@
                 "coldPageRetentionFrames": 120,
                 "maxClasBytes": 201326592,
                 "maxClasBuildClusters": 4096,
-                "maxResidentBytes": 536870912,
+                "maxResidentBytes": 402653184,
                 "maxResidentPages": 0,
                 "maxLockedFallbackPages": 4096,
                 "maxActiveGroups": 65536,
@@ -45,9 +45,16 @@
                 "meshletFrustumCull": true,
                 "meshletNormalConeCull": true,
                 "hybridRaster": true,
+                "softwareRasterMaxPixels": 12.0,
                 "asyncSoftwareRaster": false,
                 "maxBlasBytes": 33554432,
-                "maxBlasStagingBytes": 33554432
+                "maxBlasStagingBytes": 33554432,
+                "compactShadingAttributes": true,
+                "materialTextureMaxDimension": 1024,
+                "materialTextureRefineDimension": 2048,
+                "materialTextureColdFrames": 180,
+                "materialTextureMaskMaxDimension": 1024,
+                "materialTextureBudgetMiB": 512
             }
         },
         {
@@ -65,7 +72,12 @@
                 "sigmaHistoryLength": 5,
                 "shadowLightRadius": 0.03,
                 "rayTracedShadows": true,
-                "shadowRayLength": 4000.0
+                "shadowRayLength": 4000.0,
+                "materialTextureMaxDimension": 1024,
+                "materialTextureRefineDimension": 2048,
+                "materialTextureColdFrames": 180,
+                "materialTextureMaskMaxDimension": 1024,
+                "materialTextureBudgetMiB": 512
             }
         },
         {
@@ -81,7 +93,12 @@
                 "exportUpscalerGuides": true,
                 "materialBinning": true,
                 "outputLinear": true,
-                "preExposedHdr": true
+                "preExposedHdr": true,
+                "materialTextureMaxDimension": 1024,
+                "materialTextureRefineDimension": 2048,
+                "materialTextureColdFrames": 180,
+                "materialTextureMaskMaxDimension": 1024,
+                "materialTextureBudgetMiB": 512
             }
         },
         {

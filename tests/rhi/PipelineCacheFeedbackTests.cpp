@@ -218,9 +218,12 @@ public:
     {
         const auto root = std::filesystem::absolute(context.outputDirectory / "pipeline-cache-feedback" /
             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        std::filesystem::create_directories(root);
+        const auto sourceDir = root / "shaders";
+        const auto spirvDir = root / "spirv";
+        std::filesystem::create_directories(sourceDir);
+        std::filesystem::create_directories(spirvDir);
         {
-            std::ofstream source(root / "NativeFeedbackProbe.slang");
+            std::ofstream source(sourceDir / "NativeFeedbackProbe.slang");
             source << "[shader(\"compute\")] [numthreads(37, 1, 1)] void computeMain(uint3 id : SV_DispatchThreadID) {}\n"
                       "[shader(\"vertex\")] float4 vertexMain(uint id : SV_VertexID) : SV_Position {\n"
                       "return float4(float(id & 1u) * 4.0 - 1.0, float((id >> 1u) & 1u) * 4.0 - 1.0, 0.0, 1.0); }\n"
@@ -229,8 +232,8 @@ public:
         }
         ShaderCodes codes;
         const char* entries[]{"computeMain", "vertexMain", "fragmentMain"};
-        const std::string sourceRoot = root.string();
-        const std::string spirvRoot = (root / "spirv").string();
+        const std::string sourceRoot = sourceDir.string();
+        const std::string spirvRoot = spirvDir.string();
         std::string log;
         for (size_t index = 0; index < codes.size(); ++index) {
             auto code = ShaderRegistry::instance().getShader({.moduleName = "NativeFeedbackProbe",

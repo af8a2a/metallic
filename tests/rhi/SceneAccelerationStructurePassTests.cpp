@@ -5,13 +5,14 @@
 #include "RHITest.h"
 #include "harness/RayQueryFixture.h"
 #include "Runtime/Render/Core/SlangCompiler.h"
+#include "Runtime/Render/GAPI/Vulkan/VulkanDeviceExtensions.h"
 #include "Runtime/Render/RenderGraph/RenderGraph.h"
 #include "Runtime/Render/Subsystem/RenderWorld.h"
+#include "Runtime/Render/Streamer/MeshletStreamRuntime.h"
 #include "Runtime/Render/Streamer/ScenePathTraceResources.h"
 
 #include <algorithm>
 #include <chrono>
-#include <cmath>
 #include <cstring>
 #include <fstream>
 
@@ -80,8 +81,20 @@ public:
     }
     RHITestResult run(RHITestContext& context) override
     {
-        std::string log;
         std::atomic_uint validationErrors = 0;
+        // Keep the sink alive through vkDestroyDevice, where leaked children are reported.
+        auto result = runScene(context, validationErrors);
+        if (result.passed && validationErrors.load() != 0) {
+            return RHITestResult::fail("Vulkan validation reported a VUID during scene AS execution or teardown");
+        }
+        return result;
+    }
+
+private:
+    static RHITestResult runScene(RHITestContext& context, std::atomic_uint& validationErrors)
+    {
+        std::string log;
+        const bool aftermath = vulkan::deviceCapabilities(context.device).aftermath;
         auto created = bench::createTestDevice(context, {.applicationName = "Scene AS graph build test",
             .enableValidation = context.enableValidation, .enableSynchronizationValidation = context.enableValidation,
             .enableBindlessDescriptorHeap = true, .enableRayTracingAccelerationStructure = true,
@@ -90,10 +103,11 @@ public:
                 if (message.messageIdName && std::strstr(message.messageIdName, "VUID-")) {
                     ++*static_cast<std::atomic_uint*>(data);
                 }
-            }, .context = &validationErrors}, .enableAsyncCompute = true});
+            }, .context = &validationErrors}, .enableAsyncCompute = true, .enableAftermath = aftermath});
         if (hasError(created, Error::Unsupported)) { return RHITestResult::skip("scene RTAS ray-query capabilities unavailable"); }
         SCENE_AS_REQUIRE(created);
         auto& device = **created;
+        SCENE_AS_CHECK(!aftermath || vulkan::deviceCapabilities(device).aftermath);
         auto* graphics = device.getQueue(QueueType::Graphics);
         auto* compute = device.getQueue(QueueType::Compute);
         SCENE_AS_CHECK(graphics);
@@ -191,16 +205,8 @@ public:
                 bench::RayObservations actual;
                 std::memcpy(actual.data(), mapped, sizeof(actual));
                 output->buffer->unmap();
-                const auto rays = bench::rayFixture().at("rays");
-                for (size_t i = 0; i < actual.size(); ++i) {
-                    const float x = rays[i][0].get<float>() - translation, y = rays[i][1].get<float>();
-                    const bool hit = visible && x > 0 && y > 0 && x + y < 1 && i != 4;
-                    SCENE_AS_CHECK(actual[i].hit == uint32_t(hit));
-                    SCENE_AS_CHECK(actual[i].instance == (hit ? 0u : UINT32_MAX));
-                    if (hit) {
-                        SCENE_AS_CHECK(std::abs(actual[i].distance - (i == 5 ? 3.0f : 2.0f)) < 0.00001f);
-                    }
-                }
+                constexpr uint32_t mask = kMeshletStreamTLASMaskOpaque | kMeshletStreamTLASMaskCastShadow;
+                (void)bench::rayOracle(actual, translation, {.id = 0, .mask = visible ? mask : 0u});
                 const auto& stats = executor.executionStats();
                 const auto built = std::find_if(stats.nodes.begin(), stats.nodes.end(),
                     [](const auto& node) { return node.name == "Build"; });
@@ -279,10 +285,8 @@ public:
             SCENE_AS_CHECK(firstProducer->accelerationStructure->memoryInfo().allocationId !=
                 otherProducer->accelerationStructure->memoryInfo().allocationId);
         }
-        SCENE_AS_CHECK(validationErrors.load() == 0);
         return RHITestResult::pass("Analytic scene frames verify initial-hidden/show/hide, CLAS TLAS builds, async preference, cancellation, connected scene sharing and AS producer isolation");
     }
-private:
 };
 
 METALLIC_REGISTER_RHI_TEST(SceneAccelerationStructurePassTest);

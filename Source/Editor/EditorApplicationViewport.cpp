@@ -2775,13 +2775,25 @@ bool EditorApplication::updateViewportPreview(uint32_t width, uint32_t height)
     const auto* previewNode = findRenderGraphNodeForOutput(renderGraph_, previewOutput);
     const bool rawVisibilityPreview = previewNode != nullptr && previewNode->type == "VisibilityBufferPass";
     const bool dlssSrSupported = render::vulkan::deviceCapabilities(*device_).streamlineDlssSr;
-    const bool nativeView = std::ranges::any_of(renderGraph_.nodes(), [dlssSrSupported](const auto& node) {
+    const bool bindlessSupported = device_->capabilities().bindlessDescriptorHeap;
+    const bool nativeView = std::ranges::any_of(renderGraph_.nodes(), [dlssSrSupported, bindlessSupported](const auto& node) {
+        if (node.type == "TemporalAAPass") {
+            const auto props = effectiveNodeProperties(node);
+            const auto enabled = props.find("enabled");
+            return enabled != props.end() && *enabled == false;
+        }
         if (node.type != "StreamlineDLSSSRPass") { return false; }
         const auto props = effectiveNodeProperties(node);
         const auto fallback = props.find("fallbackToInput");
         if (fallback == props.end() || *fallback != true) { return false; }
         const auto mode = props.find("mode");
-        return !dlssSrSupported || (mode != props.end() && (*mode == "Off" || *mode == "off"));
+        if (mode != props.end() && (*mode == "Off" || *mode == "off")) { return true; }
+        if (!dlssSrSupported) {
+            if (!bindlessSupported) { return true; }
+            const auto taa = props.find("temporalAAFallback");
+            return taa != props.end() && *taa == false;
+        }
+        return false;
     });
     viewportView_.setTemporalJitterSuppressed(rawVisibilityPreview || nativeView);
 

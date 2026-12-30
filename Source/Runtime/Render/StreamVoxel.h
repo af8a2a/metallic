@@ -80,6 +80,7 @@ private:
     std::unique_ptr<Buffer> clustersBuffer_;
     std::unique_ptr<Buffer> bricksBuffer_;
     std::unique_ptr<Buffer> attributesBuffer_;
+    std::unique_ptr<Buffer> coverageBuffer_;
     std::array<std::unique_ptr<Buffer>, kRingSlots> instancesRing_{};
 
     uint32_t clusterCount_ = 0u;

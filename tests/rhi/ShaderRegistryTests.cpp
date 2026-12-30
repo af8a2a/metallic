@@ -25,16 +25,19 @@ public:
         auto& registry = ShaderRegistry::instance();
         const auto root = std::filesystem::absolute(context.outputDirectory / "shader-registry" /
             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        std::filesystem::create_directories(root);
+        const auto sourceDir = root / "shaders";
+        const auto cacheDir = root / "spirv";
+        std::filesystem::create_directories(sourceDir);
+        std::filesystem::create_directories(cacheDir);
         {
-            std::ofstream file(root / "RegistrySource.slang");
+            std::ofstream file(sourceDir / "RegistrySource.slang");
             file << "#ifndef REGISTRY_THREADS\n#define REGISTRY_THREADS 1\n#endif\n"
                     "[shader(\"compute\")] [numthreads(REGISTRY_THREADS, 1, 1)]\n"
                     "void registryMain(uint3 id : SV_DispatchThreadID) {}\n";
             if (!file) { return RHITestResult::fail("could not write registry source fixture"); }
         }
-        const std::string sourceRoot = root.string();
-        const std::string cacheRoot = (root / "spirv").string();
+        const std::string sourceRoot = sourceDir.string();
+        const std::string cacheRoot = cacheDir.string();
         const SlangShaderDesc source{.moduleName = "RegistrySource", .entryPointName = "registryMain",
             .searchPath = sourceRoot.c_str()};
         bool cacheHit = false;

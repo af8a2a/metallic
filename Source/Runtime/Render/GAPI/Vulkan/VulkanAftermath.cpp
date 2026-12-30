@@ -1,4 +1,5 @@
 #include "VulkanAftermath.h"
+#include "VulkanDiagnosticCheckpoints.h"
 
 #include <spdlog/spdlog.h>
 #include <volk.h>
@@ -133,7 +134,7 @@ public:
             gpuCrashDumpCallback,
             shaderDebugInfoCallback,
             crashDumpDescriptionCallback,
-            nullptr,
+            resolveMarkerCallback,
             this);
         if (!checkAftermath(result, "GFSDK_Aftermath_EnableGpuCrashDumps")) {
             return false;
@@ -267,6 +268,12 @@ private:
         if (it != shaderBinaries_.end()) {
             setShaderBinary(it->second.data(), static_cast<uint32_t>(it->second.size()));
         }
+    }
+
+    static void GFSDK_AFTERMATH_CALL resolveMarkerCallback(const void* data, uint32_t size, void*,
+        PFN_GFSDK_Aftermath_ResolveMarker resolveMarker)
+    {
+        diagnosticCheckpoints.resolve(data, size, resolveMarker);
     }
 
     static void gpuCrashDumpCallback(const void* crashDump, uint32_t crashDumpSize, void* userData)
