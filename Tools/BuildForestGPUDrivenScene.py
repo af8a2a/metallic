@@ -3,18 +3,17 @@
 NVIDIA Forest Ray Tracing content pack (extracted under Asset/Forest/).
 
 Key features:
-  1. 100% full-canopy SpeedTree species (Pine_A1/A2, Linden_A1, Maple_Large,
-     Ash_A2, Maple_Med1, YoungTree_A1, Cornus_A1, Bramble_A1) with zero dropped
-     LeafReferences, spatially clustered into 8-16 Nanite Assembly bough parts
-     per tree so thousands of trees stay compact and stream cleanly.
-  2. Large-scale 2.2 km x 2.2 km canyon & valley ROI aligned to the official
-     nvidia_forest.nvforest overlook camera, with density-map-driven placement
-     (~3,200 trees) and authentic terrain-only ground geometry (no synthetic
-     water sheets).
-  3. Multi-layer 4096x4096 (2x2 x 2048) PBR terrain splat baking driven by
-     RgbMask01 (dirty/damaged), RgbMask02 (road/rock/wet streambed mud),
-     density maps, and cliff slope using the official terrain/materials PBR
-     library.
+  1. 100% full-canopy SpeedTree species — ALL 29/29 species from NVIDIA's
+     biome/plant_categorization.json (9 large, 9 medium, 1 small, 10 groundcover)
+     with zero dropped LeafReferences, spatially clustered into tight Nanite
+     Assembly bough parts so 12,000+ trees stream cleanly into VSM + Voxels.
+  2. Full 5.0 km x 5.0 km world terrain (16x16 = 256 tiles, 2.10M tris) anchored
+     to the official nvidia_forest.nvforest overlook coordinate frame, with
+     density-map-driven 360-degree basin placement (~12,000 trees) and all 17
+     scatter families (~3,200 props out to 600m) with zero synthetic water sheets.
+  3. Multi-layer 8192x8192 (4x4 x 2048) KTX2 BC7/BC5 PBR terrain splat baking
+     driven by RgbMask01 (dirty/damaged), RgbMask02 (road/rock/wet streambed mud),
+     density maps, and cliff slope using the official terrain/materials PBR library.
 
 Outputs:
   Asset/Forest/ForestScene.gltf
@@ -878,12 +877,28 @@ class GltfBuilder:
 # ---------------------------------------------------------------------------
 
 class ForestTerrain:
-    def __init__(self, forest_root: Path, center_wx: float, center_wz: float, roi_size: float) -> None:
+    def __init__(
+        self,
+        forest_root: Path,
+        anchor_wx: float,
+        anchor_wz: float,
+        roi_size: float,
+    ) -> None:
         self.forest_root = forest_root
         self.world_size = 5000.0
-        self.center_wx = center_wx
-        self.center_wz = center_wz
-        self.roi_size = roi_size
+        self.roi_size = min(float(roi_size), self.world_size)
+        # Keep the local coordinate origin fixed at (anchor_wx, base_elev, anchor_wz)
+        # so overlook cameras and roam paths stay pixel-aligned at any ROI scale (2.2km..5.0km).
+        self.anchor_wx = float(anchor_wx)
+        self.anchor_wz = float(anchor_wz)
+        half = self.roi_size * 0.5
+        max_center = max(0.0, self.world_size * 0.5 - half)
+        self.center_wx = max(-max_center, min(max_center, self.anchor_wx))
+        self.center_wz = max(-max_center, min(max_center, self.anchor_wz))
+        self.lx_min = (self.center_wx - half) - self.anchor_wx
+        self.lx_max = (self.center_wx + half) - self.anchor_wx
+        self.lz_min = (self.center_wz - half) - self.anchor_wz
+        self.lz_max = (self.center_wz + half) - self.anchor_wz
 
         exr_path = forest_root / "terrain/maps/T_ForestAppTerrain_A1_HeightRaw.exr"
         exr = OpenEXR.InputFile(str(exr_path))
@@ -894,11 +909,10 @@ class ForestTerrain:
             exr.channel("Y", Imath.PixelType(Imath.PixelType.FLOAT)), dtype=np.float32
         ).reshape(self.h, self.w)
 
-        half = roi_size * 0.5
-        self.u0 = (center_wx - half + 2500.0) / self.world_size
-        self.u1 = (center_wx + half + 2500.0) / self.world_size
-        self.v0 = (center_wz - half + 2500.0) / self.world_size
-        self.v1 = (center_wz + half + 2500.0) / self.world_size
+        self.u0 = max(0.0, (self.center_wx - half + 2500.0) / self.world_size)
+        self.u1 = min(1.0, (self.center_wx + half + 2500.0) / self.world_size)
+        self.v0 = max(0.0, (self.center_wz - half + 2500.0) / self.world_size)
+        self.v1 = min(1.0, (self.center_wz + half + 2500.0) / self.world_size)
 
         self.px0 = max(0, int(math.floor(self.u0 * (self.w - 1))) - 4)
         self.px1 = min(self.w - 1, int(math.ceil(self.u1 * (self.w - 1))) + 4)
@@ -920,8 +934,8 @@ class ForestTerrain:
         self.mask2 = load_crop("terrain/maps/T_ForestAppTerrain_A1_RgbMask02.png", 255.0)  # R=road, G=rock, B=wet
 
     def _local_to_crop_px(self, lx: float, lz: float) -> tuple[float, float]:
-        wx = self.center_wx + lx
-        wz = self.center_wz + lz
+        wx = self.anchor_wx + lx
+        wz = self.anchor_wz + lz
         u = (wx + 2500.0) / self.world_size
         v = (wz + 2500.0) / self.world_size
         fx = u * (self.w - 1) - self.px0
@@ -971,20 +985,23 @@ class ForestTerrain:
         }
 
     def bake_splat_quadrants(
-        self, gen_dir: Path, quad_res: int = 2048, force_rebake: bool = True
+        self, gen_dir: Path, splat_grid: int = 4, quad_res: int = 2048, force_rebake: bool = True
     ) -> list[list[tuple[Path, Path, Path]]]:
-        """Bake 2x2 high-resolution (effective 4096x4096) PBR terrain splat maps
-        (Albedo, OpenGL Normal, Roughness/AO ORM) blending the official NVIDIA
-        terrain/materials layers via RgbMask01, RgbMask02, density maps & slope."""
+        """Bake splat_grid x splat_grid high-resolution PBR terrain splat maps
+        (e.g. 4x4 x 2048 = 8192x8192 for full 5km world, or 2x2 x 2048 for 2.2km ROI)
+        blending the official NVIDIA terrain/materials layers via RgbMask01/02, density & slope."""
         gen_dir.mkdir(parents=True, exist_ok=True)
-        out_grid: list[list[tuple[Path, Path, Path]]] = [[None, None], [None, None]]  # type: ignore
+        out_grid: list[list[tuple[Path, Path, Path]]] = [
+            [None for _ in range(splat_grid)] for _ in range(splat_grid)  # type: ignore
+        ]
 
+        tag = f"{splat_grid}x{splat_grid}_{int(round(self.roi_size))}m"
         all_exist = True
-        for qz in range(2):
-            for qx in range(2):
-                alb_p = gen_dir / f"terrain_splat_q{qx}_{qz}_albedo.jpg"
-                nrm_p = gen_dir / f"terrain_splat_q{qx}_{qz}_normal.jpg"
-                orm_p = gen_dir / f"terrain_splat_q{qx}_{qz}_orm.jpg"
+        for qz in range(splat_grid):
+            for qx in range(splat_grid):
+                alb_p = gen_dir / f"terrain_splat_{tag}_q{qx}_{qz}_albedo.jpg"
+                nrm_p = gen_dir / f"terrain_splat_{tag}_q{qx}_{qz}_normal.jpg"
+                orm_p = gen_dir / f"terrain_splat_{tag}_q{qx}_{qz}_orm.jpg"
                 out_grid[qz][qx] = (alb_p, nrm_p, orm_p)
                 if not (alb_p.exists() and nrm_p.exists() and orm_p.exists()):
                     all_exist = False
@@ -992,7 +1009,10 @@ class ForestTerrain:
             return out_grid
 
         t0 = time.time()
-        print(f"[TerrainSplat] Baking 2x2 x {quad_res}x{quad_res} multi-layer PBR splat maps...")
+        print(
+            f"[TerrainSplat] Baking {splat_grid}x{splat_grid} x {quad_res}x{quad_res} "
+            f"(effective {splat_grid * quad_res}x{splat_grid * quad_res}) multi-layer PBR splat maps..."
+        )
 
         # Load tileable detail material textures at 512x512 so 2048x2048 tiles repeat crisply (4x per quadrant = 8x across ROI)
         tile_sz = 512
@@ -1067,22 +1087,23 @@ class ForestTerrain:
         im_dl = Image.open(self.forest_root / "terrain/maps/T_ForestAppTerrain_A1_DensityLargeBlur.png")
         im_dm = Image.open(self.forest_root / "terrain/maps/T_ForestAppTerrain_A1_DensityMediumBlur.png")
 
-        # Repeat coordinates: 12 repeats per quadrant (= 24 repeats across 2200m => ~91m/tile, crisp rock strata!)
-        reps = 12
+        # Keep physical tiling cadence (~90m fine / ~180m macro rock strata) invariant to splat_grid
+        quad_meters = self.roi_size / float(splat_grid)
+        reps = max(4, int(round(quad_meters / 90.0)))
         idx_1d = ((np.arange(quad_res) * reps * tile_sz) // quad_res) % tile_sz
-        # Dual-frequency tiling for rock strata (4x macro strata + 12x fine rock)
-        reps_rock = 6
+        reps_rock = max(2, int(round(quad_meters / 180.0)))
         idx_rock = ((np.arange(quad_res) * reps_rock * tile_sz) // quad_res) % tile_sz
 
         def tile_map(tex: np.ndarray, idx: np.ndarray) -> np.ndarray:
             return tex[idx[:, None], idx[None, :]]
 
-        for qz in range(2):
-            for qx in range(2):
-                qu0 = self.u0 + (self.u1 - self.u0) * (0.5 * qx)
-                qu1 = self.u0 + (self.u1 - self.u0) * (0.5 * (qx + 1))
-                qv0 = self.v0 + (self.v1 - self.v0) * (0.5 * qz)
-                qv1 = self.v0 + (self.v1 - self.v0) * (0.5 * (qz + 1))
+        inv_grid = 1.0 / float(splat_grid)
+        for qz in range(splat_grid):
+            for qx in range(splat_grid):
+                qu0 = self.u0 + (self.u1 - self.u0) * (inv_grid * qx)
+                qu1 = self.u0 + (self.u1 - self.u0) * (inv_grid * (qx + 1))
+                qv0 = self.v0 + (self.v1 - self.v0) * (inv_grid * qz)
+                qv1 = self.v0 + (self.v1 - self.v0) * (inv_grid * (qz + 1))
                 box = (
                     int(round(qu0 * (self.w - 1))),
                     int(round(qv0 * (self.h - 1))),
@@ -1185,21 +1206,26 @@ class ForestTerrain:
         im_m2.close()
         im_dl.close()
         im_dm.close()
-        print(f"[TerrainSplat] Baked 4 quadrant PBR sets in {time.time() - t0:.1f}s")
+        print(f"[TerrainSplat] Baked {splat_grid * splat_grid} quadrant PBR sets in {time.time() - t0:.1f}s")
         return out_grid
 
     def emit_tiles(
         self,
         builder: GltfBuilder,
         gen_dir: Path,
-        tiles_per_axis: int = 8,
+        tiles_per_axis: int = 16,
         quads_per_tile: int = 64,
+        splat_grid: int = 4,
         force_rebake: bool = True,
     ) -> None:
-        quad_tex_paths = self.bake_splat_quadrants(gen_dir, quad_res=2048, force_rebake=force_rebake)
-        quad_mats: list[list[int]] = [[0, 0], [0, 0]]
-        for qz in range(2):
-            for qx in range(2):
+        if tiles_per_axis % splat_grid != 0:
+            raise ValueError(f"tiles_per_axis ({tiles_per_axis}) must be divisible by splat_grid ({splat_grid})")
+        quad_tex_paths = self.bake_splat_quadrants(
+            gen_dir, splat_grid=splat_grid, quad_res=2048, force_rebake=force_rebake
+        )
+        quad_mats: list[list[int]] = [[0 for _ in range(splat_grid)] for _ in range(splat_grid)]
+        for qz in range(splat_grid):
+            for qx in range(splat_grid):
                 alb_p, nrm_p, orm_p = quad_tex_paths[qz][qx]
                 alb_tex = builder.add_texture_from_path(alb_p, max_dim=2048, kind="albedo")
                 nrm_tex = builder.add_texture_from_path(nrm_p, max_dim=2048, kind="normal")
@@ -1220,13 +1246,12 @@ class ForestTerrain:
 
         total_quads = tiles_per_axis * quads_per_tile
         total_verts = total_quads + 1
-        half = self.roi_size * 0.5
 
-        xs = np.linspace(-half, half, total_verts, dtype=np.float64)
-        zs = np.linspace(-half, half, total_verts, dtype=np.float64)
-        # Vectorized bilinear height lookup over the full 513x513 grid
-        wx_grid = self.center_wx + xs[None, :]
-        wz_grid = self.center_wz + zs[:, None]
+        xs = np.linspace(self.lx_min, self.lx_max, total_verts, dtype=np.float64)
+        zs = np.linspace(self.lz_min, self.lz_max, total_verts, dtype=np.float64)
+        # Vectorized bilinear height lookup over the full terrain grid
+        wx_grid = self.anchor_wx + xs[None, :]
+        wz_grid = self.anchor_wz + zs[:, None]
         fx = np.clip(((wx_grid + 2500.0) / self.world_size) * (self.w - 1) - self.px0, 0.0, self.crop_h.shape[1] - 1.0001)
         fy = np.clip(((wz_grid + 2500.0) / self.world_size) * (self.h - 1) - self.py0, 0.0, self.crop_h.shape[0] - 1.0001)
         x0 = fx.astype(np.int32)
@@ -1257,11 +1282,11 @@ class ForestTerrain:
         v11 = v01 + 1
         tris = np.stack([v00, v01, v10, v10, v01, v11], axis=-1).reshape(-1)
 
-        half_tiles = tiles_per_axis // 2
+        tiles_per_quad = tiles_per_axis // splat_grid
         for tz_idx in range(tiles_per_axis):
-            qz = 0 if tz_idx < half_tiles else 1
+            qz = min(splat_grid - 1, tz_idx // tiles_per_quad)
             for tx_idx in range(tiles_per_axis):
-                qx = 0 if tx_idx < half_tiles else 1
+                qx = min(splat_grid - 1, tx_idx // tiles_per_quad)
                 ix0 = tx_idx * q
                 iz0 = tz_idx * q
                 sub_x = xs[ix0 : ix0 + n_v]
@@ -1271,10 +1296,10 @@ class ForestTerrain:
                 pos = np.stack([gx, gy, gz], axis=-1).reshape(-1, 3).astype(np.float32)
                 nrm = grid_nrm[iz0 : iz0 + n_v, ix0 : ix0 + n_v].reshape(-1, 3)
                 # Quadrant-local UVs in [0, 1]
-                u_roi = (gx + half) / self.roi_size
-                v_roi = (gz + half) / self.roi_size
-                u_q = (u_roi * 2.0 - qx).astype(np.float32)
-                v_q = (v_roi * 2.0 - qz).astype(np.float32)
+                u_roi = (gx - self.lx_min) / self.roi_size
+                v_roi = (gz - self.lz_min) / self.roi_size
+                u_q = (u_roi * float(splat_grid) - qx).astype(np.float32)
+                v_q = (v_roi * float(splat_grid) - qz).astype(np.float32)
                 uv = np.stack([u_q, v_q], axis=-1).reshape(-1, 2)
                 prim = builder.add_primitive(pos, nrm, uv, tris, quad_mats[qz][qx])
                 mesh_idx = builder.add_mesh(f"TerrainTile_{tx_idx}_{tz_idx}", [prim])
@@ -1343,6 +1368,8 @@ def import_gltf_as_single_mesh(
     prefix: str,
     recenter_bottom: bool = True,
     force_double_sided: bool = False,
+    simplify_cell: float = 0.0,
+    simplify_min_tris: int = 25000,
 ) -> tuple[int, tuple[float, float, float]]:
     doc, bufs = _load_gltf_or_glb(src_path)
 
@@ -1500,15 +1527,14 @@ def import_gltf_as_single_mesh(
             us.append(u)
             is_.append(idx + v_base)
             v_base += p.shape[0]
-        dst_prims.append(
-            builder.add_primitive(
-                np.concatenate(ps, axis=0),
-                np.concatenate(ns, axis=0),
-                np.concatenate(us, axis=0),
-                np.concatenate(is_, axis=0),
-                dmi,
-            )
-        )
+        p_cat = np.concatenate(ps, axis=0)
+        n_cat = np.concatenate(ns, axis=0)
+        u_cat = np.concatenate(us, axis=0)
+        i_cat = np.concatenate(is_, axis=0)
+        if simplify_cell > 0.0 and (i_cat.size // 3) > simplify_min_tris:
+            p_cat, u_cat, i_cat = simplify_mesh_grid(p_cat, u_cat, i_cat, simplify_cell, uv_buckets=4.0)
+            n_cat = compute_smooth_normals(p_cat, i_cat)
+        dst_prims.append(builder.add_primitive(p_cat, n_cat, u_cat, i_cat, dmi))
 
     mesh_idx = builder.add_mesh(prefix, dst_prims)
     size = (float(all_max[0] - all_min[0]), float(all_max[1] - all_min[1]), float(all_max[2] - all_min[2]))
@@ -1888,8 +1914,9 @@ def generate_daylight_sky_exr(out_path: Path, sun_dir: np.ndarray, width: int = 
 
 def build_forest_scene(
     forest_root: Path,
-    roi_size: float = 2200.0,
-    total_trees: int = 3200,
+    roi_size: float = 5000.0,
+    total_trees: int = 12000,
+    scatter_scale: float = 1.0,
     include_dropship: bool = False,
     force_rebake_terrain: bool = True,
     use_ktx2: bool = True,
@@ -1919,10 +1946,10 @@ def build_forest_scene(
     cam_right = np.cross(cam_fwd, np.array([0.0, 1.0, 0.0]))
     cam_right /= np.linalg.norm(cam_right)
 
-    # Center 2.2 km x 2.2 km ROI ahead of the overlook camera so the entire canyon,
-    # river channel, left/right forested slopes, and far 2km mountain peak are inside!
-    center_wx = 360.0
-    center_wz = -490.0
+    # Preserve the canonical local origin anchor (360, -490) even when roi_size = 5000m
+    # so existing cameras and canyon roam paths align pixel-for-pixel.
+    anchor_wx = 360.0
+    anchor_wz = -490.0
 
     # Bright sunlit alpine morning sun from upper-left-front so sunlight floods the
     # forested valley, illuminates the warm limestone cliffs & peak, and sparkles off the river.
@@ -1931,14 +1958,28 @@ def build_forest_scene(
     sky_exr = generate_daylight_sky_exr(gen_dir / "forest_daylight_sky.exr", sun_to_sky)
     print(f"[Sky] Generated alpine daylight sky HDRI: {sky_exr}")
 
-    terrain = ForestTerrain(forest_root, center_wx=center_wx, center_wz=center_wz, roi_size=roi_size)
-    print(f"[Terrain] Loaded EXR ROI {roi_size:.0f}m x {roi_size:.0f}m at ({center_wx:.0f}, {center_wz:.0f}), base_elev={terrain.base_elev:.1f}m")
-    terrain.emit_tiles(builder, gen_dir, tiles_per_axis=8, quads_per_tile=64, force_rebake=force_rebake_terrain)
+    terrain = ForestTerrain(forest_root, anchor_wx=anchor_wx, anchor_wz=anchor_wz, roi_size=roi_size)
+    tiles_per_axis = 16 if terrain.roi_size >= 3600.0 else 8
+    splat_grid = 4 if terrain.roi_size >= 3600.0 else 2
+    print(
+        f"[Terrain] Loaded EXR ROI {terrain.roi_size:.0f}m x {terrain.roi_size:.0f}m "
+        f"worldCenter=({terrain.center_wx:.0f}, {terrain.center_wz:.0f}) "
+        f"localX=[{terrain.lx_min:.0f}, {terrain.lx_max:.0f}] localZ=[{terrain.lz_min:.0f}, {terrain.lz_max:.0f}] "
+        f"tiles={tiles_per_axis}x{tiles_per_axis} splat={splat_grid}x{splat_grid}x2048 base_elev={terrain.base_elev:.1f}m"
+    )
+    terrain.emit_tiles(
+        builder,
+        gen_dir,
+        tiles_per_axis=tiles_per_axis,
+        quads_per_tile=64,
+        splat_grid=splat_grid,
+        force_rebake=force_rebake_terrain,
+    )
 
     # Elevate overlook camera slightly (+14m) above immediate ridge crowns to reveal the
     # winding alpine river, forested valley slopes, and sunlit limestone peaks clearly.
     eye_local = np.array(
-        [eye_world[0] - center_wx, (eye_world[1] + 14.0) - terrain.base_elev, eye_world[2] - center_wz],
+        [eye_world[0] - anchor_wx, (eye_world[1] + 14.0) - terrain.base_elev, eye_world[2] - anchor_wz],
         dtype=np.float64,
     )
     ctr_local = eye_local + cam_fwd * 400.0
@@ -1961,21 +2002,47 @@ def build_forest_scene(
         )
         print(f"[Dropship] Included size={dropship_size}")
 
-    # 1. Full-canopy SpeedTree species (100% of ALL LeafReferences -> 8-16 spatial boughs per tree!)
-    #    (name, rel_xml, tiers_y, sectors_az, trunk_cell, twig_cell, leaf_scale_boost)
+    # 1. ALL 29/29 Full-canopy SpeedTree species from biome/plant_categorization.json
+    #    (100% of ALL LeafReferences -> tight spatial boughs per tree for Nanite Assemblies & Voxels)
+    #    (name, category, rel_xml, tiers_y, sectors_az, trunk_cell, twig_cell, leaf_scale_boost)
     species_specs = [
-        ("Pine_A1",      "biome/Pine_A/model/SM_Pine_A1_1.xml",              4, 4, 0.060, 0.085, 1.18),
-        ("Pine_A2",      "biome/Pine_A/model/SM_Pine_A2_1.xml",              4, 4, 0.060, 0.085, 1.18),
-        ("Linden_A1",    "biome/Linden_A/model/SM_Linden_Tree_A1_1.xml",     4, 4, 0.060, 0.110, 1.15),
-        ("Maple_Large",  "biome/Maple_A/model/SM_Maple_A1_5.xml",            4, 4, 0.055, 0.085, 1.18),
-        ("Ash_A2",       "biome/Ash_Tree_A/model/SM_AshTree_A2_01.xml",      4, 4, 0.055, 0.105, 1.15),
-        ("Maple_Med1",   "biome/Maple_A/model/SM_Maple_A3_1.xml",            2, 4, 0.040, 0.075, 1.12),
-        ("YoungTree_A1", "biome/Tree_A/model/SM_Tree_A_Young_A1_1.xml",      2, 4, 0.035, 0.055, 1.12),
-        ("Cornus_A1",    "biome/Cornus_Sanguinea_A/SM_Cornus_Sanguinea_A1_01.xml", 2, 4, 0.025, 0.050, 1.12),
-        ("Bramble_A1",   "biome/Bramble_A/model/SM_Bramble_A1_01.xml",       2, 4, 0.025, 0.050, 1.12),
+        # Large canopy trees (9/9)
+        ("Ash_A1",       "large",       "biome/Ash_Tree_A/model/SM_AshTree_A1_01.xml",             3, 4, 0.060, 0.115, 1.15),
+        ("Ash_A2",       "large",       "biome/Ash_Tree_A/model/SM_AshTree_A2_01.xml",             3, 4, 0.055, 0.105, 1.15),
+        ("Linden_A1",    "large",       "biome/Linden_A/model/SM_Linden_Tree_A1_1.xml",            3, 4, 0.065, 0.120, 1.15),
+        ("Maple_A1_5",   "large",       "biome/Maple_A/model/SM_Maple_A1_5.xml",                   3, 4, 0.055, 0.095, 1.18),
+        ("Maple_A1_6",   "large",       "biome/Maple_A/model/SM_Maple_A1_6.xml",                   3, 4, 0.055, 0.095, 1.18),
+        ("Pine_A1",      "large",       "biome/Pine_A/model/SM_Pine_A1_1.xml",                     3, 4, 0.060, 0.095, 1.18),
+        ("Pine_A2",      "large",       "biome/Pine_A/model/SM_Pine_A2_1.xml",                     3, 4, 0.060, 0.095, 1.18),
+        ("Pine_A3",      "large",       "biome/Pine_A/model/SM_Pine_A3_1.xml",                     3, 4, 0.065, 0.115, 1.18),
+        ("Pine_A4",      "large",       "biome/Pine_A/model/SM_Pine_A4_1.xml",                     3, 4, 0.065, 0.110, 1.18),
+        # Medium understory trees (9/9)
+        ("Maple_A3_1",   "medium",      "biome/Maple_A/model/SM_Maple_A3_1.xml",                   2, 3, 0.040, 0.075, 1.12),
+        ("Maple_A3_2",   "medium",      "biome/Maple_A/model/SM_Maple_A3_2.xml",                   2, 3, 0.040, 0.075, 1.12),
+        ("Maple_A3_3",   "medium",      "biome/Maple_A/model/SM_Maple_A3_3.xml",                   2, 3, 0.040, 0.075, 1.12),
+        ("Maple_A3_4",   "medium",      "biome/Maple_A/model/SM_Maple_A3_4.xml",                   2, 3, 0.040, 0.075, 1.12),
+        ("YoungTree_A1", "medium",      "biome/Tree_A/model/SM_Tree_A_Young_A1_1.xml",             2, 3, 0.035, 0.060, 1.12),
+        ("YoungTree_A2", "medium",      "biome/Tree_A/model/SM_Tree_A_Young_A2_1.xml",             2, 3, 0.035, 0.060, 1.12),
+        ("YoungTree_A3", "medium",      "biome/Tree_A/model/SM_Tree_A_Young_A3_1.xml",             2, 3, 0.035, 0.060, 1.12),
+        ("YoungTree_A4", "medium",      "biome/Tree_A/model/SM_Tree_A_Young_A4_1.xml",             2, 3, 0.035, 0.060, 1.12),
+        ("YoungTree_A5", "medium",      "biome/Tree_A/model/SM_Tree_A_Young_A5_1.xml",             2, 3, 0.035, 0.060, 1.12),
+        # Small sapling (1/1)
+        ("Maple_A3_5",   "small",       "biome/Maple_A/model/SM_Maple_A3_5.xml",                   2, 2, 0.030, 0.055, 1.12),
+        # Groundcover shrubs (10/10)
+        ("Bramble_A1",   "groundcover", "biome/Bramble_A/model/SM_Bramble_A1_01.xml",              2, 2, 0.025, 0.050, 1.12),
+        ("Bramble_A2",   "groundcover", "biome/Bramble_A/model/SM_Bramble_A2_01.xml",              2, 2, 0.025, 0.050, 1.12),
+        ("Bramble_A3",   "groundcover", "biome/Bramble_A/model/SM_Bramble_A3_01.xml",              2, 2, 0.025, 0.050, 1.12),
+        ("Bramble_A4",   "groundcover", "biome/Bramble_A/model/SM_Bramble_A4_01.xml",              2, 2, 0.025, 0.050, 1.12),
+        ("Cornus_A1",    "groundcover", "biome/Cornus_Sanguinea_A/SM_Cornus_Sanguinea_A1_01.xml",  2, 2, 0.025, 0.050, 1.12),
+        ("Cornus_A2",    "groundcover", "biome/Cornus_Sanguinea_A/SM_Cornus_Sanguinea_A2_01.xml",  2, 2, 0.025, 0.050, 1.12),
+        ("Cornus_A3",    "groundcover", "biome/Cornus_Sanguinea_A/SM_Cornus_Sanguinea_A3_01.xml",  2, 2, 0.025, 0.050, 1.12),
+        ("Maple_A3_6",   "groundcover", "biome/Maple_A/model/SM_Maple_A3_6.xml",                   2, 2, 0.025, 0.050, 1.12),
+        ("Maple_A3_7",   "groundcover", "biome/Maple_A/model/SM_Maple_A3_7.xml",                   2, 2, 0.025, 0.050, 1.12),
+        ("Maple_A3_8",   "groundcover", "biome/Maple_A/model/SM_Maple_A3_8.xml",                   2, 2, 0.025, 0.050, 1.12),
     ]
     species_map: dict[str, TreeSpecies] = {}
-    for sname, rel_xml, ty, sa, tcell, wcell, boost in species_specs:
+    species_by_cat: dict[str, list[str]] = {"large": [], "medium": [], "small": [], "groundcover": []}
+    for sname, cat, rel_xml, ty, sa, tcell, wcell, boost in species_specs:
         ts = time.time()
         sp = import_speedtree_xml_full_canopy(
             builder,
@@ -1988,33 +2055,67 @@ def build_forest_scene(
             leaf_scale_boost=boost,
         )
         species_map[sname] = sp
+        species_by_cat[cat].append(sname)
         print(
-            f"[Biome] {sname:14s}: height={sp.height_m:4.1f}m refs={sp.leaf_ref_count:4d} (100%) "
+            f"[Biome] {sname:14s} ({cat:11s}): height={sp.height_m:4.1f}m refs={sp.leaf_ref_count:4d} (100%) "
             f"boughs={len(sp.bough_parts):2d} tris={sp.total_tris:7,d} ({time.time()-ts:.1f}s)"
         )
 
-    # 2. Foreground scatter props (boulders, mossy rocks, deadwood, ferns, grass)
+    # 2. ALL 17 scatter families (27 representative models, micro-tri decimated only above 25K tris)
+    #    (name, rel_gltf, double_sided, simplify_cell)
     scatter_specs = [
-        ("Boulder_A",   "scatter/cliff_boulders/cliff_boulder_a.gltf", False),
-        ("Boulder_B",   "scatter/cliff_boulders/cliff_boulder_b.gltf", False),
-        ("MossRock_A",  "scatter/rock_moss_set_02/sm_rock_moss_set_02_a.gltf", False),
-        ("MossRock_B",  "scatter/rock_moss_set_02/sm_rock_moss_set_02_b.gltf", False),
-        ("DeadTrunk",   "scatter/dead_tree_trunk_02/sm_dead_tree_trunk_02.gltf", False),
-        ("Fern_01",     "scatter/Fern_B/SM_Fern_BPatch01_1.gltf", True),
-        ("WildGrass_01","scatter/WildGrass/SM_WildGrass_Patch01_01.gltf", True),
+        ("Boulder_A",      "scatter/cliff_boulders/cliff_boulder_a.gltf",                     False, 0.040),
+        ("Boulder_B",      "scatter/cliff_boulders/cliff_boulder_b.gltf",                     False, 0.040),
+        ("Boulder_C",      "scatter/cliff_boulders/cliff_boulder_c.gltf",                     False, 0.040),
+        ("Boulder_D",      "scatter/cliff_boulders/cliff_boulder_d.gltf",                     False, 0.040),
+        ("ForestRock_A1",  "scatter/Rock_Forest_A1_1/SM_Rock_Forest_A1_1_ground.gltf",        False, 0.035),
+        ("ForestRock_A2",  "scatter/Rock_Forest_A2_1/SM_Rock_Forest_A2_1_ground.gltf",        False, 0.035),
+        ("ForestRock_A3",  "scatter/Rock_Forest_A3_1/SM_Rock_Forest_A3_1_ground.gltf",        False, 0.035),
+        ("MossRock01_A",   "scatter/rock_moss_set_01/sm_rock_moss_set_01_a.gltf",             False, 0.000),
+        ("MossRock01_B",   "scatter/rock_moss_set_01/sm_rock_moss_set_01_b.gltf",             False, 0.000),
+        ("MossRock02_A",   "scatter/rock_moss_set_02/sm_rock_moss_set_02_a.gltf",             False, 0.000),
+        ("MossRock02_B",   "scatter/rock_moss_set_02/sm_rock_moss_set_02_b.gltf",             False, 0.000),
+        ("MossRock02_C",   "scatter/rock_moss_set_02/sm_rock_moss_set_02_c.gltf",             False, 0.000),
+        ("Pebbles_01",     "scatter/Rock_Forest_Pebbles/SM_Rock_Forest_PebblePatch01_1_ground.gltf", False, 0.000),
+        ("Pebbles_02",     "scatter/Rock_Forest_Pebbles/SM_Rock_Forest_PebblePatch02_1_ground.gltf", False, 0.000),
+        ("DeadTrunk_02",   "scatter/dead_tree_trunk_02/sm_dead_tree_trunk_02.gltf",           False, 0.025),
+        ("DeadTrunk_A1",   "scatter/Dead_Trunk_A1_01/SM_Dead_Trunk_A1_01.gltf",               False, 0.025),
+        ("DeadBranch_A1",  "scatter/Dead_Branch_A/SM_Dead_Branch_A1_01.gltf",                 False, 0.000),
+        ("DeadBranch_A2",  "scatter/Dead_Branch_A/SM_Dead_Branch_A2_01.gltf",                 False, 0.000),
+        ("DryBranch_A",    "scatter/dry_branches_medium_01/sm_dry_branches_medium_01_a.gltf", False, 0.000),
+        ("BarkDebris_A",   "scatter/bark_debris_01/sm_bark_debris_01_a.gltf",                 False, 0.015),
+        ("Fern_01",        "scatter/Fern_B/SM_Fern_BPatch01_1.gltf",                          True,  0.020),
+        ("Fern_02",        "scatter/Fern_B/SM_Fern_BPatch02_1.gltf",                          True,  0.020),
+        ("WildGrass_01",   "scatter/WildGrass/SM_WildGrass_Patch01_01.gltf",                  True,  0.020),
+        ("WildGrass_02",   "scatter/WildGrass/SM_WildGrass_Patch02_01.gltf",                  True,  0.020),
+        ("Nettles_01",     "scatter/Nettles_A/SM_Nettles_APatch01_1.gltf",                    True,  0.025),
+        ("Sprout_01",      "scatter/Tree_A_Sprout/SM_Tree_A_SproutPatch01_1.gltf",            True,  0.020),
+        ("Bramble_A5",     "scatter/Bramble_A/SM_Bramble_A5_01.gltf",                         True,  0.015),
     ]
     scatter_meshes: dict[str, int] = {}
-    for pname, rel_gltf, dbl in scatter_specs:
+    for pname, rel_gltf, dbl, scell in scatter_specs:
         mid, _ = import_gltf_as_single_mesh(
-            builder, forest_root / rel_gltf, gen_dir, pname, recenter_bottom=True, force_double_sided=dbl
+            builder,
+            forest_root / rel_gltf,
+            gen_dir,
+            pname,
+            recenter_bottom=True,
+            force_double_sided=dbl,
+            simplify_cell=scell,
         )
         scatter_meshes[pname] = mid
+    print(f"[Scatter] Imported {len(scatter_meshes)} unique scatter models across all 17 families")
 
-    # 3. Density-map-driven canyon forest placement (~3,200 full-canopy trees!)
-    #    Prioritizes visible canyon frustum & valley flanks while strictly honoring
+    # 3. Density-map-driven full-basin forest placement (12,000+ full-canopy trees!)
+    #    Covers the entire 5km x 5km mountain basin (foreground canyon, mid valley flanks,
+    #    far 2.6km alpine ridges, plus 360-degree surround) while strictly honoring
     #    DensityLarge/Medium/Grass, avoiding river water (wet) and bare cliffs (rock/slope).
     rng = np.random.default_rng(20261112)
-    half = roi_size * 0.5 - 24.0
+    margin = 24.0
+    x_lo = terrain.lx_min + margin
+    x_hi = terrain.lx_max - margin
+    z_lo = terrain.lz_min + margin
+    z_hi = terrain.lz_max - margin
     placed_grid: dict[tuple[int, int], list[tuple[float, float, float]]] = {}
     cell_sz = 12.0
 
@@ -2038,8 +2139,6 @@ def build_forest_scene(
     species_inst_counter: dict[str, int] = {k: 0 for k in species_map}
     tree_counts: dict[str, int] = {k: 0 for k in species_map}
 
-    # Build camera-weighted importance sampler over the canyon ROI
-    # Frustum cone covers +/- 45 deg horizontally around cam_fwd out to 2100m
     def place_density_tier(
         species_weights: list[tuple[str, float]],
         target_count: int,
@@ -2050,51 +2149,46 @@ def build_forest_scene(
         dist_lo: float,
         dist_hi: float,
         max_slope_cos: float,
-        frustum_bias: float = 0.88,
+        frustum_bias: float = 0.72,
     ) -> int:
         names = [s for s, _ in species_weights]
         probs = np.array([w for _, w in species_weights], dtype=np.float64)
         probs /= probs.sum()
         placed = 0
         attempts = 0
-        max_attempts = target_count * 45
+        max_attempts = max(target_count * 50, 2000)
 
         while placed < target_count and attempts < max_attempts:
             attempts += 1
             if float(rng.random()) < frustum_bias:
-                # Sample inside camera view wedge (slightly wider than 55 deg FOV for shadows/panning)
-                ang = float(rng.uniform(-0.78, 0.78))
-                # sqrt distribution gives rich foreground + dense mid/far mountain carpet
+                ang = float(rng.uniform(-0.85, 0.85))
                 u_r = float(rng.random())
                 dist = math.sqrt(dist_lo * dist_lo + u_r * (dist_hi * dist_hi - dist_lo * dist_lo))
                 dir_xz = cam_fwd * math.cos(ang) + cam_right * math.sin(ang)
                 x = float(eye_local[0] + dir_xz[0] * dist)
                 z = float(eye_local[2] + dir_xz[2] * dist)
             else:
-                x = float(rng.uniform(-half, half))
-                z = float(rng.uniform(-half, half))
+                x = float(rng.uniform(x_lo, x_hi))
+                z = float(rng.uniform(z_lo, z_hi))
 
-            if abs(x) > half or abs(z) > half:
+            if x < x_lo or x > x_hi or z < z_lo or z > z_hi:
                 continue
             d_cam = math.hypot(x - float(eye_local[0]), z - float(eye_local[2]))
             if d_cam < dist_lo or d_cam > dist_hi:
                 continue
 
             attrs = terrain.sample_attributes(x, z)
-            # Reject river water, rocky roads, and sheer bare limestone cliffs
             if attrs["wet"] > 0.44 or attrs["rock"] > 0.42 or attrs["road"] > 0.45:
                 continue
             nrm = terrain.normal(x, z, eps=3.0)
             if float(nrm[1]) < max_slope_cos:
                 continue
 
-            # Density-map acceptance (modulated so forested slopes are richly carpeted like splash.jpg)
             d_val = attrs[density_key]
             accept_p = min(1.0, 0.14 + d_val * 3.8)
             if float(rng.random()) > accept_p:
                 continue
 
-            # Keep camera eye cone unobstructed right in front of lens
             y = terrain.height(x, z) - 0.45
             if d_cam < 42.0:
                 to_tree = np.array([x - eye_local[0], (y + 12.0) - eye_local[1], z - eye_local[2]])
@@ -2118,61 +2212,84 @@ def build_forest_scene(
         return placed
 
     large_mix = [
-        ("Pine_A1", 0.24),
-        ("Pine_A2", 0.22),
-        ("Linden_A1", 0.22),
-        ("Maple_Large", 0.18),
-        ("Ash_A2", 0.14),
+        ("Pine_A1",    0.13),
+        ("Pine_A2",    0.12),
+        ("Pine_A3",    0.11),
+        ("Pine_A4",    0.10),
+        ("Linden_A1",  0.14),
+        ("Maple_A1_5", 0.11),
+        ("Maple_A1_6", 0.10),
+        ("Ash_A1",     0.10),
+        ("Ash_A2",     0.09),
     ]
-    med_mix = [
-        ("Maple_Med1", 0.52),
-        ("YoungTree_A1", 0.48),
-    ]
-    shrub_mix = [
-        ("Cornus_A1", 0.55),
-        ("Bramble_A1", 0.45),
-    ]
+    med_mix = [(s, 1.0) for s in species_by_cat["medium"]] + [(s, 0.7) for s in species_by_cat["small"]]
+    shrub_mix = [(s, 1.0) for s in species_by_cat["groundcover"]]
 
-    n_large_near = int(total_trees * 0.22)
-    n_large_mid = int(total_trees * 0.30)
-    n_large_far = int(total_trees * 0.24)
-    n_med = int(total_trees * 0.16)
-    n_shrub = total_trees - (n_large_near + n_large_mid + n_large_far + n_med)
+    is_full_world = terrain.roi_size >= 3600.0
+    n_large_near = int(total_trees * 0.12)
+    n_large_mid = int(total_trees * 0.22)
+    n_large_far = int(total_trees * 0.27)
+    n_large_basin = int(total_trees * (0.16 if is_full_world else 0.08))
+    n_med = int(total_trees * 0.15)
+    n_shrub = max(0, total_trees - (n_large_near + n_large_mid + n_large_far + n_large_basin + n_med))
 
-    # Keep immediate near-lens valley sightline open while framing left/right edges cleanly
-    place_density_tier(large_mix, n_large_near, "large", 0.90, 1.32, min_dist=9.0,  dist_lo=45.0,  dist_hi=280.0,  max_slope_cos=0.68, frustum_bias=0.92)
-    # Mid valley flanks & river corridor (240..780m): lush seamless forest carpet
-    place_density_tier(large_mix, n_large_mid,  "large", 1.00, 1.48, min_dist=11.0, dist_lo=220.0, dist_hi=820.0,  max_slope_cos=0.66, frustum_bias=0.90)
-    # Far mountain ridges & upper treeline (780..2050m): Nanite Voxel mountain forest!
-    place_density_tier(large_mix, n_large_far,  "large", 1.15, 1.65, min_dist=15.0, dist_lo=740.0, dist_hi=2050.0, max_slope_cos=0.65, frustum_bias=0.90)
-    # Medium understory trees filling canopy gaps along foreground & mid slopes
-    place_density_tier(med_mix,   n_med,        "medium", 0.95, 1.40, min_dist=5.5,  dist_lo=18.0,  dist_hi=650.0,  max_slope_cos=0.68, frustum_bias=0.92)
-    # Foreground & riverbank shrubs
-    place_density_tier(shrub_mix, n_shrub,      "grass",  1.00, 1.55, min_dist=3.5,  dist_lo=16.0,  dist_hi=280.0,  max_slope_cos=0.70, frustum_bias=0.94)
+    # Foreground canyon & near valley flanks (42..300m)
+    place_density_tier(large_mix, n_large_near,  "large",  0.90, 1.32, min_dist=8.5,  dist_lo=42.0,  dist_hi=300.0,  max_slope_cos=0.68, frustum_bias=0.78)
+    # Mid valley slopes & river corridor (240..950m)
+    place_density_tier(large_mix, n_large_mid,   "large",  1.00, 1.48, min_dist=10.5, dist_lo=240.0, dist_hi=950.0,  max_slope_cos=0.66, frustum_bias=0.70)
+    # Far alpine ridges & mountain flanks (850..2650m)
+    far_hi = 2650.0 if is_full_world else 2050.0
+    place_density_tier(large_mix, n_large_far,   "large",  1.15, 1.65, min_dist=14.0, dist_lo=820.0, dist_hi=far_hi, max_slope_cos=0.65, frustum_bias=0.62)
+    # 360-degree full-basin coverage across the entire 5km x 5km mountain range
+    basin_hi = 4200.0 if is_full_world else 2100.0
+    place_density_tier(large_mix, n_large_basin, "large",  1.10, 1.60, min_dist=15.0, dist_lo=160.0, dist_hi=basin_hi, max_slope_cos=0.65, frustum_bias=0.0)
+    # Medium understory & saplings across canyon & 360-degree mid basin
+    place_density_tier(med_mix,   n_med,         "medium", 0.95, 1.40, min_dist=5.5,  dist_lo=18.0,  dist_hi=900.0,  max_slope_cos=0.68, frustum_bias=0.72)
+    # Groundcover shrubs along foreground, valley slopes & riverbanks
+    place_density_tier(shrub_mix, n_shrub,       "grass",  1.00, 1.55, min_dist=3.5,  dist_lo=14.0,  dist_hi=450.0,  max_slope_cos=0.70, frustum_bias=0.80)
 
-    print(f"[Trees] Placed {sum(tree_counts.values())} full-canopy trees: {tree_counts}")
+    print(f"[Trees] Placed {sum(tree_counts.values())} full-canopy trees across {sum(1 for v in tree_counts.values() if v > 0)}/29 species: {tree_counts}")
 
-    # 4. Foreground & riverbank scatter props (boulders, mossy rocks, deadwood, ferns, grass)
+    # 4. Full 600m scatter & groundcover across all 17 scatter families (~3,200 instances at scale=1.0)
     scatter_total = 0
 
-    def place_scatter_wedge(
-        names: list[str], count: int, d_lo: float, d_hi: float, sc_lo: float, sc_hi: float, sink: float
+    def place_scatter_zone(
+        names: list[str],
+        count: int,
+        d_lo: float,
+        d_hi: float,
+        sc_lo: float,
+        sc_hi: float,
+        sink: float,
+        frustum_bias: float = 0.78,
+        foliage_density_key: str | None = None,
     ) -> int:
         nonlocal scatter_total
+        target = int(round(count * scatter_scale))
+        if target <= 0:
+            return 0
         placed = 0
-        for _ in range(count * 5):
-            if placed >= count:
+        for _ in range(target * 8):
+            if placed >= target:
                 break
-            ang = float(rng.uniform(-0.72, 0.72))
+            if float(rng.random()) < frustum_bias:
+                ang = float(rng.uniform(-0.85, 0.85))
+            else:
+                ang = float(rng.uniform(-math.pi, math.pi))
             dist = math.sqrt(d_lo * d_lo + float(rng.random()) * (d_hi * d_hi - d_lo * d_lo))
             dir_xz = cam_fwd * math.cos(ang) + cam_right * math.sin(ang)
             x = float(eye_local[0] + dir_xz[0] * dist)
             z = float(eye_local[2] + dir_xz[2] * dist)
-            if abs(x) > half or abs(z) > half:
+            if x < x_lo or x > x_hi or z < z_lo or z > z_hi:
                 continue
             attrs = terrain.sample_attributes(x, z)
-            if attrs["wet"] > 0.65:
+            if attrs["wet"] > 0.60:
                 continue
+            if foliage_density_key is not None:
+                if attrs["rock"] > 0.45 or attrs["road"] > 0.45:
+                    continue
+                if float(rng.random()) > min(1.0, 0.20 + attrs[foliage_density_key] * 2.5):
+                    continue
             y = terrain.height(x, z) - sink
             pname = names[int(rng.integers(0, len(names)))]
             sc = float(rng.uniform(sc_lo, sc_hi))
@@ -2194,30 +2311,12 @@ def build_forest_scene(
             scatter_total += 1
         return placed
 
-    place_scatter_wedge(["Boulder_A", "Boulder_B"], 90, 20.0, 320.0, 1.5, 3.8, sink=0.40)
-    place_scatter_wedge(["MossRock_A", "MossRock_B"], 140, 15.0, 200.0, 1.0, 2.4, sink=0.18)
-    place_scatter_wedge(["DeadTrunk"], 55, 20.0, 220.0, 1.1, 1.8, sink=0.10)
-    place_scatter_wedge(["Fern_01", "WildGrass_01"], 240, 14.0, 120.0, 1.3, 2.3, sink=0.05)
-    print(f"[Scatter] Placed {scatter_total} foreground/riverbank scatter instances")
-
-    # 5. Distant high-altitude alpine Sun key light (KHR_lights_punctual point light)
-    sun_dist = 2400.0
-    sun_pos = (eye_local + sun_to_sky.astype(np.float64) * sun_dist).tolist()
-    builder.lights.append({
-        "name": "ForestSunKey",
-        "type": "point",
-        "color": [1.0, 0.95, 0.85],
-        "intensity": 2.4e8,
-        "range": 7000.0,
-    })
-    builder.add_node(
-        {
-            "name": "ForestSunNode",
-            "translation": [float(sun_pos[0]), float(sun_pos[1]), float(sun_pos[2])],
-            "extensions": {"KHR_lights_punctual": {"light": 0}},
-        },
-        root=True,
-    )
+    place_scatter_zone(["Boulder_A", "Boulder_B", "Boulder_C", "Boulder_D"], 280, 20.0, 600.0, 1.5, 3.8, sink=0.40, frustum_bias=0.72)
+    place_scatter_zone(["ForestRock_A1", "ForestRock_A2", "ForestRock_A3"], 320, 18.0, 480.0, 1.0, 2.4, sink=0.22, frustum_bias=0.74)
+    place_scatter_zone(["MossRock01_A", "MossRock01_B", "MossRock02_A", "MossRock02_B", "MossRock02_C", "Pebbles_01", "Pebbles_02"], 650, 12.0, 360.0, 0.9, 2.2, sink=0.14, frustum_bias=0.76)
+    place_scatter_zone(["DeadTrunk_02", "DeadTrunk_A1", "DeadBranch_A1", "DeadBranch_A2", "DryBranch_A", "BarkDebris_A"], 450, 14.0, 420.0, 1.0, 1.8, sink=0.08, frustum_bias=0.76)
+    place_scatter_zone(["Fern_01", "Fern_02", "WildGrass_01", "WildGrass_02", "Nettles_01", "Sprout_01", "Bramble_A5"], 1500, 10.0, 260.0, 1.1, 2.2, sink=0.05, frustum_bias=0.80, foliage_density_key="grass")
+    print(f"[Scatter] Placed {scatter_total} scatter & groundcover instances out to 600m")
 
     out_gltf = forest_root / "ForestScene.gltf"
     builder.save(out_gltf, "ForestScene.bin")
@@ -2244,9 +2343,9 @@ def build_forest_scene(
                 },
                 "moon": {"enabled": False},
                 "atmosphere": {
-                    # Keep planet surface (Y=-200 m) well below the lowest canyon riverbed (min Y ~ -107 m)
-                    # so Atmosphere::groundDistance() never occludes valley floor or lake sunlight.
-                    "planetCenter": [0.0, -6360200.0, 0.0],
+                    # Keep planet surface (Y=-350 m) safely below the lowest point of the full
+                    # 5 km terrain (min Y = -237.9 m) so Atmosphere::groundDistance() never occludes valleys.
+                    "planetCenter": [0.0, -6360350.0, 0.0],
                     "aerialPerspectiveStartDepthKm": 0.04,
                     "maxAerialDistanceKm": 12.0,
                     "rayleighScattering": [0.0068, 0.0175, 0.0500],
@@ -2302,15 +2401,16 @@ def build_forest_scene(
         )
     print(
         f"  Suggested camera: eye=[{eye_local[0]:.2f}, {eye_local[1]:.2f}, {eye_local[2]:.2f}] "
-        f"center=[{ctr_local[0]:.2f}, {ctr_local[1]:.2f}, {ctr_local[2]:.2f}] fov=55 zfar=4500"
+        f"center=[{ctr_local[0]:.2f}, {ctr_local[1]:.2f}, {ctr_local[2]:.2f}] fov=55 zfar=7500"
     )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build Asset/Forest/ForestScene.gltf from NVIDIA Forest assets")
     parser.add_argument("--forest-root", type=Path, default=Path("Asset/Forest"))
-    parser.add_argument("--roi-size", type=float, default=2200.0)
-    parser.add_argument("--trees", type=int, default=3200)
+    parser.add_argument("--roi-size", type=float, default=5000.0)
+    parser.add_argument("--trees", type=int, default=12000)
+    parser.add_argument("--scatter-scale", type=float, default=1.0)
     parser.add_argument("--include-dropship", action="store_true")
     parser.add_argument("--reuse-terrain-splat", action="store_true")
     parser.add_argument("--no-ktx2", action="store_true", help="Keep legacy uncompressed PNG/JPG textures")
@@ -2321,6 +2421,7 @@ def main() -> None:
         args.forest_root,
         roi_size=args.roi_size,
         total_trees=args.trees,
+        scatter_scale=args.scatter_scale,
         include_dropship=args.include_dropship,
         force_rebake_terrain=not args.reuse_terrain_splat,
         use_ktx2=not args.no_ktx2,

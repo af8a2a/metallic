@@ -22,11 +22,11 @@
                 "coldPageRetentionFrames": 120,
                 "maxClasBytes": 201326592,
                 "maxClasBuildClusters": 4096,
-                "maxResidentBytes": 402653184,
+                "maxResidentBytes": 536870912,
                 "maxResidentPages": 0,
-                "maxLockedFallbackPages": 4096,
+                "maxLockedFallbackPages": 8192,
                 "maxActiveGroups": 65536,
-                "maxRasterCandidates": 1048576,
+                "maxRasterCandidates": 2097152,
                 "maxPageUploadsPerFrame": 1024,
                 "maxUploadBytesPerFrame": 33554432,
                 "maxPageLoadsInFlight": 1024,
@@ -70,8 +70,8 @@
                 "enabled": true,
                 "pageSize": 128,
                 "virtualPagesPerAxis": 16,
-                "clipmapCount": 8,
-                "maxWorkItems": 2097152,
+                "clipmapCount": 9,
+                "maxWorkItems": 4194304,
                 "firstClipmapExtent": 16.0,
                 "shadowBias": 0.12,
                 "cacheEnabled": true,
@@ -362,7 +362,7 @@
             ],
             "fovDegrees": 55,
             "znear": 0.25,
-            "zfar": 4500.0
+            "zfar": 7500.0
         },
         "temporalJitter": true
     }

@@ -429,9 +429,12 @@ void emitVSMAssemblyVoxelQuads(
         float worldRadius = max(desc.boundsRadius, 0.25) * maxScale + pad;
 
         VirtualShadowMapProjection proj = projections[lane];
-        if (levelHasAnyDirtyPage(worldCenter - worldRadius, worldCenter + worldRadius, proj, pages)) {
-            bool isCoarse = proj.page.w != 0u;
-            bool perspective = proj.metric.w > 0.5;
+        bool isCoarse = proj.page.w != 0u;
+        bool perspective = proj.metric.w > 0.5;
+        // Skip sub-half-texel orthographic casters (e.g. 1-2m shrubs on coarse clipmaps or
+        // trees on a 50m/texel scene-wide coarse page) before emitting hundreds of voxel quads.
+        bool subTexelOrtho = !perspective && (worldRadius * 2.0 < proj.metric.y * 0.5);
+        if (!subTexelOrtho && levelHasAnyDirtyPage(worldCenter - worldRadius, worldCenter + worldRadius, proj, pages)) {
             bool useUfar = hasUfar && (!hasFine || isCoarse ||
                 (!perspective && proj.metric.y >= ufarVoxelSize * 0.45));
             if (useUfar) {
