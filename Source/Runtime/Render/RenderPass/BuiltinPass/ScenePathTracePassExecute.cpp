@@ -2,6 +2,8 @@
 #include "Runtime/Render/Environment/CloudNeuralResources.h"
 #include "Runtime/Render/Material/RectLightLTCData.h"
 
+#include <utility>
+
 namespace metallic::render::builtin_pass {
 
 using namespace openpbr;
@@ -270,7 +272,6 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
     bool wavefrontValid = false;
     bool rayMaterialValid = false;
     if (compiledPlan_.options.wavefront()) {
-        const size_t wfSlot = cacheMode == kScenePathTraceCacheModeSharc ? 1u : 0u;
         if (cacheMode == kScenePathTraceCacheModeSharc &&
             (!wavefrontShadeOpaquePrograms_[1].valid() ||
              !wavefrontShadeComplexPrograms_[1].valid() ||
@@ -1126,91 +1127,8 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
     }
 
     profile.next("Record shading dispatch");
-    if (cacheMode == kScenePathTraceCacheModeSharc) {
-        result = executeSharcFrame(
-            context,
-            push,
-            viewConstants,
-            bindings,
-            *renderProgram,
-            programs_[static_cast<size_t>(PathTracePermutation::SharcUpdate)]);
-        if (!result) {
-            return result;
-        }
-    } else if (compiledPlan_.options.wavefront()) {
-        auto wfBuffers = acquireWavefrontBuffers(context.commandBuffer(), context.width(), context.height());
-        if (!wfBuffers) { return makeError(wfBuffers.error()); }
-        auto resources = stageResources(context, push);
-        std::vector<RenderGraphStage> stages;
-        std::vector<std::vector<RenderGraphStageUse>> stageUsesStorage;
-        std::array<std::vector<ComputeDispatchBinding>, 2> wfPrimaryBindings;
-        std::array<std::vector<ComputeDispatchBinding>, 2> wfBindings;
-        result = appendWavefrontStages(context, push, bindings, bindings,
-            wavefrontShadeOpaquePrograms_[0], wavefrontShadeComplexPrograms_[0],
-            **wfBuffers, resources, stages, stageUsesStorage, wfPrimaryBindings, wfBindings, profiler);
-        if (!result) { return result; }
-        result = context.executeStages(stages, resources.buffers, resources.textures);
-        if (!result) { return result; }
-    } else if (compiledPlan_.options.rayMaterialQueue()) {
-        const auto statusOut = context.outputBuffer("rayMaterialQueueStatus");
-        const auto binding = sceneResources_.materialBinding();
-        if (!statusOut.valid() || statusOut.buffer() == nullptr || !binding || !binding->generation()) {
-            return makeError(Error::InvalidArgument);
-        }
-        const uint64_t pixelCount = uint64_t(context.width()) * uint64_t(context.height());
-        if (pixelCount == 0u || pixelCount > 65535ull * 64ull) {
-            spdlog::error("[ScenePathTracePass] rayMaterialQueue extent {}x{} exceeds bounded hit count (4194240)",
-                context.width(), context.height());
-            return makeError(Error::Unsupported);
-        }
-        const uint32_t hitCount = static_cast<uint32_t>(pixelCount);
-        uint32_t capacity = hitCount;
-        if (context.properties().is_object()) {
-            if (const auto iter = context.properties().find("rayMaterialQueueCapacity"); iter != context.properties().end()) {
-                capacity = static_cast<uint32_t>(iter->get<uint64_t>());
-            }
-        }
-        if (auto retained = context.commandBuffer().retainResource(binding); !retained) {
-            return retained;
-        }
-        auto rmBuffers = acquireRayMaterialBuffers(context.commandBuffer(), context.width(), context.height(), capacity, *binding);
-        if (!rmBuffers) { return makeError(rmBuffers.error()); }
-        auto resources = stageResources(context, push);
-        std::vector<RenderGraphStage> stages;
-        std::vector<std::vector<RenderGraphStageUse>> stageUsesStorage;
-        std::vector<ComputeDispatchBinding> rmBindings;
-        result = appendRayMaterialStages(context, push, bindings, **rmBuffers, statusOut.buffer(),
-            hitCount, binding->generation()->serial(),
-            resources, stages, stageUsesStorage, rmBindings, profiler);
-        if (!result) { return result; }
-        result = context.executeStages(stages, resources.buffers, resources.textures);
-        if (!result) { return result; }
-        const BufferBarrierDesc hostReady{
-            .buffer = statusOut.buffer(),
-            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
-            .after = {PipelineStageBits::Host, AccessBits::HostRead},
-        };
-        result = context.commandBuffer().synchronize({.buffers = {&hostReady, 1}});
-        if (!result) { return result; }
-        GPUCompletionPoint completion;
-        if (const auto* frame = RenderFrameContext::from(context.commandBuffer())) {
-            completion = frame->completion();
-        }
-        pendingRayMaterialStatus_ = {.statusBuffer = statusOut.buffer(), .completion = completion};
-    } else if (compiledPlan_.options.splitPrimaryGuides()) {
-        auto primaryHits = acquirePrimaryHitsBuffer(context.commandBuffer(), context.width(), context.height());
-        if (!primaryHits) { return makeError(primaryHits.error()); }
-        bindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(ScenePrimarySplitResourceParameters, primaryHits),
-            .buffer = *primaryHits});
-
-        auto resources = stageResources(context, push);
-        std::vector<RenderGraphStage> stages;
-        std::vector<RenderGraphStageUse> primaryUses;
-        std::vector<RenderGraphStageUse> continuationUses;
-        result = appendSplitPrimaryStages(context, push, bindings, bindings, *renderProgram, *primaryHits,
-            resources, stages, primaryUses, continuationUses, profiler);
-        if (!result) { return result; }
-        result = context.executeStages(stages, resources.buffers, resources.textures);
+    if (compiledPlan_.options.mode == PathTracePlan::Mode::PathTrace) {
+        result = executePathTraceFrame(context, push, viewConstants, bindings, *renderProgram, profiler);
         if (!result) { return result; }
     } else {
         auto resources = stageResources(context, push);
@@ -1545,14 +1463,6 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
         } else {
             stages[stageCount++] = {visibilityDeferred_ ? "Deferred shading" : "Path trace shading", resources.uses,
                 [&](CommandBuffer& commands) -> Result<> {
-                    if (compiledPlan_.options.rayPipeline()) {
-                        return dispatchResources(rayProgram_, rayEncoder_, RayTracingDispatchDesc{
-                            .commandBuffer = &commands, .bindings = bindings,
-                            .pushData = &push, .pushDataSize = sizeof(push),
-                            .width = context.width(), .height = context.height(), .depth = 1,
-                            .profiler = profiler,
-                        });
-                    }
                     if (materialBins.arguments != nullptr) {
                         // Mixed tiles carry disjoint masks. Permutations share one immutable
                         // descriptor table, avoiding repeated scene texture writes per class.
@@ -1635,7 +1545,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
                         .groupCountZ = 1,
                         .profiler = profiler,
                     });
-                }, compiledPlan_.options.rayPipeline() ? RenderGraphPassKind::RayTracing : RenderGraphPassKind::Compute};
+                }, RenderGraphPassKind::Compute};
             if (visibilityDeferred_ && materialBins.arguments == nullptr && skyFlatProgram_.valid()) {
                 stages[stageCount++] = {"Deferred sky", resources.uses,
                     [&](CommandBuffer& commands) -> Result<> {
@@ -1976,13 +1886,25 @@ Result<> ScenePathTracePass::prepareHistoryTextures(
     return {};
 }
 
-Result<> ScenePathTracePass::executeSharcFrame(
+// Stage callbacks borrow this frame's storage until executeStages returns. The
+// image schedule finishes the update bindings before any callback is recorded.
+struct ScenePathTracePass::SharcFrame {
+    ScenePathTracePush updatePush;
+    SceneSharcMaintenancePush clearPush{};
+    SceneSharcMaintenancePush resolvePush{};
+    std::vector<ComputeDispatchBinding> updateBindings;
+    std::vector<ComputeDispatchBinding> queryBindings;
+    std::vector<RenderGraphStageUse> maintenanceUses;
+};
+
+Result<> ScenePathTracePass::appendSharcStages(
     RenderGraphExecutionContext& context,
-    ScenePathTracePush& push,
+    const ScenePathTracePush& push,
     const ViewConstants& viewConstants,
     const std::vector<ComputeDispatchBinding>& baseBindings,
-    ComputeKernel& queryProgram,
-    ComputeKernel& updateProgram)
+    SharcFrame& frame,
+    StageResources& resources,
+    std::vector<RenderGraphStage>& stages)
 {
     const uint32_t entriesLog2 = uintProperty(
         context.properties(),
@@ -2026,7 +1948,8 @@ Result<> ScenePathTracePass::executeSharcFrame(
     params.sharcQueryMinDepth = uintProperty(context.properties(), "sharc.queryMinDepth", kDefaultSharcQueryMinDepth, 1, 32);
     params.sharcMinRoughness = std::clamp(floatProperty(context.properties(), "sharc.minRoughness", 0.25f), 0.2f, 1.0f);
     params.sharcLobeMask = uintProperty(context.properties(), "sharc.lobeMask", 3, 1, 3);
-    ScenePathTracePush updatePush = push;
+    auto& updatePush = frame.updatePush;
+    updatePush = push;
     // Training estimates complete multi-bounce suffixes independently of
     // the full-resolution path's query point and fallback limit.
     updatePush.maxDepth = uintProperty(context.properties(), "sharc.updateMaxDepth", kDefaultSharcUpdateMaxDepth, 1, 32);
@@ -2065,13 +1988,14 @@ Result<> ScenePathTracePass::executeSharcFrame(
     }
 
     // SHaRC update: sparse tracing over a stride x stride pixel block.
-    std::vector<ComputeDispatchBinding> updateBindings = baseBindings;
-    appendSharcDispatchBindings(updateBindings);
+    frame.updateBindings = baseBindings;
+    appendSharcDispatchBindings(frame.updateBindings);
+    frame.queryBindings = frame.updateBindings;
     const uint32_t stride = std::max(params.sharcUpdateStride, 1u);
     const uint32_t updateWidth = (push.width + stride - 1u) / stride;
     const uint32_t updateHeight = (push.height + stride - 1u) / stride;
     // SHaRC resolve: combine per-frame accumulation with previous data.
-    SceneSharcMaintenancePush resolvePush{};
+    auto& resolvePush = frame.resolvePush;
     copyFloat4(viewConstants.current.eye, resolvePush.cameraPosition);
     copyFloat4(viewConstants.previous.eye, resolvePush.cameraPositionPrev);
     resolvePush.sceneScale = params.sharcSceneScale;
@@ -2079,34 +2003,11 @@ Result<> ScenePathTracePass::executeSharcFrame(
     resolvePush.accumulationFrameNum = params.sharcAccumulationFrameNum;
     resolvePush.staleFrameNumMax = params.sharcStaleFrameNumMax;
     resolvePush.frameIndex = push.sampleFrame;
-    // SHaRC render/query at full resolution with early termination.
-    std::vector<ComputeDispatchBinding> primaryBindings;
-    std::vector<ComputeDispatchBinding> queryBindings = baseBindings;
-    appendSharcDispatchBindings(queryBindings);
-    Buffer* primaryHits = nullptr;
-    WavefrontBufferSet* wfBuffers = nullptr;
-    if (compiledPlan_.options.wavefront()) {
-        auto acquired = acquireWavefrontBuffers(commandBuffer, context.width(), context.height());
-        if (!acquired) { return makeError(acquired.error()); }
-        wfBuffers = *acquired;
-        appendWavefrontBindings(updateBindings, *wfBuffers, 1u, 0u);
-    } else if (compiledPlan_.options.splitPrimaryGuides()) {
-        auto acquired = acquirePrimaryHitsBuffer(commandBuffer, context.width(), context.height());
-        if (!acquired) { return makeError(acquired.error()); }
-        primaryHits = *acquired;
-        primaryBindings = baseBindings;
-        primaryBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(ScenePrimarySplitResourceParameters, primaryHits),
-            .buffer = primaryHits});
-        updateBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(ScenePrimarySplitResourceParameters, primaryHits),
-            .buffer = primaryHits});
-        queryBindings.push_back({.binding = METALLIC_RESOURCE_MEMBER(ScenePrimarySplitResourceParameters, primaryHits),
-            .buffer = primaryHits});
-    }
-    auto resources = stageResources(context, push);
+
     const std::array buffers{cacheParamsBuffer_.get(), sharcHashEntriesBuffer_.get(),
         sharcAccumulationBuffer_.get(), sharcResolvedBuffer_.get()};
     const std::array names{"cacheParams", "sharcHash", "sharcAccumulation", "sharcResolved"};
-    std::vector<RenderGraphStageUse> maintenanceUses;
+    auto& maintenanceUses = frame.maintenanceUses;
     for (size_t i = 0; i < buffers.size(); ++i) {
         result = importBuffer(resources, names[i], buffers[i]);
         if (!result) { return result; }
@@ -2115,7 +2016,7 @@ Result<> ScenePathTracePass::executeSharcFrame(
         if (i != 0) { maintenanceUses.push_back({names[i], access}); }
         resources.uses.push_back({names[i], access});
     }
-    SceneSharcMaintenancePush clearPush{};
+    auto& clearPush = frame.clearPush;
     clearPush.entriesNum = sharcEntryCount_;
     clearPush.forceClear = sharcClearPending_ || *sharcDiscarded_;
     Buffer* geometryChanges = context.preparedScene()->geometry->shadingChangeBuffer();
@@ -2123,59 +2024,171 @@ Result<> ScenePathTracePass::executeSharcFrame(
     if (!result) { return result; }
     maintenanceUses.push_back({"streamGeometryChanges", RenderGraphResourceAccess::BufferShaderRead});
     const uint32_t maintenanceGroups = (sharcEntryCount_ + kSharcMaintenanceBlockSize - 1u) / kSharcMaintenanceBlockSize;
-    std::vector<RenderGraphStage> stages;
-    stages.push_back({clearPush.forceClear ? "SHaRC clear" : "SHaRC stream invalidation", maintenanceUses, [&](CommandBuffer& commands) {
-        return dispatchSharcMaintenance(commands, sharcClearProgram_, clearPush, maintenanceGroups, geometryChanges);
-    }});
-    stages.push_back({"SHaRC update", resources.uses, [&](CommandBuffer& commands) {
-        return dispatchResources(updateProgram, encoderFor(updateProgram), {
-            .commandBuffer = &commands,
-            .bindings = updateBindings,
-            .pushData = &updatePush,
-            .pushDataSize = sizeof(updatePush),
-            .groupCountX = (updateWidth + 7) / 8,
-            .groupCountY = (updateHeight + 7) / 8,
-            .groupCountZ = 1,
-        });
-    }});
-    stages.push_back({"SHaRC resolve", maintenanceUses, [&](CommandBuffer& commands) {
-        return dispatchSharcMaintenance(commands, sharcResolveProgram_, resolvePush, maintenanceGroups, geometryChanges);
-    }});
-    std::vector<RenderGraphStageUse> primaryUses;
-    std::vector<RenderGraphStageUse> continuationUses;
-    std::vector<std::vector<RenderGraphStageUse>> wfStageUsesStorage;
-    std::array<std::vector<ComputeDispatchBinding>, 2> wfPrimaryBindings;
-    std::array<std::vector<ComputeDispatchBinding>, 2> wfBindings;
-    if (compiledPlan_.options.wavefront()) {
-        result = appendWavefrontStages(context, push, baseBindings, queryBindings,
-            wavefrontShadeOpaquePrograms_[1], wavefrontShadeComplexPrograms_[1],
-            *wfBuffers, resources, stages, wfStageUsesStorage, wfPrimaryBindings, wfBindings, nullptr);
-        if (!result) { return result; }
-    } else if (compiledPlan_.options.splitPrimaryGuides()) {
-        result = appendSplitPrimaryStages(context, push, primaryBindings, queryBindings, queryProgram, primaryHits,
-            resources, stages, primaryUses, continuationUses, nullptr);
-        if (!result) { return result; }
-    } else {
-        stages.push_back({"SHaRC query", resources.uses, [&](CommandBuffer& commands) {
-            return dispatchResources(queryProgram, encoderFor(queryProgram), {
+    stages.push_back({clearPush.forceClear ? "SHaRC clear" : "SHaRC stream invalidation", maintenanceUses,
+        [this, &frame, maintenanceGroups, geometryChanges](CommandBuffer& commands) {
+            return dispatchSharcMaintenance(commands, sharcClearProgram_, frame.clearPush, maintenanceGroups, geometryChanges);
+        }});
+    stages.push_back({"SHaRC update", resources.uses,
+        [this, &frame, updateWidth, updateHeight](CommandBuffer& commands) {
+            auto& program = programs_[static_cast<size_t>(PathTracePermutation::SharcUpdate)];
+            return dispatchResources(program, encoderFor(program), {
                 .commandBuffer = &commands,
-                .bindings = queryBindings,
-                .pushData = &push,
-                .pushDataSize = sizeof(push),
-                .groupCountX = (push.width + 7) / 8,
-                .groupCountY = (push.height + 7) / 8,
+                .bindings = frame.updateBindings,
+                .pushData = &frame.updatePush,
+                .pushDataSize = sizeof(frame.updatePush),
+                .groupCountX = (updateWidth + 7) / 8,
+                .groupCountY = (updateHeight + 7) / 8,
                 .groupCountZ = 1,
             });
         }});
-    }
-    const auto discarded = sharcDiscarded_;
-    result = commandBuffer.addSubmissionTransaction(std::make_shared<SubmissionTransaction>([] {},
-        [discarded] { *discarded = true; }));
-    if (!result) { return result; }
-    result = context.executeStages(stages, resources.buffers, resources.textures);
-    if (result) { sharcClearPending_ = false; *sharcDiscarded_ = false; }
-    return result;
+    stages.push_back({"SHaRC resolve", maintenanceUses,
+        [this, &frame, maintenanceGroups, geometryChanges](CommandBuffer& commands) {
+            return dispatchSharcMaintenance(commands, sharcResolveProgram_, frame.resolvePush, maintenanceGroups, geometryChanges);
+        }});
+    return {};
 }
+
+Result<> ScenePathTracePass::executePathTraceFrame(
+    RenderGraphExecutionContext& context,
+    const ScenePathTracePush& push,
+    const ViewConstants& viewConstants,
+    std::vector<ComputeDispatchBinding>& bindings,
+    ComputeKernel& imageProgram,
+    CPUProfileRecorder* profiler)
+{
+    auto resources = stageResources(context, push);
+    std::vector<RenderGraphStage> stages;
+    std::optional<SharcFrame> sharc;
+    if (push.cacheMode == kScenePathTraceCacheModeSharc) {
+        auto result = appendSharcStages(context, push, viewConstants, bindings, sharc.emplace(), resources, stages);
+        if (!result) { return result; }
+    }
+
+    // Each schedule owns its binding arrays and use spans through this call.
+    // Register cancellation only after all stages were successfully prepared.
+    const auto execute = [&](std::span<const RenderGraphStage> batch) -> Result<> {
+        if (sharc) {
+            const auto discarded = sharcDiscarded_;
+            auto result = context.commandBuffer().addSubmissionTransaction(std::make_shared<SubmissionTransaction>(
+                [] {}, [discarded] { *discarded = true; }));
+            if (!result) { return result; }
+        }
+        auto result = context.executeStages(batch, resources.buffers, resources.textures);
+        if (result && sharc) {
+            sharcClearPending_ = false;
+            *sharcDiscarded_ = false;
+        }
+        return result;
+    };
+
+    const auto& imageBindings = sharc ? sharc->queryBindings : bindings;
+    using Schedule = PathTracePlan::Schedule;
+    switch (compiledPlan_.options.schedule) {
+    case Schedule::Fused: {
+        const bool rayPipeline = compiledPlan_.options.rayPipeline();
+        RenderGraphStage shading{sharc ? "SHaRC query" : "Path trace shading", resources.uses,
+            [&](CommandBuffer& commands) -> Result<> {
+                if (rayPipeline) {
+                    return dispatchResources(rayProgram_, rayEncoder_, RayTracingDispatchDesc{
+                        .commandBuffer = &commands, .bindings = imageBindings,
+                        .pushData = &push, .pushDataSize = sizeof(push),
+                        .width = push.width, .height = push.height, .depth = 1,
+                        .profiler = profiler,
+                    });
+                }
+                return dispatchResources(imageProgram, encoderFor(imageProgram), {
+                    .commandBuffer = &commands, .bindings = imageBindings,
+                    .pushData = &push, .pushDataSize = sizeof(push),
+                    .groupCountX = (push.width + 7) / 8,
+                    .groupCountY = (push.height + 7) / 8,
+                    .groupCountZ = 1, .profiler = profiler,
+                });
+            }, rayPipeline ? RenderGraphPassKind::RayTracing : RenderGraphPassKind::Compute};
+        // Keep the ordinary single dispatch on the stack.
+        if (stages.empty()) { return execute({&shading, 1}); }
+        stages.push_back(std::move(shading));
+        return execute(stages);
+    }
+    case Schedule::SplitPrimaryGuides: {
+        auto primaryHits = acquirePrimaryHitsBuffer(context.commandBuffer(), context.width(), context.height());
+        if (!primaryHits) { return makeError(primaryHits.error()); }
+        const ComputeDispatchBinding hits{.binding = METALLIC_RESOURCE_MEMBER(ScenePrimarySplitResourceParameters, primaryHits),
+            .buffer = *primaryHits};
+        bindings.push_back(hits);
+        if (sharc) {
+            sharc->updateBindings.push_back(hits);
+            sharc->queryBindings.push_back(hits);
+        }
+        std::vector<RenderGraphStageUse> primaryUses;
+        std::vector<RenderGraphStageUse> continuationUses;
+        auto result = appendSplitPrimaryStages(context, push, bindings, imageBindings, imageProgram, *primaryHits,
+            resources, stages, primaryUses, continuationUses, profiler);
+        if (!result) { return result; }
+        return execute(stages);
+    }
+    case Schedule::Wavefront: {
+        auto wfBuffers = acquireWavefrontBuffers(context.commandBuffer(), context.width(), context.height());
+        if (!wfBuffers) { return makeError(wfBuffers.error()); }
+        if (sharc) { appendWavefrontBindings(sharc->updateBindings, **wfBuffers, 1u, 0u); }
+        std::vector<std::vector<RenderGraphStageUse>> stageUsesStorage;
+        std::array<std::vector<ComputeDispatchBinding>, 2> wfPrimaryBindings;
+        std::array<std::vector<ComputeDispatchBinding>, 2> wfBindings;
+        auto result = appendWavefrontStages(context, push, bindings, imageBindings,
+            imageProgram, wavefrontShadeComplexPrograms_[sharc ? 1u : 0u],
+            **wfBuffers, resources, stages, stageUsesStorage, wfPrimaryBindings, wfBindings, profiler);
+        if (!result) { return result; }
+        return execute(stages);
+    }
+    case Schedule::RayMaterialQueue: {
+        const auto statusOut = context.outputBuffer("rayMaterialQueueStatus");
+        const auto binding = sceneResources_.materialBinding();
+        if (!statusOut.valid() || statusOut.buffer() == nullptr || !binding || !binding->generation()) {
+            return makeError(Error::InvalidArgument);
+        }
+        const uint64_t pixelCount = uint64_t(context.width()) * uint64_t(context.height());
+        if (pixelCount == 0u || pixelCount > 65535ull * 64ull) {
+            spdlog::error("[ScenePathTracePass] rayMaterialQueue extent {}x{} exceeds bounded hit count (4194240)",
+                context.width(), context.height());
+            return makeError(Error::Unsupported);
+        }
+        const uint32_t hitCount = static_cast<uint32_t>(pixelCount);
+        uint32_t capacity = hitCount;
+        if (context.properties().is_object()) {
+            if (const auto iter = context.properties().find("rayMaterialQueueCapacity"); iter != context.properties().end()) {
+                capacity = static_cast<uint32_t>(iter->get<uint64_t>());
+            }
+        }
+        if (auto retained = context.commandBuffer().retainResource(binding); !retained) {
+            return retained;
+        }
+        auto rmBuffers = acquireRayMaterialBuffers(context.commandBuffer(), context.width(), context.height(), capacity, *binding);
+        if (!rmBuffers) { return makeError(rmBuffers.error()); }
+        std::vector<std::vector<RenderGraphStageUse>> stageUsesStorage;
+        std::vector<ComputeDispatchBinding> rmBindings;
+        auto result = appendRayMaterialStages(context, push, bindings, **rmBuffers, statusOut.buffer(),
+            hitCount, binding->generation()->serial(),
+            resources, stages, stageUsesStorage, rmBindings, profiler);
+        if (!result) { return result; }
+        result = execute(stages);
+        if (!result) { return result; }
+        const BufferBarrierDesc hostReady{
+            .buffer = statusOut.buffer(),
+            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::Host, AccessBits::HostRead},
+        };
+        result = context.commandBuffer().synchronize({.buffers = {&hostReady, 1}});
+        if (!result) { return result; }
+        GPUCompletionPoint completion;
+        if (const auto* frame = RenderFrameContext::from(context.commandBuffer())) {
+            completion = frame->completion();
+        }
+        pendingRayMaterialStatus_ = {.statusBuffer = statusOut.buffer(), .completion = completion};
+        return {};
+    }
+    }
+    std::unreachable();
+}
+
 
 Result<> ScenePathTracePass::dispatchSharcMaintenance(
     CommandBuffer& commandBuffer,

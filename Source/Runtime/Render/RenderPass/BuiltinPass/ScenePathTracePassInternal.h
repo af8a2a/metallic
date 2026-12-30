@@ -783,13 +783,22 @@ private:
     Result<> ensureCacheParamsBuffer(Device& device);
     Result<> writeCacheParamsBuffer(CommandBuffer& commandBuffer, const ScenePathTraceCacheParams& params);
     Result<> ensureSharcBuffers(Device& device, uint32_t entryCount);
-    Result<> executeSharcFrame(
+    struct SharcFrame;
+    Result<> appendSharcStages(
         RenderGraphExecutionContext& context,
-        ScenePathTracePush& push,
+        const ScenePathTracePush& push,
         const ViewConstants& viewConstants,
         const std::vector<ComputeDispatchBinding>& baseBindings,
-        ComputeKernel& queryProgram,
-        ComputeKernel& updateProgram);
+        SharcFrame& frame,
+        StageResources& resources,
+        std::vector<RenderGraphStage>& stages);
+    Result<> executePathTraceFrame(
+        RenderGraphExecutionContext& context,
+        const ScenePathTracePush& push,
+        const ViewConstants& viewConstants,
+        std::vector<ComputeDispatchBinding>& bindings,
+        ComputeKernel& imageProgram,
+        CPUProfileRecorder* profiler);
     Result<> dispatchSharcMaintenance(
         CommandBuffer& commandBuffer,
         ComputeKernel& program,

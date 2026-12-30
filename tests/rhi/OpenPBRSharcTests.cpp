@@ -478,6 +478,133 @@ METALLIC_REGISTER_RHI_TEST(PathTraceGroomTraversalTest);
 METALLIC_REGISTER_RHI_TEST(PathTraceSwitchTest);
 METALLIC_REGISTER_RHI_TEST(PathTraceShadowSerSwitchTest);
 
+constexpr std::array<std::string_view, 7> kGuideOutputs{
+    "PathTrace.albedo", "PathTrace.specularAlbedo", "PathTrace.normalRoughness",
+    "PathTrace.linearDepth", "PathTrace.motionVectors", "PathTrace.specularHitDistance", "PathTrace.depth"};
+
+class PathTraceScheduleTest final : public RHITest
+{
+public:
+    PathTraceScheduleTest()
+    {
+        name = "path_trace_plan_stage_order";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        try {
+            const auto root = std::filesystem::absolute(context.outputDirectory / name);
+            std::filesystem::create_directories(root);
+            const auto scenePath = writeSharcRoom(root, 0.0f, 0.6f);
+            const auto environmentPath = root / "Room.hdr";
+            const std::vector<float> source(16 * 8 * 3, 1.0f);
+            requireSharc(stbi_write_hdr(environmentPath.string().c_str(), 16, 8, 3, source.data()) != 0, "Write HDRI");
+            scene::SceneDocument document;
+            requireSharc(document.load(scenePath), document.lastLoadResult().error);
+            constexpr uint32_t width = 63, height = 47;
+            using Schedule = PathTracePlan::Schedule;
+            for (auto schedule : {Schedule::Fused, Schedule::SplitPrimaryGuides, Schedule::Wavefront}) {
+                RenderView view;
+                view.setRenderResolution(width, height);
+                view.setCameraProperties({{"eye", {0,0,3.8}}, {"center", {0,0,-1}}, {"up", {0,1,0}},
+                    {"fovDegrees", 40}, {"znear", 0.001}, {"zfar", 100}});
+                RenderGraphPreviewRenderer preview;
+                const auto initialized = initializeSharedPreview(
+                    preview, context.enableValidation, true, false, context.enableValidation);
+                if (hasError(initialized, Error::Unsupported)) { return RHITestResult::skip("Requires ray query and bindless"); }
+                requireSharc(bool(initialized), "Initialize preview");
+                if (!preview.device()->capabilities().computeSubgroupBallotArithmetic) {
+                    return RHITestResult::skip("Wavefront requires subgroup ballot and arithmetic");
+                }
+                configureRoom(preview, view, document, environmentPath);
+                preview.setExecutionCaptureEnabled(true);
+                RenderGraph graph;
+                auto* node = graph.addNode("ScenePathTracePass", "PathTrace");
+                requireSharc(node != nullptr, "Create path tracer");
+                const uint32_t id = node->id;
+                // Force every lookup to miss so the same sample serves as a cache-off oracle.
+                node->properties = {{"path", scenePath.string()}, {"bsdf", "openpbr"}, {"samples", 1},
+                    {"maxDepth", 3}, {"diagnosticSampleFrame", 7}, {"outputLinear", true}, {"accumulate", false},
+                    {"exportDenoiserGuides", true}, {"splitPrimaryGuides", schedule == Schedule::SplitPrimaryGuides},
+                    {"wavefrontPathTrace", schedule == Schedule::Wavefront}, {"cacheMode", "off"},
+                    {"sharc.entriesLog2", 16}, {"sharc.updateStride", 3}, {"sharc.queryMinDepth", 32}};
+                graph.markOutput("PathTrace.color");
+                for (auto output : kGuideOutputs) { graph.markOutput(std::string(output)); }
+
+                const auto renderFrame = [&](std::string_view maintenance = {}) {
+                    const bool cached = !maintenance.empty();
+                    requireSharc(bool(preview.render(graph, width, height, "PathTrace.color")), preview.lastLog());
+                    const auto snapshot = preview.executionSnapshot();
+                    requireSharc(bool(snapshot), "Missing execution snapshot");
+                    const auto params = std::ranges::find(snapshot->resources, "PathTrace.cacheParams",
+                        &RenderGraphExecutionResourceSnapshot::name);
+                    requireSharc((params != snapshot->resources.end()) == cached, "Unexpected cache parameter import");
+                    std::vector<std::string> stages;
+                    for (const auto& pass : snapshot->passes) {
+                        if (pass.name != "PathTrace") { continue; }
+                        for (const auto& stage : pass.stages) {
+                            if (stage.restoreBoundary) { continue; }
+                            requireSharc(stage.recorded && stage.kind == RenderGraphPassKind::Compute, stage.name);
+                            stages.push_back(stage.name);
+                            if (cached) {
+                                const bool readsCache = stage.name == "SHaRC update" || stage.name == "SHaRC query" ||
+                                    stage.name == "Path continuation" || stage.name == "Wavefront shade";
+                                const auto use = std::ranges::find(stage.uses, params->id, &RenderGraphExecutionUseSnapshot::resourceId);
+                                requireSharc(readsCache ? use != stage.uses.end() && use->reads && !use->writes
+                                    : use == stage.uses.end(), "Unexpected cache parameters in " + stage.name);
+                            }
+                        }
+                    }
+                    std::vector<std::string> expected;
+                    if (cached) {
+                        expected = {std::string(maintenance), "SHaRC update", "SHaRC resolve"};
+                    }
+                    if (schedule == Schedule::Wavefront) {
+                        expected.insert(expected.end(), {"Wavefront reset init", "Wavefront primary guides", "Wavefront shade",
+                            "Wavefront reset", "Wavefront intersect", "Wavefront shade",
+                            "Wavefront reset", "Wavefront intersect", "Wavefront shade"});
+                    } else if (schedule == Schedule::SplitPrimaryGuides) {
+                        expected.insert(expected.end(), {"Reset primary hits", "Primary guides", "Path continuation"});
+                    } else {
+                        expected.push_back(cached ? "SHaRC query" : "Path trace shading");
+                    }
+                    requireSharc(stages == expected, "Unexpected path trace stages " + Json(stages).dump());
+                    requireSharc(preview.readbackFormat() == Format::RGBA32Sfloat &&
+                        preview.readbackBytes().size() == width * height * 4 * sizeof(float), "Missing HDR");
+                    std::vector<std::vector<std::byte>> outputs;
+                    requireSharc(bool(preview.readbackOutputs(kGuideOutputs, outputs)), preview.lastLog());
+                    outputs.push_back(preview.readbackBytes());
+                    return outputs;
+                };
+                // The first frame has no previous view and always writes zero motion.
+                // Compare all eight outputs with the same camera history on both sides.
+                renderFrame();
+                const auto off = renderFrame();
+                const auto check = [&](std::string_view maintenance) {
+                    const auto outputs = renderFrame(maintenance);
+                    for (size_t i = 0; i < off.size(); ++i) {
+                        const auto output = i < kGuideOutputs.size() ? kGuideOutputs[i] : "PathTrace.color";
+                        requireSharc(outputs[i] == off[i], std::string(output) + " changed on " +
+                            (maintenance.empty() ? "cache restore" : std::string(maintenance)));
+                    }
+                };
+                requireSharc(graph.setNodeRuntimeProperty(id, "cacheMode", "sharc"), "Enable SHaRC");
+                check("SHaRC clear");
+                check("SHaRC stream invalidation");
+                requireSharc(graph.setNodeRuntimeProperty(id, "cacheMode", "off"), "Disable SHaRC");
+                check({});
+            }
+            return RHITestResult::pass("Fused, Split and Wavefront preserve cache stage order, HDR and guides");
+        } catch (const std::exception& exception) {
+            return RHITestResult::fail(exception.what());
+        }
+    }
+};
+
+METALLIC_REGISTER_RHI_TEST(PathTraceScheduleTest);
+
 class OpenPBRSharcTest : public RHITest
 {
 public:
@@ -521,10 +648,6 @@ public:
                 "OneBounceNoCache", "OneBounceCached"};
             const std::array guideNames{"albedo", "specularAlbedo", "normalRoughness", "linearDepth",
                 "motionVectors", "specularHitDistance", "depth"};
-            const std::array<std::string_view, 7> guideOutputs{
-                "PathTrace.albedo", "PathTrace.specularAlbedo", "PathTrace.normalRoughness",
-                "PathTrace.linearDepth", "PathTrace.motionVectors", "PathTrace.specularHitDistance",
-                "PathTrace.depth"};
             Json report = Json::object();
             for (uint32_t mode = 0; mode < averages.size(); ++mode) {
                 const std::string label = labels[mode];
@@ -624,7 +747,7 @@ public:
                 hdr.write(reinterpret_cast<const char*>(meanFloat.data()), std::streamsize(meanFloat.size() * sizeof(float)));
                 std::string log;
                 requireSharc(saveRgba8Png(root / (label + ".png"), reinterpret_cast<const uint8_t*>(preview.pixels().data()), kSize, kSize, log), log);
-                requireSharc(bool(preview.readbackOutputs(guideOutputs, guides[mode])), preview.lastLog());
+                requireSharc(bool(preview.readbackOutputs(kGuideOutputs, guides[mode])), preview.lastLog());
                 requireSharc(guides[mode].size() == guideNames.size(), "Missing guide outputs");
                 for (const auto& bytes : guides[mode]) {
                     requireSharc(!bytes.empty(), "Missing guide bytes");
