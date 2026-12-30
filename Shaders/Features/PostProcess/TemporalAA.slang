@@ -183,13 +183,22 @@ void temporalAAMain(
     float2 prevUv = uv + mv;
 
     if (prevUv.x >= 0.0 && prevUv.y >= 0.0 && prevUv.x <= 1.0 && prevUv.y <= 1.0) {
-        // Compute local exposure scale from the 5-tap cross so compression stays centered
-        // around ycc.x ~ 0.5 regardless of physical HDR radiance scale.
+        // Fetch history before choosing compression scale so high-contrast sunlit/shadowed
+        // foliage pixels keep a stable tone curve when jitter steps across subpixel gaps.
+        Texture2D<float4> histTex = resolveUniform(gParams.historyColor);
+        SamplerState linSamp = resolveUniform(gParams.linearSampler);
+        float3 histRgb = taaSampleHistoryCatmullRom(histTex, linSamp, prevUv, texSize, invTexSize);
+        if (preExposedHdr) {
+            histRgb *= max(gParams.prevToCurrExposureScale, 1e-6);
+        }
+
+        // Compute local exposure scale symmetrically from current 5-tap cross and history
+        // so compression stays centered around ycc.x ~ 0.5 regardless of HDR radiance scale.
         float localY =
             taaY(gTileColor[ly][lx]) +
             taaY(gTileColor[ly][lx - 1]) + taaY(gTileColor[ly][lx + 1]) +
             taaY(gTileColor[ly - 1][lx]) + taaY(gTileColor[ly + 1][lx]);
-        float compressScale = max(localY * 0.2, 0.25);
+        float compressScale = max(max(localY * 0.2, taaY(histRgb) * 0.35), 0.25);
 
         // 2. 3x3 Y-normalized YCoCg neighborhood moments + cross bounds from LDS.
         float3 m1 = float3(0.0);
@@ -199,10 +208,16 @@ void temporalAAMain(
         float3 crossMin = float3(1e9);
         float3 crossMax = float3(-1e9);
         float3 currYcc = float3(0.0);
+        float minLinearY = 1e20;
+        float maxLinearY = 0.0;
 
         [unroll] for (int dy = -1; dy <= 1; ++dy) {
             [unroll] for (int dx = -1; dx <= 1; ++dx) {
-                float3 ycc = taaRgbToCompressedYCoCg(gTileColor[ly + dy][lx + dx], compressScale);
+                float3 tapRgb = gTileColor[ly + dy][lx + dx];
+                float tapY = taaY(tapRgb);
+                minLinearY = min(minLinearY, tapY);
+                maxLinearY = max(maxLinearY, tapY);
+                float3 ycc = taaRgbToCompressedYCoCg(tapRgb, compressScale);
                 if (dx == 0 && dy == 0) {
                     currYcc = ycc;
                 }
@@ -231,27 +246,36 @@ void temporalAAMain(
         float3 tightMax = lerp(boxMax, 0.5 * (boxMax + crossMax), roundBlend);
 
         float baseGamma = max(gParams.varianceGamma, 0.5);
-        float gamma = lerp(baseGamma, max(0.70, baseGamma * 0.62), speedFactor);
+        float gamma = lerp(max(baseGamma * 1.8, 2.25), max(0.70, baseGamma * 0.62), speedFactor);
         float3 clipMin = max(tightMin, mean - gamma * stddev);
         float3 clipMax = min(tightMax, mean + gamma * stddev);
 
-        // 3. Sharp 5-tap Catmull-Rom bicubic history fetch + ray-AABB YCoCg clipping.
-        Texture2D<float4> histTex = resolveUniform(gParams.historyColor);
-        SamplerState linSamp = resolveUniform(gParams.linearSampler);
-        float3 histRgb = taaSampleHistoryCatmullRom(histTex, linSamp, prevUv, texSize, invTexSize);
-        if (preExposedHdr) {
-            histRgb *= max(gParams.prevToCurrExposureScale, 1e-6);
-        }
+        // Scale-invariant 3x3 relative contrast distinguishes textured/organic foliage
+        // (relContrast > 0.15 even on a 1-frame Halton miss) from uniform vacated
+        // backgrounds behind moving objects (relContrast == 0 -> exact 100% hard clamp).
+        float relContrast = (maxLinearY - minLinearY) / max(maxLinearY, 1e-4);
+        float staticDetail = saturate((relContrast - 0.12) * 3.0) * (1.0 - speedFactor);
+        float localRange = max(boxMax.x - boxMin.x, 0.0);
+        float3 staticMargin = float3(0.25, 0.12, 0.12) * (localRange * staticDetail);
+        clipMin -= staticMargin;
+        clipMax += staticMargin;
 
+        // 3. Ray-AABB YCoCg history clipping (softened on stationary high-contrast detail
+        //    so 1-frame Halton subpixel misses don't pop converged foliage silhouettes).
         float3 histYcc = taaRgbToCompressedYCoCg(histRgb, compressScale);
-        float3 clippedYcc = taaClipHistoryAabb(clipMin, clipMax, histYcc);
+        float3 hardClippedYcc = taaClipHistoryAabb(clipMin, clipMax, histYcc);
+        float clampStrength = lerp(1.0, 0.45, staticDetail);
+        float3 clippedYcc = lerp(histYcc, hardClippedYcc, clampStrength);
 
-        // 4. Adaptive blend factor: Blackman-Harris subpixel jitter weighting preserves
-        //    crisp foliage/rock detail while converging Halton jitter + rotating voxel IGN.
+        // 4. Adaptive blend factor: Blackman-Harris subpixel jitter weighting + gentle
+        //    Karis luma-contrast anti-flicker attenuation on stationary high-contrast detail.
         float2 clampedJitter = clamp(float2(gParams.jitterX, gParams.jitterY), float2(-0.5), float2(0.5));
         float jitterWeight = lerp(exp(-2.29 * dot(clampedJitter, clampedJitter)), 1.0, speedFactor);
         float baseAlpha = clamp(gParams.blendAlpha * jitterWeight, 0.02, 1.0);
         float alpha = lerp(baseAlpha, min(max(gParams.blendAlpha * 2.4, 0.22), 0.45), speedFactor);
+        float lumaContrast = abs(histYcc.x - currYcc.x);
+        float antiFlicker = lerp(1.0 - 0.30 * saturate(lumaContrast * 2.5) * staticDetail, 1.0, speedFactor);
+        alpha = max(alpha * antiFlicker, 0.025);
 
         if (speedFactor > 0.01) {
             float3 halfExtent = max(0.5 * (clipMax - clipMin), float3(0.02));

@@ -329,10 +329,10 @@ void streamVoxelResetFinalizeMain()
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti1OrthoOffset, isOrtho ? groupsM1 : 0u);
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti2OrthoOffset, isOrtho ? groupsM2 : 0u);
         writeIndirectDispatch2D(indirectArgs, kVoxelIndirectMulti3OrthoOffset, isOrtho ? groupsM3 : 0u);
-        // Only temporally rotate IGN when TAA/DLSS-SR jitter is active (view.frame.z != 0u);
-        // in native non-TAA mode keep a deterministic static ordered IGN pattern (zero flicker).
-        indirectArgs[kVoxelFrameIgnOffsetWord] = asuint(
-            view.frame.z != 0u ? (float(view.frame.x & 63u) * 5.588238) : 0.0);
+        // Keep deterministic static ordered IGN across frames so distant foliage voxels
+        // never stochastically vanish/reappear frame-to-frame (Halton subpixel jitter + TAA
+        // anti-aliases silhouettes cleanly without 1-spp geometry boiling).
+        indirectArgs[kVoxelFrameIgnOffsetWord] = asuint(0.0);
         indirectArgs[kVoxelFrameIsOrthoWord] = isOrtho ? 1u : 0u;
     }
 }

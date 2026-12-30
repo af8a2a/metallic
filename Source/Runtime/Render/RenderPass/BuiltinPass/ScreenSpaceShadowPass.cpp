@@ -28,6 +28,10 @@ public:
     {
         return !METALLIC_HAS_NRD || !boolProperty(&properties(), "sigmaDenoise", true);
     }
+    bool supportsExternalFrameOverlap() const override
+    {
+        return !boolProperty(&properties(), "sigmaDenoise", true);
+    }
     std::vector<std::string> debugCheckpoints() const override { return {"ShadowRayCapture", "AfterPass"}; }
 
     std::span<const RenderSubsystemId> requiredSubsystems() const override

@@ -203,7 +203,7 @@ bool reconstructStreamVoxelSurface(uint2 pixel, uint recordIndex, uint triangleI
             float(h & 255u) * (1.0 / 127.5) - 1.0,
             float((h >> 8u) & 255u) * (1.0 / 127.5) - 1.0,
             float((h >> 16u) & 255u) * (1.0 / 127.5) - 1.0);
-        float spatialSpread = (view.frame.z != 0u ? 0.16 : 0.22) * spreadNorm;
+        float spatialSpread = 0.18 * spreadNorm;
         localNormal = Metallic::safeNormalize(localNormal + jitterN * spatialSpread, localNormal);
     }
 
@@ -215,42 +215,8 @@ bool reconstructStreamVoxelSurface(uint2 pixel, uint recordIndex, uint triangleI
         (c0 * localNormal.x + c1 * localNormal.y + c2 * localNormal.z) * (det < 0.0 ? -1.0 : 1.0),
         float3(0.0, 1.0, 0.0));
 
-    if (spreadNorm > 0.0 && view.frame.z != 0u) {
-        // Bounded UE6 SGGX_DvisSample in tangent space around worldNormal.
-        // Low-discrepancy R2 temporal sequence seeded per pixel + voxel converges cleanly
-        // under lightweight TAA without static grain or visible shimmer.
-        float alphaXY = 0.28 * spreadNorm;
-        float3 V = -ray.direction;
-        float3 N = worldNormal;
-        float sN = N.z >= 0.0 ? 1.0 : -1.0;
-        float aN = -1.0 / (sN + N.z);
-        float bN = N.x * N.y * aN;
-        float3 T = float3(1.0 + sN * N.x * N.x * aN, sN * bN, -sN * N.x);
-        float3 B = float3(bN, sN + N.y * N.y * aN, -N.y);
-
-        float3 tangentV = float3(dot(V, T), dot(V, B), max(dot(V, N), 0.05));
-        float3 a = float3(alphaXY, alphaXY, 1.0);
-        float3 sphereV = Metallic::safeNormalize(tangentV * a, float3(0.0, 0.0, 1.0));
-
-        // Duff ONB around sphereV for cosine-weighted visible hemisphere sampling.
-        float sV = sphereV.z >= 0.0 ? 1.0 : -1.0;
-        float aV = -1.0 / (sV + sphereV.z);
-        float bV = sphereV.x * sphereV.y * aV;
-        float3 vB1 = float3(1.0 + sV * sphereV.x * sphereV.x * aV, sV * bV, -sV * sphereV.x);
-        float3 vB2 = float3(bV, sV + sphereV.y * sphereV.y * aV, -sphereV.y);
-
-        uint pHash = (pixel.x * 1973u + pixel.y * 9277u) ^ (voxelHash >> 8u);
-        pHash = (pHash ^ (pHash >> 16u)) * 0x45d9f3bu;
-        float2 baseE = float2(float(pHash & 0xffffu), float(pHash >> 16u)) * (1.0 / 65536.0);
-        float2 E = frac(baseE + float(view.frame.x & 63u) * float2(0.7548776662, 0.5698402910));
-
-        float phi = 6.28318530718 * E.y;
-        float rad = sqrt(saturate(E.x));
-        float z = sqrt(saturate(1.0 - E.x));
-        float3 sphereM = vB1 * (rad * cos(phi)) + vB2 * (rad * sin(phi)) + sphereV * z;
-        float3 tangentM = Metallic::safeNormalize(sphereM * a, float3(0.0, 0.0, 1.0));
-        worldNormal = Metallic::safeNormalize(T * tangentM.x + B * tangentM.y + N * tangentM.z, worldNormal);
-    }
+    // Keep voxel normals world-anchored and temporally static (no per-frame R2 normal roulette);
+    // sub-voxel microflake roughness widening is handled analytically via hit.tangent.w in OpenPBRSurface.
     hit.geometryNormal = worldNormal;
     hit.normal = worldNormal;
     hit.frontFace = dot(worldNormal, -ray.direction) >= 0.0;

@@ -51,6 +51,9 @@ static const float kShadowFarOpaqueViewZ = 65.0;
 #define gMotion resolveUniform(getResourceParameters<SceneResourceParameters>().shadowMotion)
 #define gRawShadow resolveUniform(getResourceParameters<SceneResourceParameters>().shadowVisibility)
 #define gShadow resolveUniform(getResourceParameters<SceneResourceParameters>().shadowOutput)
+#define gHistoryIn resolveUniform(getResourceParameters<SceneResourceParameters>().rasterDomain)
+#define gHistoryOut resolveUniform(getResourceParameters<SceneResourceParameters>().upscalerMotion)
+#define gHistorySampler resolveUniform(getResourceParameters<SceneResourceParameters>().materialSampler)
 
 import SceneShadowQueries;
 using Metallic.SceneShadowQueries;
@@ -102,7 +105,6 @@ float3 shadowWorldPositionFast(int2 pixel, float z, ViewCameraConstants camera, 
         (basis.right * ndc.x * basis.aspect + basis.up * ndc.y);
 }
 
-#if !METALLIC_SHADOW_BINARY_VISIBILITY || METALLIC_SHADOW_RAY_CAPTURE
 float3 shadowProjectFast(float3 position, ViewCameraConstants camera, ShadowCameraBasis basis)
 {
     float3 delta = position - camera.eye.xyz;
@@ -111,7 +113,6 @@ float3 shadowProjectFast(float3 position, ViewCameraConstants camera, ShadowCame
     return float3(float2(dot(delta, basis.right) / (halfHeight * basis.aspect),
         -dot(delta, basis.up) / halfHeight) * 0.5 + 0.5, z);
 }
-#endif
 
 float3 shadowDepthNormalFromNeighbors(
     int2 pixel, float centerZ, float leftZ, float rightZ, float topZ, float bottomZ,
@@ -518,11 +519,108 @@ void accumulateCheckerTap(
 }
 #endif
 
-// Lightweight plane-aware 5x5 partition-of-unity spatial filter for non-NRD
-// builds when sigmaDenoise is enabled. Uses 16x8 CTAs (128 threads = 4 Wave32s)
-// for 100% SM occupancy, 1 raw-shadow load/thread (checkerboard), at most 2
-// depth loads/thread (division-free projective 1/z planar metric), and 20x12 LDS
-// uniform-tile early-out. Outputs SIGMA's sqrt(visibility) encoding.
+// Returns float2(accumulatedVisibility, historyViewZToStore).
+float2 temporalAccumulateShadow(
+    uint2 pixel,
+    float viewZ,
+    float spatialVis,
+    bool uniformTile,
+    ShadowParameters p,
+    uint2 size,
+    bool staticCamera)
+{
+    float clampedZ = min(viewZ, 65000.0);
+    if (p.trace.y <= 0.5) {
+        return float2(spatialVis, clampedZ);
+    }
+
+    float historyLen = max(p.trace.y, 1.0);
+    float staticAlpha = rcp(1.0 + 2.0 * historyLen);
+
+    if (staticCamera) {
+        float2 prev = gHistoryIn.Load(int3(int2(pixel), 0)).rg;
+        if (prev.g >= 60000.0) {
+            return float2(spatialVis, clampedZ);
+        }
+        float relDz = abs(prev.g - viewZ) / max(min(prev.g, viewZ), 0.25);
+        // On a stationary camera with unchanged scene/light revisions, moderate depth
+        // variation (up to ~40%) comes from Halton jitter stepping across front/back
+        // leaves of 3D foliage crowns, while tree-to-mountain jumps exceed 80%.
+        float accept = saturate(1.0 - max(relDz - 0.18, 0.0) * (1.0 / 0.28));
+        if (accept <= 1e-4) {
+            return float2(spatialVis, clampedZ);
+        }
+        float alpha = staticAlpha;
+        if (uniformTile && abs(prev.r - spatialVis) > 0.02) {
+            alpha = max(alpha, 0.20);
+        }
+        alpha = lerp(1.0, alpha, accept);
+        float outVis = saturate(lerp(prev.r, spatialVis, alpha));
+        // Anchor stored viewZ gently toward the crown mean depth when history accepts so
+        // alternating front/back leaves stay within tolerance instead of ping-ponging.
+        float outZ = (accept > 0.25) ? lerp(prev.g, clampedZ, alpha) : clampedZ;
+        return float2(outVis, outZ);
+    }
+
+    ShadowCameraBasis curBasis = makeShadowCameraBasis(p.view.current);
+    ShadowCameraBasis prevBasis = makeShadowCameraBasis(p.view.previous);
+    float2 jitter = p.view.frame.z != 0u ? p.view.jitter.xy : float2(0.0);
+    float3 worldPos = shadowWorldPositionFast(int2(pixel), viewZ, p.view.current, jitter, curBasis);
+    float3 prevProj = shadowProjectFast(worldPos, p.view.previous, prevBasis);
+    if (prevProj.z <= p.view.previous.clipOrtho.x) {
+        return float2(spatialVis, clampedZ);
+    }
+    // Subtract current jitter so unjittered pixel centers track exact world surfaces.
+    float2 prevUv = prevProj.xy - jitter * curBasis.invViewport;
+    if (any(prevUv <= 0.0) || any(prevUv >= 1.0)) {
+        return float2(spatialVis, clampedZ);
+    }
+
+    float2 currUv = (float2(pixel) + 0.5) * curBasis.invViewport;
+    float pixelSpeed = length((prevUv - currUv) * float2(size));
+    float speedFactor = saturate(pixelSpeed * 0.25);
+
+    // Depth-aware bilateral 2x2 Gather on a single packed RG16F history texture
+    // (one shared cache line for both visibility and viewZ) at midpoint (base + 1).
+    float2 texPos = prevUv * float2(size) - 0.5;
+    float2 base = floor(texPos);
+    float2 f = saturate(texPos - base);
+    float2 gatherUv = (base + 1.0) * curBasis.invViewport;
+    float4 prevS4 = gHistoryIn.GatherRed(gHistorySampler, gatherUv);
+    float4 prevZ4 = gHistoryIn.GatherGreen(gHistorySampler, gatherUv);
+    float4 bilW = float4(
+        (1.0 - f.x) * f.y,
+        f.x * f.y,
+        f.x * (1.0 - f.y),
+        (1.0 - f.x) * (1.0 - f.y));
+    float invExpectedZ = rcp(max(prevProj.z, 0.25));
+    float4 relDz4 = abs(prevZ4 - prevProj.z) * invExpectedZ;
+    float zInner = lerp(0.035, 0.02, speedFactor);
+    float zInvWidth = rcp(lerp(0.06, 0.04, speedFactor));
+    float4 depthW = saturate(1.0 - max(relDz4 - zInner, 0.0) * zInvWidth) *
+        step(prevZ4, float4(60000.0));
+    float4 w4 = bilW * depthW;
+    float sumW = dot(w4, float4(1.0));
+    if (sumW <= 1e-4) {
+        return float2(spatialVis, clampedZ);
+    }
+    float prevVis = dot(prevS4, w4) / sumW;
+    float accept = saturate(sumW * 2.0);
+    float moveAlpha = max(staticAlpha, 0.22);
+    float alpha = lerp(staticAlpha, moveAlpha, speedFactor);
+    if (uniformTile && abs(prevVis - spatialVis) > 0.02) {
+        alpha = max(alpha, 0.20);
+    }
+    alpha = lerp(1.0, alpha, accept);
+    return float2(saturate(lerp(prevVis, spatialVis, alpha)), clampedZ);
+}
+
+// Lightweight plane-aware 5x5 partition-of-unity spatial + temporal filter for
+// non-NRD builds when sigmaDenoise is enabled. Uses 16x8 CTAs (128 threads =
+// 4 Wave32s) for 100% SM occupancy, 1 raw-shadow load/thread (checkerboard),
+// at most 2 depth loads/thread (division-free projective 1/z planar metric),
+// 20x12 LDS uniform-tile early-out, and R16F ping-pong temporal accumulation
+// to eliminate Halton-jitter foliage canopy & dappled ground shadow boiling.
 [shader("compute")]
 [numthreads(16, 8, 1)]
 void rayTracedShadowSpatialFilterMain(
@@ -594,31 +692,35 @@ void rayTracedShadowSpatialFilterMain(
         tileMask |= sFilterWaveMask[w];
     }
     uint2 pixel = dispatchId.xy;
-    if (tileMask == 1u) {
-        // Entire 20x12 neighborhood is 100% lit (includes all sky tiles): zero depth reads!
-        if (all(pixel < size)) { gShadow[pixel] = 1.0; }
-        return;
-    }
-
     float nearPlane = p.view.current.clipOrtho.x;
     float farPlane = p.view.current.clipOrtho.y;
     bool isOrtho = p.view.current.upProjection.w > 0.5;
     float perspOffset = nearPlane / max(farPlane - nearPlane, 1e-6);
+    float perspNumerator = perspOffset * farPlane;
     float bgPerspQ = perspOffset * (1.0 / 0.9999);
     float bgOrthoZ = farPlane * 0.9999;
+    bool staticCamera = all(p.view.current.eye.xyz == p.view.previous.eye.xyz) &&
+        all(p.view.current.center.xyz == p.view.previous.center.xyz) &&
+        all(p.view.current.upProjection == p.view.previous.upProjection) &&
+        all(p.view.current.viewport == p.view.previous.viewport);
 
-    if (tileMask == 2u) {
-        // Entire 20x12 neighborhood is 100% shadowed.
+    if (tileMask == 1u || tileMask == 2u) {
+        // Uniformly lit (1u) or shadowed (2u) 20x12 tile: skip 20x12 depth preload and
+        // 12-tap spatial filter, while still writing history and applying temporal blend.
         if (all(pixel < size)) {
-#if METALLIC_SHADOW_CHECKERBOARD
-            // Preserve 1-pixel background openings on untraced odd pixels (division-free).
             float rawD = gDepth.Load(int3(pixel, 0));
-            bool isBg = isOrtho ? (lerp(farPlane, nearPlane, rawD) >= bgOrthoZ)
-                                : (rawD + perspOffset <= bgPerspQ);
-            gShadow[pixel] = isBg ? 1.0 : 0.0;
-#else
-            gShadow[pixel] = 0.0;
-#endif
+            float centerQ = isOrtho ? lerp(farPlane, nearPlane, rawD) : (rawD + perspOffset);
+            bool isBg = isOrtho ? (centerQ >= bgOrthoZ) : (centerQ <= bgPerspQ);
+            if (isBg) {
+                gShadow[pixel] = 1.0;
+                gHistoryOut[pixel] = float2(1.0, 65000.0);
+            } else {
+                float viewZ = isOrtho ? centerQ : (perspNumerator / max(centerQ, 1e-7));
+                float spatialVis = (tileMask == 1u) ? 1.0 : 0.0;
+                float2 hist = temporalAccumulateShadow(pixel, viewZ, spatialVis, true, p, size, staticCamera);
+                gShadow[pixel] = sqrt(hist.x);
+                gHistoryOut[pixel] = hist;
+            }
         }
         return;
     }
@@ -660,19 +762,25 @@ void rayTracedShadowSpatialFilterMain(
     float centerQ = sFilterDepth[cy][cx];
     if (isOrtho ? (centerQ >= bgOrthoZ) : (centerQ <= bgPerspQ)) {
         gShadow[pixel] = 1.0;
+        gHistoryOut[pixel] = float2(1.0, 65000.0);
         return;
     }
+
+    float viewZ = isOrtho ? centerQ : (perspNumerator / max(centerQ, 1e-7));
 
 #if METALLIC_SHADOW_CHECKERBOARD
     if (p.control.x == 0u) {
         gShadow[pixel] = 1.0;
+        gHistoryOut[pixel] = float2(1.0, min(viewZ, 65000.0));
         return;
     }
 #else
     bool celestialSource = p.control.y != 0u;
     float effectiveRadius = celestialSource ? p.trace.w : p.shape.x;
     if (p.control.x == 0u || effectiveRadius <= 1e-6) {
-        gShadow[pixel] = sFilterShadow[cy][cx];
+        float hardVis = p.control.x == 0u ? 1.0 : sFilterShadow[cy][cx];
+        gShadow[pixel] = hardVis;
+        gHistoryOut[pixel] = float2(hardVis, min(viewZ, 65000.0));
         return;
     }
 #endif
@@ -687,7 +795,10 @@ void rayTracedShadowSpatialFilterMain(
     if (abs(dqdx) > maxSlope) { dqdx = 0.0; }
     if (abs(dqdy) > maxSlope) { dqdy = 0.0; }
     float invCenterQ = rcp(isOrtho ? max(centerQ, 0.25) : max(centerQ, 1e-7));
-    float invQ2Scale = -16000.0 * invCenterQ * invCenterQ;
+    float curvX = abs((qL + qR) - 2.0 * centerQ) * invCenterQ;
+    float curvY = abs((qU + qD) - 2.0 * centerQ) * invCenterQ;
+    float nonPlanar = saturate((max(curvX, curvY) - 0.008) * 35.0);
+    float invQ2Scale = lerp(-16000.0, -4000.0, nonPlanar) * invCenterQ * invCenterQ;
 
 #if METALLIC_SHADOW_CHECKERBOARD
     // Zero-divergence 12-tap constant-row checkerboard reconstruction:
@@ -744,9 +855,9 @@ void rayTracedShadowSpatialFilterMain(
     accumulateCheckerTap(cy - 2u + odd, lxExtra, lhxExtra, qExtraBase - dExtraY, 0.50, invQ2Scale, sumVis, sumWeight);
     accumulateCheckerTap(cy + 2u - odd, lxExtra, lhxExtra, qExtraBase + dExtraY, 0.50, invQ2Scale, sumVis, sumWeight);
 
-    float vis;
+    float spatialVis;
     if (sumWeight > 1e-6) {
-        vis = saturate(sumVis / sumWeight);
+        spatialVis = saturate(sumVis / sumWeight);
     } else {
         // Rare 1px depth silhouette on untraced pixel: nearest cardinal neighbor.
         float dL = abs(qL - centerQ);
@@ -757,9 +868,11 @@ void rayTracedShadowSpatialFilterMain(
         float dH = min(dL, dR);
         float vV = (dU <= dD) ? sFilterShadow[cy - 1u][cx >> 1u] : sFilterShadow[cy + 1u][cx >> 1u];
         float dV = min(dU, dD);
-        vis = (dH <= dV) ? vH : vV;
+        spatialVis = (dH <= dV) ? vH : vV;
     }
-    gShadow[pixel] = sqrt(vis);
+    float2 hist = temporalAccumulateShadow(pixel, viewZ, spatialVis, false, p, size, staticCamera);
+    gShadow[pixel] = sqrt(hist.x);
+    gHistoryOut[pixel] = hist;
 #else
     float sumVis = 0.0;
     float sumWeight = 0.0;
@@ -777,7 +890,9 @@ void rayTracedShadowSpatialFilterMain(
             sumWeight += w;
         }
     }
-    float vis = sumWeight > 1e-6 ? saturate(sumVis / sumWeight) : centerVis;
-    gShadow[pixel] = sqrt(vis);
+    float spatialVis = sumWeight > 1e-6 ? saturate(sumVis / sumWeight) : centerVis;
+    float2 hist = temporalAccumulateShadow(pixel, viewZ, spatialVis, false, p, size, staticCamera);
+    gShadow[pixel] = sqrt(hist.x);
+    gHistoryOut[pixel] = hist;
 #endif
 }
