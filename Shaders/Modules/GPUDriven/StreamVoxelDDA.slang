@@ -15,6 +15,7 @@ public static const uint kStreamVoxelClusterFlagHasUvDensity = METALLIC_STREAM_V
 public static const uint kStreamVoxelClusterFlagBrickMatOverride = METALLIC_STREAM_VOXEL_CLUSTER_FLAG_BRICK_MAT_OVERRIDE;
 public static const uint kStreamVoxelBrickFlagMatOverride = METALLIC_STREAM_VOXEL_BRICK_FLAG_MAT_OVERRIDE;
 public static const uint kStreamVoxelDynamicInstBit = METALLIC_STREAM_VOXEL_DYNAMIC_INST_BIT;
+public static const uint kStreamVoxelAssemblyInstBit = METALLIC_STREAM_VOXEL_ASSEMBLY_INST_BIT;
 public static const uint kStreamVoxelRayInstanceIdBit = METALLIC_STREAM_VOXEL_RAY_INSTANCE_BIT;
 public static const uint kStreamVoxelRayDynamicBit    = METALLIC_STREAM_VOXEL_RAY_DYNAMIC_BIT;
 public static const uint kStreamVoxelRayIndexMask     = METALLIC_STREAM_VOXEL_RAY_INDEX_MASK;

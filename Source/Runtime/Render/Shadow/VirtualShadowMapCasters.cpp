@@ -692,11 +692,44 @@ static Result<VirtualShadowMapCasterResources> prepareCasterGeometry(
         // Register GPU-expanded Nanite Assembly base & part slots as VSM shadow casters.
         // Static rigid assemblies stay cached in VSM static pages; moving/skinned/wind
         // assemblies fold assemblyRevision into contentKey so VSM dynamically redraws them.
+        // Voxel-backed Assemblies (with baked 4x4x4 voxel clusters) cast shadows via
+        // StreamVoxelVSMRasterizer instead of expanding millions of leaf-card triangles.
+        bool hasAnyVoxelBackedAssembly = false;
         if (stream->assembly.valid() && !stream->assembly.cpuShadowSlots.empty()) {
             constexpr uint32_t kVSMAssemblyCasterIdBase = 0x40000000u;
+            constexpr uint32_t kVSMAssemblyVoxelCasterIdBase = 0x50000000u;
             const uint32_t staticInstanceCount = static_cast<uint32_t>(asset.instances().size());
+            const bool voxelDefinitionsReady = stream->voxel.hasDefinitions() &&
+                stream->assembly.assemblies != nullptr && stream->assembly.instances != nullptr &&
+                stream->assembly.assemblyCount > 0u && stream->assembly.instanceCount > 0u;
+            struct VoxelBackedAssemblyBounds {
+                scene::Bounds bounds;
+                bool visible = false;
+                bool dynamic = false;
+                bool present = false;
+            };
+            std::vector<VoxelBackedAssemblyBounds> voxelAssemblies;
+            if (voxelDefinitionsReady) {
+                voxelAssemblies.resize(stream->assembly.instanceCount);
+            }
             const scene::RenderMaterial defaultMaterial;
             for (const StreamAssemblyShadowSlot& slot : stream->assembly.cpuShadowSlots) {
+                if (voxelDefinitionsReady && slot.hasVoxelProxy &&
+                    slot.assemblyInstanceIndex < voxelAssemblies.size()) {
+                    hasAnyVoxelBackedAssembly = true;
+                    auto& acc = voxelAssemblies[slot.assemblyInstanceIndex];
+                    acc.present = true;
+                    acc.visible = acc.visible || slot.visible;
+                    acc.dynamic = acc.dynamic || slot.dynamic;
+                    if (slot.visible) {
+                        scene::Bounds sb;
+                        sb.min = float3(slot.boundsMin[0], slot.boundsMin[1], slot.boundsMin[2]);
+                        sb.max = float3(slot.boundsMax[0], slot.boundsMax[1], slot.boundsMax[2]);
+                        sb.valid = true;
+                        acc.bounds.include(sb);
+                    }
+                    continue;
+                }
                 if (slot.primitiveIndex >= asset.primitives().size()) { continue; }
                 const uint32_t virtualInstanceIndex = staticInstanceCount + slot.slotIndex;
                 const uint32_t resolvedMat = slot.materialIndex != METALLIC_STREAM_ASSEMBLY_INVALID_INDEX
@@ -761,6 +794,39 @@ static Result<VirtualShadowMapCasterResources> prepareCasterGeometry(
                 if (slot.visible) {
                     resources.states.back().triangleCount =
                         static_cast<uint32_t>(candidates.size()) * kStreamTrianglesPerCluster - firstTriangle;
+                }
+            }
+            if (hasAnyVoxelBackedAssembly) {
+                for (uint32_t asmInstIdx = 0u; asmInstIdx < voxelAssemblies.size(); ++asmInstIdx) {
+                    const auto& acc = voxelAssemblies[asmInstIdx];
+                    if (!acc.present || !acc.visible || !acc.bounds.valid) { continue; }
+                    ContentHash transform;
+                    transform.append(acc.bounds.min);
+                    transform.append(acc.bounds.max);
+                    if (acc.dynamic) {
+                        transform.append(stream->assemblyRevision);
+                        transform.append(stream->skinningRevision);
+                    }
+                    ContentHash hash;
+                    hash.append(asmInstIdx);
+                    hash.append(transform.value);
+                    hash.append(stream->voxelRevision);
+                    resources.states.push_back({
+                        .id = kVSMAssemblyVoxelCasterIdBase + asmInstIdx,
+                        .bounds = acc.bounds,
+                        .contentKey = hash.value,
+                        .transformKey = transform.value,
+                        .materialKey = 0u,
+                        .textureKey = 0u,
+                        .tessellationKey = 0u,
+                        .displacementMaterialKey = 0u,
+                        .triangleFirst = 0u,
+                        .triangleCount = 0u,
+                    });
+                    resources.bounds.include(acc.bounds);
+                    if (settings.hierarchyHZB && !resources.displacedGeometry) {
+                        hierarchyStreamBounds.push_back(acc.bounds);
+                    }
                 }
             }
         }
@@ -833,28 +899,36 @@ static Result<VirtualShadowMapCasterResources> prepareCasterGeometry(
         }
         if (stream->voxel.hasDefinitions()) {
             const bool hasStaticVoxels = stream->voxel.valid();
-            const bool hasDynamicVoxels = stream->assembly.valid() &&
+            const bool hasAssemblyVoxels = hasAnyVoxelBackedAssembly && stream->assembly.valid() &&
+                stream->assembly.assemblies != nullptr && stream->assembly.instances != nullptr &&
+                stream->assembly.assemblyCount > 0u && stream->assembly.instanceCount > 0u;
+            const bool hasDynamicVoxels = !hasAssemblyVoxels && stream->assembly.valid() &&
                 stream->voxelDynamicInstancesBuffer != nullptr &&
                 stream->voxelStatsBuffer != nullptr;
-            if (hasStaticVoxels || hasDynamicVoxels) {
+            if (hasStaticVoxels || hasAssemblyVoxels || hasDynamicVoxels) {
                 resources.voxelCasters = VirtualShadowMapVoxelCasters{
                     .clusters = stream->voxel.clusters,
                     .bricks = stream->voxel.bricks,
                     .instances = hasStaticVoxels ? stream->voxel.instances : nullptr,
                     .dynamicInstances = hasDynamicVoxels ? stream->voxelDynamicInstancesBuffer : nullptr,
                     .stats = hasDynamicVoxels ? stream->voxelStatsBuffer : nullptr,
+                    .assemblies = hasAssemblyVoxels ? stream->assembly.assemblies : nullptr,
+                    .assemblyInstances = hasAssemblyVoxels ? stream->assembly.instances : nullptr,
                     .clusterCount = stream->voxel.clusterCount,
                     .brickCount = stream->voxel.brickCount,
                     .staticInstanceCount = hasStaticVoxels ? stream->voxel.instanceCount : 0u,
                     .dynamicInstanceCapacity = hasDynamicVoxels
                         ? static_cast<uint32_t>(stream->voxelDynamicInstancesBuffer->desc().size / sizeof(StreamVoxelInstance))
                         : 0u,
+                    .assemblyCount = hasAssemblyVoxels ? stream->assembly.assemblyCount : 0u,
+                    .assemblyInstanceCount = hasAssemblyVoxels ? stream->assembly.instanceCount : 0u,
                     .hasAssemblyProxies = hasDynamicVoxels,
                     .revision = stream->voxelRevision,
                 };
                 for (Buffer* vBuf : {resources.voxelCasters.clusters, resources.voxelCasters.bricks,
                          resources.voxelCasters.instances, resources.voxelCasters.dynamicInstances,
-                         resources.voxelCasters.stats}) {
+                         resources.voxelCasters.stats, resources.voxelCasters.assemblies,
+                         resources.voxelCasters.assemblyInstances}) {
                     if (vBuf != nullptr) {
                         if (auto r = commands.retainResource(vBuf->retainAllocation()); !r) {
                             return std::unexpected(r.error());
@@ -890,6 +964,9 @@ static Result<VirtualShadowMapCasterResources> prepareCasterGeometry(
                         .triangleFirst = 0u,
                         .triangleCount = 0u,
                     });
+                    if (settings.hierarchyHZB && !resources.displacedGeometry) {
+                        hierarchyStreamBounds.push_back(voxBounds);
+                    }
                 }
             }
         }
@@ -1704,6 +1781,32 @@ struct VirtualShadowMapCasterCache::Resident
     std::optional<GPUHierarchy> gpuHierarchy;
 };
 
+struct VirtualShadowMapCasterCache::StreamedBase
+{
+    Resident::Key key;
+    const scene::MeshletStreamAsset* asset = nullptr;
+    std::shared_ptr<MeshletStreamRuntime> streamOwner;
+    std::array<Buffer*, 3> bindings{};
+    std::array<Buffer*, 4> skinBindings{};
+    std::array<Buffer*, 7> voxelBindings{};
+    uint32_t pageBufferBytes = 0;
+    uint64_t geometryRevision = 0;
+    uint64_t skinningRevision = 0;
+    uint32_t skinningPaddingBits = 0;
+    uint64_t assemblyRevision = 0;
+    uint32_t assemblySlotCount = 0;
+    uint32_t assemblyInstanceCount = 0;
+    uint64_t voxelRevision = 0;
+    uint32_t voxelInstanceCount = 0;
+    uint32_t voxelBrickCount = 0;
+    bool voxelBoundsValid = false;
+    std::vector<uint32_t> renderNodes;
+    std::vector<uint8_t> publishedRegionInstances;
+    std::vector<TextureView*> displacementTextures;
+    std::vector<VirtualShadowMapMaterialTextureRevisions> materialTextureRevisions;
+    VirtualShadowMapCasterResources resources;
+};
+
 struct VirtualShadowMapCasterCache::StreamedHierarchy
 {
     Resident::Key key;
@@ -1846,12 +1949,99 @@ Result<VirtualShadowMapCasterResources> VirtualShadowMapCasterCache::prepare(
     }
     if (stream) {
         resident_.reset();
+        if (!stream->valid()) { return makeError(Error::InvalidArgument); }
+        const auto key = Resident::makeKey(device, scene, settings);
+        const std::array bindings{stream->instanceBuffer, stream->pageBuffer, stream->pageTableBuffer};
+        const std::array skinBindings{
+            stream->skinning.instances, stream->skinning.bones,
+            stream->skinning.weights, stream->skinning.pageTable};
+        const std::array voxelBindings{
+            stream->voxel.clusters, stream->voxel.bricks, stream->voxel.instances,
+            stream->voxelDynamicInstancesBuffer, stream->voxelStatsBuffer,
+            stream->assembly.assemblies, stream->assembly.instances};
+        uint32_t skinPadBits = 0u;
+        std::memcpy(&skinPadBits, &stream->skinning.maxBoundsPadding, sizeof(skinPadBits));
+        const auto& cached = streamedBase_;
+        const bool hit = cached && cached->key == key &&
+            cached->asset == stream->asset &&
+            cached->streamOwner == stream->owner &&
+            cached->bindings == bindings &&
+            cached->skinBindings == skinBindings &&
+            cached->voxelBindings == voxelBindings &&
+            cached->pageBufferBytes == stream->pageBufferBytes &&
+            cached->geometryRevision == stream->geometryRevision &&
+            cached->skinningRevision == stream->skinningRevision &&
+            cached->skinningPaddingBits == skinPadBits &&
+            cached->assemblyRevision == stream->assemblyRevision &&
+            cached->assemblySlotCount == stream->assembly.slotCount &&
+            cached->assemblyInstanceCount == stream->assembly.instanceCount &&
+            cached->voxelRevision == stream->voxelRevision &&
+            cached->voxelInstanceCount == stream->voxel.instanceCount &&
+            cached->voxelBrickCount == stream->voxel.brickCount &&
+            cached->voxelBoundsValid == stream->voxel.boundsValid &&
+            cached->resources.lodMetadata == lodMetadata_ &&
+            std::ranges::equal(cached->renderNodes, stream->runtimeRenderNodeIndices) &&
+            std::ranges::equal(cached->publishedRegionInstances, stream->publishedRegionInstances) &&
+            std::ranges::equal(cached->materialTextureRevisions, settings.materialTextureRevisions) &&
+            std::ranges::equal(cached->displacementTextures, settings.displacementTextures);
+        if (hit) {
+            if (!stream->owner->sceneReady()) {
+                log = "VSM requires completed initial terminal-page load (initialLoad=true)";
+                return makeError(Error::InvalidArgument);
+            }
+            if (auto r = stream->owner->cmdPrepareShadowGeometry(commands); !r) {
+                return std::unexpected(r.error());
+            }
+            auto registry = ResourceRegistry::forDevice(device);
+            if (!registry) { return std::unexpected(registry.error()); }
+            const auto& resources = cached->resources;
+            if (auto r = commands.retainResource(resources.owner); !r) { return std::unexpected(r.error()); }
+            for (const auto& lease : resources.leases) {
+                if (auto r = (*registry)->retain(commands, lease); !r) { return std::unexpected(r.error()); }
+            }
+            for (Buffer* vBuf : {resources.voxelCasters.clusters, resources.voxelCasters.bricks,
+                     resources.voxelCasters.instances, resources.voxelCasters.dynamicInstances,
+                     resources.voxelCasters.stats, resources.voxelCasters.assemblies,
+                     resources.voxelCasters.assemblyInstances}) {
+                if (vBuf != nullptr) {
+                    if (auto r = commands.retainResource(vBuf->retainAllocation()); !r) {
+                        return std::unexpected(r.error());
+                    }
+                }
+            }
+            return resources;
+        }
         auto resources = prepareCasterGeometry(device, commands, scene, stream, log, settings, {}, lodMetadata_);
+        if (!resources) { return std::unexpected(resources.error()); }
+        streamedBase_ = std::make_shared<StreamedBase>(StreamedBase{
+            .key = key,
+            .asset = stream->asset,
+            .streamOwner = stream->owner,
+            .bindings = bindings,
+            .skinBindings = skinBindings,
+            .voxelBindings = voxelBindings,
+            .pageBufferBytes = stream->pageBufferBytes,
+            .geometryRevision = stream->geometryRevision,
+            .skinningRevision = stream->skinningRevision,
+            .skinningPaddingBits = skinPadBits,
+            .assemblyRevision = stream->assemblyRevision,
+            .assemblySlotCount = stream->assembly.slotCount,
+            .assemblyInstanceCount = stream->assembly.instanceCount,
+            .voxelRevision = stream->voxelRevision,
+            .voxelInstanceCount = stream->voxel.instanceCount,
+            .voxelBrickCount = stream->voxel.brickCount,
+            .voxelBoundsValid = stream->voxel.boundsValid,
+            .renderNodes = {stream->runtimeRenderNodeIndices.begin(), stream->runtimeRenderNodeIndices.end()},
+            .publishedRegionInstances = {stream->publishedRegionInstances.begin(), stream->publishedRegionInstances.end()},
+            .displacementTextures = {settings.displacementTextures.begin(), settings.displacementTextures.end()},
+            .materialTextureRevisions = {settings.materialTextureRevisions.begin(), settings.materialTextureRevisions.end()},
+            .resources = *resources});
         return resources;
     }
 
     // Scene exposes resident geometry/materials read-only. Its mutation APIs
     // publish these revisions; camera/light-only edits leave geometry unchanged.
+    streamedBase_.reset();
     streamedHierarchy_.reset();
     streamCandidateCache_.reset();
     const auto key = Resident::makeKey(device, scene, settings);

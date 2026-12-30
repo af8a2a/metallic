@@ -22,7 +22,7 @@
                 "coldPageRetentionFrames": 120,
                 "maxClasBytes": 201326592,
                 "maxClasBuildClusters": 4096,
-                "maxResidentBytes": 536870912,
+                "maxResidentBytes": 402653184,
                 "maxResidentPages": 0,
                 "maxLockedFallbackPages": 4096,
                 "maxActiveGroups": 65536,
@@ -49,7 +49,13 @@
                 "asyncSoftwareRaster": false,
                 "maxBlasBytes": 33554432,
                 "maxBlasStagingBytes": 33554432,
-                "initialLoad": true
+                "compactShadingAttributes": true,
+                "initialLoad": true,
+                "materialTextureMaxDimension": 1024,
+                "materialTextureRefineDimension": 2048,
+                "materialTextureColdFrames": 180,
+                "materialTextureMaskMaxDimension": 1024,
+                "materialTextureBudgetMiB": 512
             }
         },
         {
@@ -63,25 +69,39 @@
             "properties": {
                 "enabled": true,
                 "pageSize": 128,
-                "virtualPagesPerAxis": 128,
-                "clipmapCount": 7,
-                "maxWorkItems": 1048576,
-                "firstClipmapExtent": 12.0,
-                "shadowBias": 0.004,
+                "virtualPagesPerAxis": 16,
+                "clipmapCount": 8,
+                "maxWorkItems": 2097152,
+                "firstClipmapExtent": 16.0,
+                "shadowBias": 0.12,
                 "cacheEnabled": true,
-                "lightCapacity": 8,
+                "lightCapacity": 4,
                 "compactOutputs": true,
                 "debugOutput": false,
-                "physicalPageBudget": 2048,
+                "physicalPageBudget": 1024,
+                "packedRasterWork": true,
+                "packedCoarseRaster": true,
+                "shadowLOD": true,
+                "shadowLODErrorTexels": 1.0,
+                "shadowLODWorldErrorTexels": 2.0,
+                "shadowLODFineWorldErrorTexels": 0.5,
+                "parallelStreamLOD": true,
+                "benchmarkStreamCandidateCache": true,
+                "benchmarkInstanceBuild": true,
                 "nearPlane": 0.01,
                 "filter": "pcf",
-                "pcfRadius": 1.0,
+                "pcfRadius": 1.5,
                 "smrtRayCount": 8,
                 "smrtSamplesPerRay": 16,
                 "smrtMaxRayLength": 10.0,
                 "receiverFootprint": true,
                 "tessellationFactor": 4,
-                "tessellationSubdivisionDepth": 0
+                "tessellationSubdivisionDepth": 0,
+                "materialTextureMaxDimension": 1024,
+                "materialTextureRefineDimension": 2048,
+                "materialTextureColdFrames": 180,
+                "materialTextureMaskMaxDimension": 1024,
+                "materialTextureBudgetMiB": 512
             }
         },
         {
@@ -94,9 +114,15 @@
             },
             "properties": {
                 "path": "Asset/Forest/ForestScene.metallic_scene.json",
+                "exportUpscalerGuides": true,
                 "materialBinning": true,
                 "outputLinear": true,
-                "preExposedHdr": true
+                "preExposedHdr": true,
+                "materialTextureMaxDimension": 1024,
+                "materialTextureRefineDimension": 2048,
+                "materialTextureColdFrames": 180,
+                "materialTextureMaskMaxDimension": 1024,
+                "materialTextureBudgetMiB": 512
             }
         },
         {
@@ -128,11 +154,26 @@
             }
         },
         {
+            "id": 3,
+            "name": "DLSSSR",
+            "type": "StreamlineDLSSSRPass",
+            "position": {
+                "x": 1100,
+                "y": 250
+            },
+            "properties": {
+                "mode": "Quality",
+                "fallbackToInput": true,
+                "exportOutputGuides": true,
+                "preExposedHdr": true
+            }
+        },
+        {
             "id": 4,
             "name": "AutoExposure",
             "type": "AutoExposurePass",
             "position": {
-                "x": 1100,
+                "x": 1440,
                 "y": 250
             },
             "properties": {
@@ -141,11 +182,27 @@
             }
         },
         {
+            "id": 5,
+            "name": "DLSSNR",
+            "type": "DLSSNRPass",
+            "position": {
+                "x": 1780,
+                "y": 250
+            },
+            "properties": {
+                "enabled": false,
+                "fallbackToInput": true,
+                "intensity": 1.0,
+                "preset": 0,
+                "style": 0
+            }
+        },
+        {
             "id": 6,
             "name": "FinalBlit",
             "type": "FinalBlitPass",
             "position": {
-                "x": 1440,
+                "x": 2120,
                 "y": 250
             },
             "properties": {}
@@ -155,7 +212,7 @@
             "name": "ColorGrading",
             "type": "ColorGradingLUTPass",
             "position": {
-                "x": 1440,
+                "x": 2120,
                 "y": 490
             },
             "properties": {
@@ -212,11 +269,41 @@
         {
             "id": 27,
             "src": "FogComposite.color",
-            "dst": "AutoExposure.source"
+            "dst": "DLSSSR.inputColor"
         },
         {
             "id": 5,
+            "src": "Deferred.motionVectors",
+            "dst": "DLSSSR.motionVectors"
+        },
+        {
+            "id": 6,
+            "src": "Deferred.deviceDepth",
+            "dst": "DLSSSR.depth"
+        },
+        {
+            "id": 8,
+            "src": "DLSSSR.color",
+            "dst": "AutoExposure.source"
+        },
+        {
+            "id": 9,
             "src": "AutoExposure.color",
+            "dst": "DLSSNR.inputColor"
+        },
+        {
+            "id": 10,
+            "src": "DLSSSR.motionVectors",
+            "dst": "DLSSNR.motionVectors"
+        },
+        {
+            "id": 11,
+            "src": "DLSSSR.depth",
+            "dst": "DLSSNR.depth"
+        },
+        {
+            "id": 12,
+            "src": "DLSSNR.color",
             "dst": "FinalBlit.source"
         },
         {
@@ -277,6 +364,6 @@
             "znear": 0.25,
             "zfar": 4500.0
         },
-        "temporalJitter": false
+        "temporalJitter": true
     }
 }

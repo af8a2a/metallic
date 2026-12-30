@@ -1,4 +1,5 @@
 #include "Runtime/Render/Shadow/VirtualShadowMapsInternal.h"
+#include "Runtime/Render/Shadow/StreamVoxelVSMRasterizer.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapCacheDiagnostics.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapLODInterop.h"
 #include "Runtime/Render/Shadow/VirtualShadowMapPhysicalPoolInterop.h"
@@ -1175,7 +1176,10 @@ Result<> VirtualShadowMaps::recordBatched(VirtualShadowMapPhysicalPool& physical
             AccessBits::ShaderRead | AccessBits::ShaderWrite, !coarseWork.empty(), computeWrite); !r) { return r; }
     buildGpu.next("VSM build finalize");
     if (auto r = compute(finalize); !r) { return r; }
-    const bool overlapRasterPrepare = !layered && !hybrid && classify[0].empty() && historyHZB[0].empty() && !rasterFeedback;
+    const bool anyVsmVoxels = std::ranges::any_of(states, [](const auto& s) {
+        return s->push.enabled && s->voxelRasterizer && s->voxelCasters.valid();
+    });
+    const bool overlapRasterPrepare = !layered && !hybrid && !anyVsmVoxels && classify[0].empty() && historyHZB[0].empty() && !rasterFeedback;
     if (auto r = buffersReady(overlapRasterPrepare ? std::initializer_list<size_t>{1, 7} : std::initializer_list<size_t>{1},
             false, true, PipelineStageBits::ComputeShader,
             AccessBits::ShaderRead | AccessBits::ShaderWrite, false, computeWrite); !r) { return r; }
@@ -1267,6 +1271,42 @@ Result<> VirtualShadowMaps::recordBatched(VirtualShadowMapPhysicalPool& physical
                 AccessBits::ShaderRead | AccessBits::ShaderWrite); !r) { return r; }
             rasterGpu.next("VSM raster prepare");
         }
+        std::vector<StreamVoxelVSMInputs> layerVoxelInputs(states.size());
+        std::vector<uint8_t> layerVoxelActive(states.size(), 0u);
+        if (anyVsmVoxels) {
+            bool ranAnyVoxelBuild = false;
+            rasterGpu.next("VSM build Nanite Voxel quads");
+            for (size_t stateIdx = 0u; stateIdx < states.size(); ++stateIdx) {
+                const auto& st = *states[stateIdx];
+                if (!st.push.enabled || !st.voxelRasterizer || !st.voxelCasters.valid()) { continue; }
+                layerVoxelInputs[stateIdx] = StreamVoxelVSMInputs{
+                    .voxels = st.voxelCasters,
+                    .projections = st.resources->buffers[5].get(),
+                    .pages = st.resources->buffers[1].get(),
+                    .clipmapCount = st.push.clipmapCount,
+                    .virtualPagesPerAxis = st.push.virtualPagesPerAxis,
+                    .physicalPagesX = st.push.physicalPagesX,
+                    .physicalPagesY = st.push.physicalPagesY,
+                    .physicalPageCount = st.push.physicalPageCount,
+                    .pageSize = st.push.pageSize,
+                    .totalPages = st.push.totalPages,
+                    .dirtyBitMask = staticPass ? 8u : 2u,
+                    .sharedPhysicalPool = true,
+                };
+                std::string voxBuildLog;
+                if (auto r = st.voxelRasterizer->recordBuildWork(commands, layerVoxelInputs[stateIdx], voxBuildLog); !r) {
+                    spdlog::error("[VirtualShadowMaps] Batched VSM Voxel build work failed: {}", voxBuildLog);
+                    return r;
+                }
+                layerVoxelActive[stateIdx] = 1u;
+                ranAnyVoxelBuild = true;
+                ++computeDispatches;
+            }
+            if (ranAnyVoxelBuild) {
+                if (auto r = first.registry->bind(commands, frame.leases); !r) { return r; }
+            }
+            rasterGpu.next("VSM raster prepare");
+        }
         const auto draw = [&](const ShadowBatchStage& stage, bool mainPass) -> Result<> {
             const bool prePrepared = overlapRasterPrepare && mainPass && layer == 0u;
             if (!prePrepared) {
@@ -1328,6 +1368,23 @@ Result<> VirtualShadowMaps::recordBatched(VirtualShadowMapPhysicalPool& physical
                         RenderGraphExecutionContext::ProfileScope{};
                     if (auto r = commands.drawMeshTasksIndirect(*args, count); !r) { return r; }
                     ++meshDraws; start += count;
+                }
+            }
+            if (mainPass && anyVsmVoxels) {
+                bool drewAnyVoxels = false;
+                rasterGpu.next("VSM raster Nanite Voxels");
+                for (size_t stateIdx = 0u; stateIdx < states.size(); ++stateIdx) {
+                    if (layerVoxelActive[stateIdx] == 0u) { continue; }
+                    std::string voxDrawLog;
+                    if (auto r = states[stateIdx]->voxelRasterizer->recordDraw(commands, layerVoxelInputs[stateIdx], voxDrawLog); !r) {
+                        spdlog::error("[VirtualShadowMaps] Batched VSM Voxel draw failed: {}", voxDrawLog);
+                        return r;
+                    }
+                    drewAnyVoxels = true;
+                    ++meshDraws;
+                }
+                if (drewAnyVoxels) {
+                    if (auto r = first.registry->bind(commands, frame.leases); !r) { return r; }
                 }
             }
             commands.endRendering();

@@ -117,10 +117,14 @@ struct VirtualShadowMapVoxelCasters
     Buffer* instances = nullptr;
     Buffer* dynamicInstances = nullptr;
     Buffer* stats = nullptr;
+    Buffer* assemblies = nullptr;
+    Buffer* assemblyInstances = nullptr;
     uint32_t clusterCount = 0;
     uint32_t brickCount = 0;
     uint32_t staticInstanceCount = 0;
     uint32_t dynamicInstanceCapacity = 0;
+    uint32_t assemblyCount = 0;
+    uint32_t assemblyInstanceCount = 0;
     bool hasAssemblyProxies = false;
     uint64_t revision = 0;
 
@@ -129,6 +133,7 @@ struct VirtualShadowMapVoxelCasters
         return clusters != nullptr && bricks != nullptr &&
             clusterCount > 0u && brickCount > 0u &&
             ((instances != nullptr && staticInstanceCount > 0u) ||
+             (assemblies != nullptr && assemblyInstances != nullptr && assemblyCount > 0u && assemblyInstanceCount > 0u) ||
              (hasAssemblyProxies && dynamicInstances != nullptr && stats != nullptr && dynamicInstanceCapacity > 0u));
     }
 };
@@ -247,9 +252,11 @@ public:
 
 private:
     struct Resident;
+    struct StreamedBase;
     struct StreamedHierarchy;
     struct StreamCandidateCache;
     std::shared_ptr<Resident> resident_;
+    std::shared_ptr<StreamedBase> streamedBase_;
     std::shared_ptr<StreamedHierarchy> streamedHierarchy_;
     std::shared_ptr<StreamCandidateCache> streamCandidateCache_;
     std::shared_ptr<VirtualShadowMapLODMetadataCache> lodMetadata_;

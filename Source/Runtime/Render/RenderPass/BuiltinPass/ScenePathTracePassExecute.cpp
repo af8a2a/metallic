@@ -1031,7 +1031,8 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
                 [](const ComputeKernel& program) { return program.valid(); });
         const bool lightGridFastPathCompatible = lightGrid != nullptr &&
             (virtualShadowsBound
-                ? (lightGrid->params.counts[3] == 0u)
+                ? (lightGrid->params.counts[0] == 0u && lightGrid->params.counts[2] == 0u &&
+                    lightGrid->rectLightCount() == 0u && lightGrid->params.counts[1] <= 4u)
                 : (lightGrid->params.counts[3] <= 4u && lightGrid->rectLightCount() == 0u &&
                     lightGrid->iesProfiles == nullptr));
         bool fastPathAtmosphereCovers = false;

@@ -469,8 +469,10 @@ bool EditorApplication::runZorahFullRoamBenchmark()
             captureQuality != captureReflections)) {
             throw std::runtime_error("Detail streaming regression requires MiniZorah and separate timing or shadow/reflection quality modes");
         }
-        if (!render::isGPUDrivenSceneSample(sampleId) && !sampleId.starts_with("gpu-driven-ancient-rift-valley")) {
-            throw std::runtime_error("Roam requires MiniZorah, ZorahFull or AncientRiftValley sample");
+        if (!render::isGPUDrivenSceneSample(sampleId) &&
+            !sampleId.starts_with("gpu-driven-ancient-rift-valley") &&
+            sampleId != "gpu-driven-forest-vsm") {
+            throw std::runtime_error("Roam requires MiniZorah, ZorahFull, Forest (RT/VSM), or AncientRiftValley sample");
         }
         loadBuiltInSample(sampleId.c_str());
         if (!waitForPendingSceneLoad(60000)) {

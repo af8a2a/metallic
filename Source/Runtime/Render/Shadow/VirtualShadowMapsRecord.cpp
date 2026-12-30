@@ -1711,7 +1711,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         if (!voxelRasterizer_ || voxelRasterizerSharedPool_ != sharedPhysicalPool) {
             auto created = std::make_shared<StreamVoxelVSMRasterizer>();
             std::string voxInitLog;
-            if (auto r = created->initialize(device, state->registry, sharedPhysicalPool, 65535u, voxInitLog); !r) {
+            if (auto r = created->initialize(device, state->registry, sharedPhysicalPool, 524288u, voxInitLog); !r) {
                 log = "VSM Nanite Voxel rasterizer initialize failed: " + voxInitLog;
                 return std::unexpected(r.error());
             }
@@ -1722,6 +1722,8 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         if (auto* frameCtx = RenderFrameContext::from(commands)) {
             frameCtx->retain(voxelRasterizer);
         }
+        state->voxelRasterizer = voxelRasterizer;
+        state->voxelCasters = voxelCasters;
     }
     const VirtualShadowMapAdaptivePatchCasters adaptivePatchCasters = casters.adaptivePatchCasters;
     std::shared_ptr<StreamPatchVSMRasterizer> patchShadowRasterizer;
@@ -1972,7 +1974,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
                 if (auto r = syncTicketBuffers(); !r) { return r; }
             }
             StreamVoxelVSMInputs voxelVsmInputs{};
-            const bool renderVsmVoxels = enabled && !staticPass && voxelRasterizer && voxelCasters.valid();
+            const bool renderVsmVoxels = enabled && voxelRasterizer && voxelCasters.valid();
             if (renderVsmVoxels) {
                 voxelVsmInputs = StreamVoxelVSMInputs{
                     .voxels = voxelCasters,

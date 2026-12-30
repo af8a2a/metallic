@@ -38,7 +38,9 @@ namespace metallic::render {
 
 // StreamVoxelVisibleBrick::voxelInstanceIndex bit 31 selects dynamic Assembly proxy array
 // instead of the static/explicit StreamVoxelRuntime instance buffer.
-#define METALLIC_STREAM_VOXEL_DYNAMIC_INST_BIT 0x80000000u
+// Bit 30 (VSM only) selects StreamAssemblyInstance[] directly for full-scene Assembly Voxel shadows.
+#define METALLIC_STREAM_VOXEL_DYNAMIC_INST_BIT  0x80000000u
+#define METALLIC_STREAM_VOXEL_ASSEMBLY_INST_BIT 0x40000000u
 
 // TLAS 24-bit instanceCustomIndex encoding for Nanite Voxel Procedural AABB BLAS instances:
 //   Bit 23 (0x00800000u): reserved for Groom Curve BLAS (kGroomRayInstanceIdBit)
@@ -192,21 +194,17 @@ METALLIC_STREAM_VOXEL_PUBLIC struct StreamVoxelRasterPush
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t proxyStatsBuffer;        // Dedicated read-only Assembly proxy count buffer (disjoint from statsBuffer for Async TLAS overlap; UINT32_MAX falls back to statsBuffer)
 };
 
-// 48 B VSM shadow work quad for one (VoxelInstance, 4x4x4 Brick, VSM Physical Page).
+// 32 B VSM shadow work quad for one (VoxelInstance, 4x4x4 Brick, VSM Physical Page).
 METALLIC_STREAM_VOXEL_PUBLIC struct StreamVoxelVSMQuad
 {
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t voxelInstanceIndex; // Bit 31 set => dynamic Assembly voxel proxy
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t voxelInstanceIndex; // Bit 31 = dynamic proxy, Bit 30 = StreamAssemblyInstance
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t brickIndex;
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t clusterIndex;
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t projectionIndex;
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t physicalPage;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t packedProjPhys;     // [0..23] physicalPage, [24..31] projectionIndex
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t virtualPage;
-    METALLIC_STREAM_VOXEL_PUBLIC float ndcMinX;
-    METALLIC_STREAM_VOXEL_PUBLIC float ndcMinY;
-    METALLIC_STREAM_VOXEL_PUBLIC float ndcMaxX;
-    METALLIC_STREAM_VOXEL_PUBLIC float ndcMaxY;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t packedPageUVMin;    // [0..15] uMin unorm16, [16..31] vMin unorm16
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t packedPageUVMax;    // [0..15] uMax unorm16, [16..31] vMax unorm16
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved0;
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved1;
 };
 
 // 112 B push-constant packet for StreamVoxelVSM.slang (fits within 128 B limit).
@@ -234,12 +232,12 @@ METALLIC_STREAM_VOXEL_PUBLIC struct StreamVoxelVSMShadowPush
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t pageSize;
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t totalPages;
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t dirtyBitMask;
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t phase; // 0 = reset, 1 = build static, 2 = build dynamic, 3 = clamp indirect
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t phase; // 0 = reset, 1 = build static, 2 = build assembly/dynamic, 3 = finalize indirect
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t sharedPhysicalPool;
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved0;
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved1;
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved2;
-    METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved3;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t assembliesBuffer;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t assemblyInstancesBuffer;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t assemblyCount;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t assemblyInstanceCount;
 };
 
 // 80 B BDA sidecar published into blasHeader[METALLIC_STREAM_BLAS_VOXEL_ADDRESS_WORD..+1].
@@ -306,7 +304,7 @@ static_assert(sizeof(StreamVoxelBin1x1Item) == 16);
 static_assert(sizeof(StreamVoxelBinMultiItem) == 16);
 static_assert(sizeof(StreamVoxelRasterStats) == 32);
 static_assert(sizeof(StreamVoxelRasterPush) == 116);
-static_assert(sizeof(StreamVoxelVSMQuad) == 48);
+static_assert(sizeof(StreamVoxelVSMQuad) == 32);
 static_assert(sizeof(StreamVoxelVSMShadowPush) == 112);
 static_assert(sizeof(StreamVoxelRayGeometry) == 80);
 static_assert(sizeof(StreamVoxelRayBuildPush) == 112);

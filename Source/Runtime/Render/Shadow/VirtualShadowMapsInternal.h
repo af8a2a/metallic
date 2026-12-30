@@ -723,6 +723,8 @@ struct VirtualShadowMaps::State
         uint32_t rectangleCapacity = 0, remapLevelCount = 0, boundsLayers = 0, resetGroups = 0;
         Buffer* previousPages = nullptr;
     } pendingReset;
+    std::shared_ptr<StreamVoxelVSMRasterizer> voxelRasterizer;
+    VirtualShadowMapVoxelCasters voxelCasters;
     std::function<Result<>()> finish;
 };
 

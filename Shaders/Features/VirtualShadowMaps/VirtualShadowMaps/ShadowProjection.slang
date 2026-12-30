@@ -180,6 +180,7 @@ bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
     // independent coarse draw always traverses every caster slot.
     bool allowClipmaps = statistics[5] == 0u;
     bool ownReceiverMapping = false;
+    bool ownFirstLevelMapping = false;
     if (allowClipmaps) {
         if (kLocalHardOnly) {
             // Local mip levels share identical projection rows (rowX..rowW);
@@ -228,8 +229,9 @@ bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
                 if (vsmLookupPropagated(position, float2(projection.rowX.w, projection.rowY.w),
                         page, p, texel, projections, pages, push, level,
                         mappedPhysical, mappedLevel, isOwnMapping, useGroupCache)) {
-                    if ((kDirectionalOnly || push.lightType == 0u || push.lightType == 1u) && level == receiverLevel && isOwnMapping) {
-                        ownReceiverMapping = true;
+                    if ((kDirectionalOnly || push.lightType == 0u || push.lightType == 1u) && isOwnMapping) {
+                        if (level == receiverLevel) { ownReceiverMapping = true; }
+                        if (level == firstLevel) { ownFirstLevelMapping = true; }
                     }
                     if (mappedLevel == push.clipmapCount) { break; }
                     physicalPage = mappedPhysical; selectedLevel = mappedLevel;
@@ -239,6 +241,9 @@ bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
                 vsmWorkAdd(push, kVSMWorkProjectionPageTableLoads, 1u);
                 uint4 entry = pages[page];
                 if (entry.x == 0xffffffffu || (entry.y & 2u) == 0u || (entry.w & 1u) == 0u) { continue; }
+                if ((kDirectionalOnly || push.lightType == 0u || push.lightType == 1u) && level == firstLevel) {
+                    ownFirstLevelMapping = true;
+                }
                 physicalPage = entry.x; selectedLevel = level;
                 projected = p; virtualTexel = texel;
                 break;
@@ -302,14 +307,14 @@ bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
             visibility = vsmFilterVisibilityDirectional(position, normal, toLight, ndotl,
                 receiverLevel, id.xy, allowClipmaps, ownReceiverMapping,
                 projected, virtualTexel, physicalPage,
-                projections, trace, filterCounts, useGroupCache);
+                projections, trace, filterCounts, useGroupCache, selectedLevel, ownFirstLevelMapping);
 #elif VSM_ONE_PASS_PROJECTION
 #if VSM_ONE_PASS_DIR_FILTER_MODE != -3
             if (kDirectionalOnly || (VSM_ONE_PASS_LOCAL_FILTERED == 0) || push.lightType == 0u) {
                 visibility = vsmFilterVisibilityDirectional(position, normal, toLight, ndotl,
                     receiverLevel, id.xy, allowClipmaps, ownReceiverMapping,
                     projected, virtualTexel, physicalPage,
-                    projections, trace, filterCounts, useGroupCache);
+                    projections, trace, filterCounts, useGroupCache, selectedLevel, ownFirstLevelMapping);
             } else
 #endif
 #if VSM_PROJECTION_FILTER_MODE != 2 && VSM_ONE_PASS_LOCAL_FILTER_MODE != 2
