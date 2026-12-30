@@ -44,7 +44,7 @@ namespace Metallic.SceneShadowQueries
 // Beyond this distance along a shadow ray in binary-visibility mode, sub-pixel
 // alpha-mask leaf pores are smaller than the solar disk penumbra; commit directly
 // without material/UV/texture decode.
-static const float kShadowRayFarOpaqueCommitT = 80.0;
+static const float kShadowRayFarOpaqueCommitT = 20.0;
 
 public struct ShadowGeometryPush
 {

@@ -99,6 +99,8 @@ struct ScreenSpaceShadows::State {
         std::unique_ptr<Texture> texture;
         std::unique_ptr<TextureView> view;
         TextureLayout layout = TextureLayout::Undefined;
+        uint32_t width = 0;
+        uint32_t height = 0;
     };
     std::array<std::unique_ptr<Texture>, 5> textures; // penumbra, normal, viewZ, MV, shadow
     std::array<std::unique_ptr<TextureView>, 5> views;
@@ -128,6 +130,7 @@ void ScreenSpaceShadows::clear()
     traceEncoder_.clear();
     filter_.clear();
     filterEncoder_.clear();
+    filterCheckerboard_ = false;
 }
 
 Result<ScreenSpaceShadowResult> ScreenSpaceShadows::record(
@@ -184,13 +187,19 @@ Result<ScreenSpaceShadowResult> ScreenSpaceShadows::record(
     const bool fallbackDenoise = !METALLIC_HAS_NRD && settings.denoise && traceEnabled && !settings.diagnosticCaptureRays;
     const bool binaryVisibility = !denoise && !settings.diagnosticCaptureRays;
     const bool celestialOnly = binaryVisibility && selected != UINT32_MAX && lights[selected].isCelestial;
+    const float effectiveLightRadius = (selected != UINT32_MAX && lights[selected].isCelestial)
+        ? static_cast<float>(std::tan(std::min(double(lights[selected].celestial.angularRadius), 1.57079632679489661923 - 1e-6)))
+        : settings.lightRadius;
+    const bool checkerboardTrace = fallbackDenoise && !settings.debug &&
+        effectiveLightRadius > 1e-6f && width >= 4u && height >= 4u;
+    const uint32_t rawShadowWidth = checkerboardTrace ? ((width + 1u) >> 1u) : width;
     const auto materialBinding = geometry->materialBinding();
     const bool noCustomCoverage = binaryVisibility &&
         (!materialBinding || !materialBinding->values() || materialBinding->values()->coverageProgramCount() == 0u);
     const bool strictOpaque = binaryVisibility && !settings.dynamicMaterialParameters &&
         materialBinding && materialBinding->strictlyOpaqueShadows();
     const uint32_t variantFlags = (binaryVisibility ? 1u : 0u) | (celestialOnly ? 2u : 0u) |
-        (noCustomCoverage ? 4u : 0u) | (strictOpaque ? 8u : 0u);
+        (noCustomCoverage ? 4u : 0u) | (strictOpaque ? 8u : 0u) | (checkerboardTrace ? 16u : 0u);
     const bool useDirectOutput = binaryVisibility && directOutputTexture != nullptr && directOutputView != nullptr;
 
     profile.next("Prepare trace pipeline");
@@ -221,6 +230,7 @@ Result<ScreenSpaceShadowResult> ScreenSpaceShadows::record(
         if (celestialOnly) { request.defines.emplace_back("METALLIC_SHADOW_CELESTIAL_ONLY", "1"); }
         if (noCustomCoverage) { request.defines.emplace_back("METALLIC_SHADOW_NO_CUSTOM_COVERAGE", "1"); }
         if (strictOpaque) { request.defines.emplace_back("METALLIC_SHADOW_STRICT_OPAQUE", "1"); }
+        if (checkerboardTrace) { request.defines.emplace_back("METALLIC_SHADOW_CHECKERBOARD", "1"); }
         const ShaderRequestView source(request);
         ShaderCompileResult shader;
         auto result = ShaderRegistry::instance().getShader(source.desc(), shader.diagnostics)
@@ -261,11 +271,24 @@ Result<ScreenSpaceShadowResult> ScreenSpaceShadows::record(
         }, trace, traceEncoder_, log);
         if (!result) { return makeError(result.error()); }
     }
+    if (fallbackDenoise && filter_.valid() && filterCheckerboard_ != checkerboardTrace) {
+        if (auto* frame = metallic::render::RenderFrameContext::from(commands)) {
+            frame->retain(std::make_shared<ComputeKernel>(std::move(filter_)));
+        } else {
+            (void)device.waitIdle();
+            filter_.clear();
+        }
+        filterEncoder_.clear();
+    }
     if (fallbackDenoise && !filter_.valid()) {
-        const ShaderRequest filterRequest{
+        filterCheckerboard_ = checkerboardTrace;
+        ShaderRequest filterRequest{
             .module = "Features/Lighting/ScreenSpaceShadows",
             .entry = "rayTracedShadowSpatialFilterMain",
         };
+        if (checkerboardTrace) {
+            filterRequest.defines.emplace_back("METALLIC_SHADOW_CHECKERBOARD", "1");
+        }
         const ShaderRequestView filterSource(filterRequest);
         ShaderCompileResult filterShader;
         auto filterResult = ShaderRegistry::instance().getShader(filterSource.desc(), filterShader.diagnostics)
@@ -281,7 +304,9 @@ Result<ScreenSpaceShadowResult> ScreenSpaceShadows::record(
             .spirv = filterShader.spirv,
             .pushConstantSize = 0u,
             .bindings = filterLayout,
-            .debugName = "Ray-traced shadows (spatial filter)",
+            .debugName = checkerboardTrace
+                ? "Ray-traced shadows (checkerboard spatial filter)"
+                : "Ray-traced shadows (spatial filter)",
             .resourceParameterSize = sizeof(SceneResourceParameters),
         }, filter_, filterEncoder_, log);
         if (!filterResult) { return makeError(filterResult.error()); }
@@ -311,20 +336,27 @@ Result<ScreenSpaceShadowResult> ScreenSpaceShadows::record(
     std::shared_ptr<State::RawShadowTarget> rawShadow;
     if (fallbackDenoise) {
         for (auto& candidate : state->rawShadowPool) {
-            if (candidate.use_count() == 1) { rawShadow = candidate; break; }
+            if (candidate.use_count() == 1 &&
+                candidate->width == rawShadowWidth &&
+                candidate->height == height) {
+                rawShadow = candidate;
+                break;
+            }
         }
         if (!rawShadow) {
             auto created = std::make_shared<State::RawShadowTarget>();
             auto texResult = device.createTexture({
                 .usage = TextureUsageBits::Sampled | TextureUsageBits::Storage,
                 .format = Format::R8Unorm,
-                .width = width,
+                .width = rawShadowWidth,
                 .height = height,
             }).transform([&](auto rhiValue) { created->texture = std::move(rhiValue); });
             if (!texResult) { return makeError(texResult.error()); }
             texResult = device.createTextureView(*created->texture, {.format = Format::R8Unorm})
                 .transform([&](auto rhiValue) { created->view = std::move(rhiValue); });
             if (!texResult) { return makeError(texResult.error()); }
+            created->width = rawShadowWidth;
+            created->height = height;
             state->rawShadowPool.push_back(created);
             rawShadow = std::move(created);
         }
@@ -389,6 +421,7 @@ Result<ScreenSpaceShadowResult> ScreenSpaceShadows::record(
     parameters.shape[0] = settings.lightRadius;
     parameters.shape[1] = denoise ? 1.0f : 0.0f;
     parameters.shape[2] = fallbackDenoise ? 1.0f : 0.0f;
+    parameters.shape[3] = checkerboardTrace ? 1.0f : 0.0f;
     void* mapped = state->parameters->map();
     if (!mapped) { return makeError(Error::Failure); }
     std::memcpy(mapped, &parameters, sizeof(parameters));
@@ -512,7 +545,7 @@ Result<ScreenSpaceShadowResult> ScreenSpaceShadows::record(
         .bindings = bindings,
         .pushData = &geometryPush,
         .pushDataSize = uint32_t(settings.diagnosticCaptureRays ? sizeof(geometryPush) : sizeof(uint32_t)),
-        .groupCountX = (width + 7) / 8,
+        .groupCountX = ((checkerboardTrace ? rawShadowWidth : width) + 7) / 8,
         .groupCountY = (height + 7) / 8,
         .profiler = profiler,
     });
@@ -543,7 +576,7 @@ Result<ScreenSpaceShadowResult> ScreenSpaceShadows::record(
         result = dispatchResources(filter_, filterEncoder_, {
             .commandBuffer = &commands,
             .bindings = filterBindings,
-            .groupCountX = (width + 7) / 8,
+            .groupCountX = (width + 15) / 16,
             .groupCountY = (height + 7) / 8,
             .profiler = profiler,
         });

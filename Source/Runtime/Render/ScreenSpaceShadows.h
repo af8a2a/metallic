@@ -34,7 +34,7 @@ struct ScreenSpaceShadowParameters {
     GPUPunctualLight light;
     float trace[4]{}; // ray length, reserved, normal bias, tan(angular radius)
     uint32_t control[4]{}; // enabled, celestial domain, tagged source identity, debug
-    float shape[4]{}; // local light radius, NRD SIGMA enabled, fallback spatial denoise enabled, reserved
+    float shape[4]{}; // local light radius, NRD SIGMA enabled, fallback spatial denoise enabled, checkerboard half-rate enabled
 };
 static_assert(sizeof(ScreenSpaceShadowParameters) == sizeof(ViewConstants) + 128);
 
@@ -100,6 +100,7 @@ private:
     uint32_t traceTextureCount_ = 0;
     uint32_t traceVariantFlags_ = 0;
     bool traceCaptureRays_ = false;
+    bool filterCheckerboard_ = false;
     std::string traceShaderSha256_;
     std::string ordinaryShaderSha256_;
 };
