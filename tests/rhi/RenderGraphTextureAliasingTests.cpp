@@ -907,14 +907,23 @@ struct PassThroughTrace {
     bool producerColorConsumed = false;
     bool producerGuideAConsumed = false;
     bool producerGuideBConsumed = false;
+    bool producerColorGraphConsumed = false;
+    bool producerGuideAGraphConsumed = false;
+    bool producerGuideBGraphConsumed = false;
     bool mid1ColorPassThrough = false;
     bool mid1GuideAPassThrough = false;
     bool mid1GuideBPassThrough = false;
     bool mid1GuideAConsumed = false;
     bool mid1GuideBConsumed = false;
+    bool mid1GuideAGraphConsumed = false;
+    bool mid1GuideBGraphConsumed = false;
     uint32_t mid1GpuCopies = 0;
     bool mid2ColorPassThrough = false;
     uint32_t mid2GpuCopies = 0;
+    bool temporalHistoryConsumed = false;
+    bool temporalHistoryGraphConsumed = false;
+    bool temporalScratchConsumed = false;
+    bool temporalScratchGraphConsumed = false;
 };
 
 PassThroughTrace* gPassThroughTrace = nullptr;
@@ -930,6 +939,7 @@ struct ScopedPassThroughTrace {
 constexpr std::string_view kPassThroughProducerType = "TestPassThroughProducer";
 constexpr std::string_view kPassThroughMidType = "TestPassThroughMid";
 constexpr std::string_view kPassThroughReadType = "TestPassThroughRead";
+constexpr std::string_view kGraphConsumedTemporalType = "TestGraphConsumedTemporal";
 
 class PassThroughProducerPass final : public UnsafePass {
 public:
@@ -959,10 +969,16 @@ public:
         const bool colorConsumed = context.isOutputConsumed("color");
         const bool guideAConsumed = context.isOutputConsumed("guideA");
         const bool guideBConsumed = context.isOutputConsumed("guideB");
+        const bool colorGraphConsumed = context.isOutputGraphConsumed("color");
+        const bool guideAGraphConsumed = context.isOutputGraphConsumed("guideA");
+        const bool guideBGraphConsumed = context.isOutputGraphConsumed("guideB");
         if (gPassThroughTrace != nullptr) {
             gPassThroughTrace->producerColorConsumed = colorConsumed;
             gPassThroughTrace->producerGuideAConsumed = guideAConsumed;
             gPassThroughTrace->producerGuideBConsumed = guideBConsumed;
+            gPassThroughTrace->producerColorGraphConsumed = colorGraphConsumed;
+            gPassThroughTrace->producerGuideAGraphConsumed = guideAGraphConsumed;
+            gPassThroughTrace->producerGuideBGraphConsumed = guideBGraphConsumed;
         }
         auto& cmd = context.commandBuffer();
         if (auto r = cmd.clearColorTexture(*color.texture(), TextureLayout::TransferDestination,
@@ -1068,6 +1084,8 @@ public:
         const bool guideBPassThrough = exportGuides && context.isOutputPassThrough("guideB");
         const bool guideAConsumed = exportGuides && context.isOutputConsumed("guideA");
         const bool guideBConsumed = exportGuides && context.isOutputConsumed("guideB");
+        const bool guideAGraphConsumed = exportGuides && context.isOutputGraphConsumed("guideA");
+        const bool guideBGraphConsumed = exportGuides && context.isOutputGraphConsumed("guideB");
         if (gPassThroughTrace != nullptr) {
             if (role == "mid1") {
                 gPassThroughTrace->mid1ColorPassThrough = colorPassThrough;
@@ -1075,6 +1093,8 @@ public:
                 gPassThroughTrace->mid1GuideBPassThrough = guideBPassThrough;
                 gPassThroughTrace->mid1GuideAConsumed = guideAConsumed;
                 gPassThroughTrace->mid1GuideBConsumed = guideBConsumed;
+                gPassThroughTrace->mid1GuideAGraphConsumed = guideAGraphConsumed;
+                gPassThroughTrace->mid1GuideBGraphConsumed = guideBGraphConsumed;
             } else {
                 gPassThroughTrace->mid2ColorPassThrough = colorPassThrough;
             }
@@ -1159,6 +1179,42 @@ public:
     }
 };
 
+class GraphConsumedTemporalPass final : public UnsafePass {
+public:
+    RenderPassReflection reflect(const RenderGraphCompileContext&) const override
+    {
+        const uint32_t extent = properties().value("extent", kAliasFirstExtent);
+        RenderPassReflection reflection;
+        auto& color = reflection.addTextureOutput("color").texture2D(extent, extent).transferWrite();
+        color.format = Format::RGBA8Unorm;
+        auto& history = reflection.addTextureOutput("history").texture2D(extent, extent)
+            .transferWrite().temporalWrite("graph_consumed_history", true);
+        history.format = Format::RGBA8Unorm;
+        auto& scratch = reflection.addTextureOutput("scratch").texture2D(extent, extent).transferWrite();
+        scratch.format = Format::R32Sfloat;
+        return reflection;
+    }
+
+    Result<> execute(RenderGraphExecutionContext& context) override
+    {
+        auto color = context.outputTexture("color");
+        auto history = context.temporalTexture("history");
+        if (!color.valid() || !history.texture.valid()) { return makeError(Error::InvalidArgument); }
+        if (gPassThroughTrace != nullptr) {
+            gPassThroughTrace->temporalHistoryConsumed = context.isOutputConsumed("history");
+            gPassThroughTrace->temporalHistoryGraphConsumed = context.isOutputGraphConsumed("history");
+            gPassThroughTrace->temporalScratchConsumed = context.isOutputConsumed("scratch");
+            gPassThroughTrace->temporalScratchGraphConsumed = context.isOutputGraphConsumed("scratch");
+        }
+        auto& cmd = context.commandBuffer();
+        if (auto r = cmd.clearColorTexture(*color.texture(), TextureLayout::TransferDestination,
+                {0.25f, 0.5f, 0.75f, 1.0f}); !r) { return r; }
+        if (auto r = cmd.clearColorTexture(*history.texture.texture(), TextureLayout::TransferDestination,
+                {0.25f, 0.5f, 0.75f, 1.0f}); !r) { return r; }
+        return {};
+    }
+};
+
 void registerPassThroughTestPasses()
 {
     registerTextureAliasPasses();
@@ -1168,6 +1224,8 @@ void registerPassThroughTestPasses()
         [] { return std::make_unique<PassThroughMidPass>(); });
     registerRenderGraphPassType(std::string(kPassThroughReadType), "Pass-through test readback pass",
         [] { return std::make_unique<PassThroughReadPass>(); });
+    registerRenderGraphPassType(std::string(kGraphConsumedTemporalType), "Graph-consumed temporal test pass",
+        [] { return std::make_unique<GraphConsumedTemporalPass>(); });
 }
 
 bool rgba8BufferMatches(const std::vector<uint8_t>& pixels, std::array<uint8_t, 4> expected)
@@ -1625,6 +1683,143 @@ public:
     }
 };
 
+class RenderGraphOutputGraphConsumedTest final : public RHITest {
+public:
+    RenderGraphOutputGraphConsumedTest()
+    {
+        type = RHITestType::Rendering;
+        name = "render_graph_output_graph_consumed_liveness";
+    }
+
+    std::optional<bench::Metadata> metadata() const override
+    {
+        return bench::Metadata{.suite = "sync", .profile = "core", .layer = bench::Layer::RenderGraph,
+            .requirements = {.validation = bench::Validation::Synchronization},
+            .coverage = {"graph.liveness.outputGraphConsumed", "graph.liveness.debugReadbackSeparation",
+                "graph.liveness.extraOutputExport", "graph.liveness.temporalOutput"}};
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        registerPassThroughTestPasses();
+        const RenderGraphSubmitDesc submit{.graphicsQueue = &context.graphicsQueue};
+        std::string log;
+
+        const auto buildChain = [](bool mid2Bypass) {
+            RenderGraph graph;
+            graph.addNode(std::string(kPassThroughProducerType), "Producer", {{"extent", kAliasFirstExtent}});
+            graph.addNode(std::string(kPassThroughMidType), "Mid1",
+                {{"extent", kAliasFirstExtent}, {"role", "mid1"}, {"bypass", true},
+                    {"exportGuides", true}, {"readGuides", true}});
+            graph.addNode(std::string(kPassThroughMidType), "Mid2",
+                {{"extent", kAliasFirstExtent}, {"role", "mid2"}, {"bypass", mid2Bypass},
+                    {"exportGuides", false}, {"readGuides", true}});
+            graph.addEdge("Producer.color", "Mid1.inputColor");
+            graph.addEdge("Producer.guideA", "Mid1.guideA");
+            graph.addEdge("Producer.guideB", "Mid1.guideB");
+            graph.addEdge("Mid1.color", "Mid2.inputColor");
+            graph.addEdge("Mid1.guideA", "Mid2.guideA");
+            graph.addEdge("Mid1.guideB", "Mid2.guideB");
+            graph.markOutput("Mid2.color");
+            return graph;
+        };
+
+        // Subtest A: enableDebugReadback=true keeps isOutputConsumed()=true for all outputs
+        // while isOutputGraphConsumed() remains false for unexported outputs pruned by unusedInputs.
+        {
+            RenderGraph graph = buildChain(true);
+            RenderGraphExecutor executor;
+            const RenderGraphCompileOptions debugOptions{.enableDebugReadback = true};
+            if (!executor.compile(context.device, graph, kAliasFirstExtent, kAliasFirstExtent, debugOptions, log)) {
+                return RHITestResult::fail("Subtest A compile failed: " + log);
+            }
+            ScopedPassThroughTrace scoped;
+            if (!executor.execute(submit) || !executor.waitForSubmittedWork(5'000'000'000ull)) {
+                (void)context.device.waitIdle();
+                return RHITestResult::fail("Subtest A execution failed");
+            }
+            if (!scoped.trace.producerColorConsumed || !scoped.trace.producerColorGraphConsumed) {
+                return RHITestResult::fail("Marked output chain lost color graph consumption");
+            }
+            if (!scoped.trace.producerGuideAConsumed || !scoped.trace.producerGuideBConsumed ||
+                !scoped.trace.mid1GuideAConsumed || !scoped.trace.mid1GuideBConsumed) {
+                return RHITestResult::fail("enableDebugReadback did not preserve conservative isOutputConsumed()");
+            }
+            if (scoped.trace.producerGuideAGraphConsumed || scoped.trace.producerGuideBGraphConsumed ||
+                scoped.trace.mid1GuideAGraphConsumed || scoped.trace.mid1GuideBGraphConsumed) {
+                return RHITestResult::fail("enableDebugReadback erroneously marked unconsumed guides as graph-consumed");
+            }
+        }
+
+        // Subtest B: extraOutputs marks only the explicitly exported guide as graph-consumed;
+        // disabling Mid2 bypass activates downstream edges so both guides become graph-consumed.
+        {
+            RenderGraph graph = buildChain(true);
+            RenderGraphExecutor executor;
+            const RenderGraphCompileOptions extraOptions{
+                .extraOutputs = {"Producer.guideA"},
+                .enableDebugReadback = true,
+            };
+            if (!executor.compile(context.device, graph, kAliasFirstExtent, kAliasFirstExtent, extraOptions, log)) {
+                return RHITestResult::fail("Subtest B (extraOutputs) compile failed: " + log);
+            }
+            {
+                ScopedPassThroughTrace scoped;
+                if (!executor.execute(submit) || !executor.waitForSubmittedWork(5'000'000'000ull)) {
+                    (void)context.device.waitIdle();
+                    return RHITestResult::fail("Subtest B (extraOutputs) execution failed");
+                }
+                if (!scoped.trace.producerGuideAGraphConsumed || scoped.trace.producerGuideBGraphConsumed ||
+                    !scoped.trace.mid1GuideAGraphConsumed || scoped.trace.mid1GuideBGraphConsumed) {
+                    return RHITestResult::fail("extraOutputs did not selectively mark only guideA as graph-consumed");
+                }
+            }
+
+            RenderGraph activeGraph = buildChain(false);
+            const RenderGraphCompileOptions debugOptions{.enableDebugReadback = true};
+            if (!executor.compile(context.device, activeGraph, kAliasFirstExtent, kAliasFirstExtent, debugOptions, log)) {
+                return RHITestResult::fail("Subtest B (active edge) compile failed: " + log);
+            }
+            {
+                ScopedPassThroughTrace scoped;
+                if (!executor.execute(submit) || !executor.waitForSubmittedWork(5'000'000'000ull)) {
+                    (void)context.device.waitIdle();
+                    return RHITestResult::fail("Subtest B (active edge) execution failed");
+                }
+                if (!scoped.trace.producerGuideAGraphConsumed || !scoped.trace.producerGuideBGraphConsumed ||
+                    !scoped.trace.mid1GuideAGraphConsumed || !scoped.trace.mid1GuideBGraphConsumed) {
+                    return RHITestResult::fail("Active downstream edges did not mark guides as graph-consumed");
+                }
+            }
+        }
+
+        // Subtest C: Temporal outputs are always graph-consumed, while unconnected non-temporal outputs are not.
+        {
+            RenderGraph graph;
+            graph.addNode(std::string(kGraphConsumedTemporalType), "Temporal", {{"extent", kAliasFirstExtent}});
+            graph.markOutput("Temporal.color");
+            RenderGraphExecutor executor;
+            const RenderGraphCompileOptions debugOptions{.enableDebugReadback = true};
+            if (!executor.compile(context.device, graph, kAliasFirstExtent, kAliasFirstExtent, debugOptions, log)) {
+                return RHITestResult::fail("Subtest C compile failed: " + log);
+            }
+            ScopedPassThroughTrace scoped;
+            if (!executor.execute(submit) || !executor.waitForSubmittedWork(5'000'000'000ull)) {
+                (void)context.device.waitIdle();
+                return RHITestResult::fail("Subtest C execution failed");
+            }
+            if (!scoped.trace.temporalHistoryConsumed || !scoped.trace.temporalHistoryGraphConsumed) {
+                return RHITestResult::fail("Temporal output was not reported as graph-consumed");
+            }
+            if (!scoped.trace.temporalScratchConsumed || scoped.trace.temporalScratchGraphConsumed) {
+                return RHITestResult::fail("Unconnected non-temporal scratch output had wrong consumption flags");
+            }
+        }
+
+        return RHITestResult::pass("isOutputGraphConsumed() separates active edges, explicit exports, and temporal outputs from blanket enableDebugReadback pinning");
+    }
+};
+
 METALLIC_REGISTER_RHI_TEST(RenderGraphTextureAliasingReadbackTest);
 METALLIC_REGISTER_RHI_TEST(RenderGraphTextureAliasingExternalGuardTest);
 METALLIC_REGISTER_RHI_TEST(RenderGraphTextureAliasingEligibilityTest);
@@ -1633,6 +1828,7 @@ METALLIC_REGISTER_RHI_TEST(RenderGraphBuiltinTextureAliasingTest);
 METALLIC_REGISTER_RHI_TEST(RenderGraphPassThroughAliasingAndLivenessTest);
 METALLIC_REGISTER_RHI_TEST(RenderGraphPassThroughLiveToggleTest);
 METALLIC_REGISTER_RHI_TEST(RenderGraphPassThroughExportsAndInvalidTest);
+METALLIC_REGISTER_RHI_TEST(RenderGraphOutputGraphConsumedTest);
 
 } // namespace
 } // namespace metallic::tests
