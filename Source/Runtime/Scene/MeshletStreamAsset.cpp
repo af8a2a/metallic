@@ -5533,7 +5533,20 @@ CookVoxelMaterialContext buildCookVoxelMaterialContextFromGltf(const StreamglTFS
         if (!srcImg.uri.empty() && !isDataUriForStreamBuilder(srcImg.uri)) {
             std::string decodedUri;
             if (tinygltf::URIDecode(srcImg.uri, &decodedUri, nullptr) && !decodedUri.empty()) {
-                decodeCookVoxelImageFromFile(source.directory / pathFromUtf8ForStreamBuilder(decodedUri), dstImg);
+                if (!decodeCookVoxelImageFromFile(source.directory / pathFromUtf8ForStreamBuilder(decodedUri), dstImg) &&
+                    srcImg.extras.IsObject() && srcImg.extras.Has("metallicCookSourceUri")) {
+                    const auto& fallbackUri = srcImg.extras.Get("metallicCookSourceUri");
+                    if (fallbackUri.IsString() && !fallbackUri.Get<std::string>().empty()) {
+                        std::string decodedFallback;
+                        if (tinygltf::URIDecode(fallbackUri.Get<std::string>(), &decodedFallback, nullptr) &&
+                            !decodedFallback.empty()) {
+                            const std::filesystem::path fallbackPath = pathFromUtf8ForStreamBuilder(decodedFallback);
+                            decodeCookVoxelImageFromFile(
+                                fallbackPath.is_absolute() ? fallbackPath : (source.directory / fallbackPath),
+                                dstImg);
+                        }
+                    }
+                }
             }
         } else if (srcImg.bufferView >= 0 &&
                    static_cast<size_t>(srcImg.bufferView) < model.bufferViews.size()) {

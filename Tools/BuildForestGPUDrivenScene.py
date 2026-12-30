@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
+import glob
 import json
 import math
 import os
@@ -281,12 +283,375 @@ def dilate_transparent_rgb(
 
 
 # ---------------------------------------------------------------------------
+# KTX2 (BC7 / BC5) Hardware Block Compression & Mipmap Generator
+# ---------------------------------------------------------------------------
+
+KTX2_MAGIC = bytes([0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A])
+VK_FORMAT_BC5_UNORM_BLOCK = 141
+VK_FORMAT_BC7_UNORM_BLOCK = 145
+VK_FORMAT_BC7_SRGB_BLOCK = 146
+
+
+class _IspcRgbaSurface(ctypes.Structure):
+    _fields_ = [
+        ("ptr", ctypes.c_void_p),
+        ("width", ctypes.c_int32),
+        ("height", ctypes.c_int32),
+        ("stride", ctypes.c_int32),
+    ]
+
+
+class _IspcBc7Settings(ctypes.Structure):
+    _fields_ = [
+        ("mode_selection", ctypes.c_bool * 4),
+        ("refineIterations", ctypes.c_int * 8),
+        ("skip_mode2", ctypes.c_bool),
+        ("fastSkipTreshold_mode1", ctypes.c_int),
+        ("fastSkipTreshold_mode3", ctypes.c_int),
+        ("fastSkipTreshold_mode7", ctypes.c_int),
+        ("mode45_channel0", ctypes.c_int),
+        ("refineIterations_channel", ctypes.c_int),
+        ("channels", ctypes.c_int),
+    ]
+
+
+def _srgb_to_linear(u8: np.ndarray) -> np.ndarray:
+    x = u8.astype(np.float32) * (1.0 / 255.0)
+    return np.where(x <= 0.04045, x * (1.0 / 12.92), np.power((x + 0.055) * (1.0 / 1.055), 2.4))
+
+
+def _linear_to_srgb_u8(lin: np.ndarray) -> np.ndarray:
+    x = np.clip(lin, 0.0, 1.0)
+    s = np.where(x <= 0.0031308, x * 12.92, 1.055 * np.power(np.maximum(x, 0.0), 1.0 / 2.4) - 0.055)
+    return np.clip(np.rint(s * 255.0), 0.0, 255.0).astype(np.uint8)
+
+
+def _nearest_pow2_le(v: int, max_dim: int) -> int:
+    v = min(v, max_dim)
+    if v <= 4:
+        return 4
+    p = 1
+    while (p << 1) <= v:
+        p <<= 1
+    return p
+
+
+def _pad_to_block4(arr: np.ndarray) -> np.ndarray:
+    h, w = arr.shape[0], arr.shape[1]
+    ph = ((h + 3) // 4) * 4 - h
+    pw = ((w + 3) // 4) * 4 - w
+    if ph == 0 and pw == 0:
+        return np.ascontiguousarray(arr)
+    pad_spec = ((0, ph), (0, pw)) if arr.ndim == 2 else ((0, ph), (0, pw), (0, 0))
+    return np.ascontiguousarray(np.pad(arr, pad_spec, mode="edge"))
+
+
+def _encode_bc4_channel(ch: np.ndarray) -> np.ndarray:
+    """Exact 8-level linear BC4 block encoder for a single uint8 channel (H, W multiple of 4)."""
+    bh, bw = ch.shape[0] // 4, ch.shape[1] // 4
+    blocks = ch.reshape(bh, 4, bw, 4).transpose(0, 2, 1, 3).reshape(-1, 16)
+    e0 = blocks.max(axis=1)
+    e1 = blocks.min(axis=1)
+    span = (e0.astype(np.float32) - e1.astype(np.float32))[:, None]
+    safe_span = np.where(span > 0.0, span, 1.0)
+    q = np.rint((e0[:, None].astype(np.float32) - blocks.astype(np.float32)) * (7.0 / safe_span)).astype(np.int32)
+    q = np.clip(q, 0, 7)
+    q = np.where(span > 0.0, q, 0)
+    lut = np.array([0, 2, 3, 4, 5, 6, 7, 1], dtype=np.uint64)
+    codes = lut[q]
+    shifts = (np.arange(16, dtype=np.uint64) * 3)[None, :]
+    packed = np.bitwise_or.reduce(codes << shifts, axis=1)
+    out = np.empty((blocks.shape[0], 8), dtype=np.uint8)
+    out[:, 0] = e0
+    out[:, 1] = e1
+    out[:, 2:8] = packed.astype("<u8").view(np.uint8).reshape(-1, 8)[:, 0:6]
+    return out
+
+
+def encode_bc5_blocks(rg_u8: np.ndarray) -> bytes:
+    """Encode an (H, W, 2) uint8 RG normal map to spec-compliant BC5_UNORM blocks (16 B/block)."""
+    padded = _pad_to_block4(rg_u8)
+    b_r = _encode_bc4_channel(padded[:, :, 0])
+    b_g = _encode_bc4_channel(padded[:, :, 1])
+    return np.ascontiguousarray(np.concatenate([b_r, b_g], axis=1)).tobytes()
+
+
+def write_ktx2_file(path: Path, width: int, height: int, vk_format: int, mip_payloads: list[bytes]) -> None:
+    """Write a spec-compliant uncompressed (supercompression=0) 2D KTX2 texture
+    matching Metallic's Ktx2Texture.cpp validator (BC5/BC7, full mip chain, KTXorientation=rd)."""
+    level_count = len(mip_payloads)
+    # Standard 44-byte (11 x uint32) Khronos Basic Data Format Descriptor (DFD)
+    color_model = 164 if vk_format == VK_FORMAT_BC5_UNORM_BLOCK else 166  # KHR_DF_MODEL_BC5 / BC7
+    transfer = 2 if vk_format == VK_FORMAT_BC7_SRGB_BLOCK else 1         # sRGB / Linear
+    dfd_words = [
+        44,                                               # totalSize
+        (0 & 0x1FFFF) | ((0 & 0x7FFF) << 17),             # vendorId=0 | descriptorType=0
+        (2 & 0xFFFF) | ((40 & 0xFFFF) << 16),             # versionNumber=2 | descriptorBlockSize=40
+        color_model | (1 << 8) | (transfer << 16) | (0 << 24),  # colorModel, primaries=BT709, transfer, flags=0
+        (3) | (3 << 8) | (0 << 16) | (0 << 24),           # texelBlockDimension: 4x4x1x1 (stored as dim-1)
+        16,                                               # bytesPlane[0..3] = 16,0,0,0
+        0,                                                # bytesPlane[4..7] = 0,0,0,0
+        # 1 sample descriptor (16 bytes): bitOffset=0, bitLength=127, channelType=0
+        (0 & 0xFFFF) | (127 << 16) | (0 << 24),
+        0,                                                # samplePosition[0..3]
+        0,                                                # sampleLower
+        0xFFFFFFFF,                                       # sampleUpper
+    ]
+    dfd_bytes = struct.pack("<11I", *dfd_words)
+
+    kv_entry = b"KTXorientation\x00rd\x00"
+    kv_pad = (-len(kv_entry)) & 3
+    kvd_bytes = struct.pack("<I", len(kv_entry)) + kv_entry + (b"\x00" * kv_pad)
+
+    index_end = 80 + level_count * 24
+    dfd_offset = index_end
+    kvd_offset = dfd_offset + len(dfd_bytes)
+    data_offset = (kvd_offset + len(kvd_bytes) + 15) & ~15
+
+    # Standard KTX2 stores mip payloads smallest -> largest, aligned to 16 bytes
+    offsets = [0] * level_count
+    cur = data_offset
+    for mip in range(level_count - 1, -1, -1):
+        cur = (cur + 15) & ~15
+        offsets[mip] = cur
+        cur += len(mip_payloads[mip])
+
+    buf = bytearray(cur)
+    buf[0:12] = KTX2_MAGIC
+    struct.pack_into(
+        "<13IQQ",
+        buf,
+        12,
+        vk_format,
+        1,              # typeSize
+        width,
+        height,
+        0,              # pixelDepth
+        0,              # layerCount
+        1,              # faceCount
+        level_count,
+        0,              # supercompressionScheme = None
+        dfd_offset,
+        len(dfd_bytes),
+        kvd_offset,
+        len(kvd_bytes),
+        0,              # sgdByteOffset
+        0,              # sgdByteLength
+    )
+    for mip in range(level_count):
+        nbytes = len(mip_payloads[mip])
+        struct.pack_into("<3Q", buf, 80 + mip * 24, offsets[mip], nbytes, nbytes)
+    buf[dfd_offset : dfd_offset + len(dfd_bytes)] = dfd_bytes
+    buf[kvd_offset : kvd_offset + len(kvd_bytes)] = kvd_bytes
+    for mip in range(level_count):
+        o = offsets[mip]
+        payload = mip_payloads[mip]
+        buf[o : o + len(payload)] = payload
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(buf)
+
+
+def find_ispc_texcomp_dll(explicit_path: Path | None = None) -> Path | None:
+    candidates: list[Path] = []
+    if explicit_path is not None:
+        candidates.append(explicit_path)
+    env_dll = os.environ.get("METALLIC_ISPC_TEXCOMP_DLL")
+    if env_dll:
+        candidates.append(Path(env_dll))
+    for pattern in (
+        r"C:\Program Files\Unity*\Editor\ispc_texcomp.dll",
+        r"C:\Program Files\Unity\Hub\Editor\*\Editor\ispc_texcomp.dll",
+    ):
+        for match in sorted(glob.glob(pattern), reverse=True):
+            candidates.append(Path(match))
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+class Ktx2BcEncoder:
+    def __init__(self, dll_path: Path) -> None:
+        self.dll_path = dll_path
+        self.lib = ctypes.CDLL(str(dll_path))
+        self.lib.GetProfile_fast.argtypes = [ctypes.POINTER(_IspcBc7Settings)]
+        self.lib.GetProfile_alpha_fast.argtypes = [ctypes.POINTER(_IspcBc7Settings)]
+        self.lib.CompressBlocksBC7.argtypes = [
+            ctypes.POINTER(_IspcRgbaSurface),
+            ctypes.c_void_p,
+            ctypes.POINTER(_IspcBc7Settings),
+        ]
+        self.bc7_rgb = _IspcBc7Settings()
+        self.bc7_rgba = _IspcBc7Settings()
+        self.lib.GetProfile_fast(ctypes.byref(self.bc7_rgb))
+        self.lib.GetProfile_alpha_fast(ctypes.byref(self.bc7_rgba))
+        self.encoded_count = 0
+        self.reused_count = 0
+        self.total_bytes = 0
+
+    def encode_bc7_blocks(self, rgba_u8: np.ndarray, has_alpha: bool) -> bytes:
+        padded = _pad_to_block4(rgba_u8)
+        h, w = padded.shape[0], padded.shape[1]
+        out = np.empty(((w // 4) * (h // 4) * 16,), dtype=np.uint8)
+        surf = _IspcRgbaSurface(padded.ctypes.data, w, h, w * 4)
+        settings = self.bc7_rgba if has_alpha else self.bc7_rgb
+        self.lib.CompressBlocksBC7(ctypes.byref(surf), out.ctypes.data, ctypes.byref(settings))
+        return out.tobytes()
+
+    def _rescale_alpha_for_coverage(self, alpha: np.ndarray, target_cov: float, cutoff: float) -> np.ndarray:
+        if target_cov <= 0.001 or target_cov >= 0.999:
+            return alpha
+        lo, hi = 1.0, 2.5
+        best = alpha
+        for _ in range(10):
+            mid = 0.5 * (lo + hi)
+            scaled = np.clip(alpha * mid, 0.0, 1.0)
+            cov = float((scaled >= cutoff).mean())
+            best = scaled
+            if cov < target_cov:
+                lo = mid
+            else:
+                hi = mid
+        return best
+
+    def convert_to_ktx2(
+        self,
+        src_path: Path,
+        out_path: Path,
+        kind: str,
+        max_dim: int,
+        alpha_cutoff: float = 0.42,
+        force: bool = False,
+    ) -> Path:
+        if not force and out_path.exists() and out_path.stat().st_mtime >= src_path.stat().st_mtime:
+            self.reused_count += 1
+            self.total_bytes += out_path.stat().st_size
+            return out_path
+
+        with Image.open(src_path) as im:
+            ow, oh = im.size
+            tw = _nearest_pow2_le(ow, max_dim)
+            th = _nearest_pow2_le(oh, max_dim)
+            if kind == "albedo_mask":
+                work = dilate_transparent_rgb(im.convert("RGBA"), alpha_cutoff=alpha_cutoff)
+                if (tw, th) != (ow, oh):
+                    work = work.resize((tw, th), Image.Resampling.LANCZOS)
+                    work = dilate_transparent_rgb(work, alpha_cutoff=alpha_cutoff)
+                mip0 = np.asarray(work, dtype=np.uint8)
+            elif kind == "normal":
+                work = im.convert("RGB")
+                if (tw, th) != (ow, oh):
+                    work = work.resize((tw, th), Image.Resampling.LANCZOS)
+                mip0 = np.asarray(work, dtype=np.uint8)
+            else:
+                work = im.convert("RGBA")
+                if (tw, th) != (ow, oh):
+                    work = work.resize((tw, th), Image.Resampling.LANCZOS)
+                mip0 = np.array(work, dtype=np.uint8, copy=True)
+                mip0[:, :, 3] = 255
+
+        mip_payloads: list[bytes] = []
+        w, h = tw, th
+
+        if kind == "normal":
+            vk_format = VK_FORMAT_BC5_UNORM_BLOCK
+            cur_n = mip0.astype(np.float32) * (2.0 / 255.0) - 1.0
+            nlen = np.sqrt(np.maximum(np.sum(cur_n * cur_n, axis=-1, keepdims=True), 1e-8))
+            cur_n /= nlen
+            while True:
+                rg_u8 = np.clip(np.rint((cur_n[:, :, :2] * 0.5 + 0.5) * 255.0), 0.0, 255.0).astype(np.uint8)
+                mip_payloads.append(encode_bc5_blocks(rg_u8))
+                if w == 1 and h == 1:
+                    break
+                nw, nh = max(1, w // 2), max(1, h // 2)
+                if w > 1 and h > 1:
+                    cur_n = cur_n.reshape(nh, 2, nw, 2, 3).mean(axis=(1, 3))
+                elif w > 1:
+                    cur_n = cur_n.reshape(h, nw, 2, 3).mean(axis=2)
+                else:
+                    cur_n = cur_n.reshape(nh, 2, w, 3).mean(axis=1)
+                nlen = np.sqrt(np.maximum(np.sum(cur_n * cur_n, axis=-1, keepdims=True), 1e-8))
+                cur_n /= nlen
+                w, h = nw, nh
+        elif kind == "albedo_mask":
+            vk_format = VK_FORMAT_BC7_SRGB_BLOCK
+            cur_lin = _srgb_to_linear(mip0[:, :, :3])
+            cur_a = mip0[:, :, 3].astype(np.float32) * (1.0 / 255.0)
+            target_cov = float((cur_a >= alpha_cutoff).mean())
+            cur_rgba = mip0
+            while True:
+                mip_payloads.append(self.encode_bc7_blocks(cur_rgba, has_alpha=True))
+                if w == 1 and h == 1:
+                    break
+                nw, nh = max(1, w // 2), max(1, h // 2)
+                if w > 1 and h > 1:
+                    a_blk = cur_a.reshape(nh, 2, nw, 2)
+                    c_blk = cur_lin.reshape(nh, 2, nw, 2, 3)
+                    w_sum = a_blk.sum(axis=(1, 3))
+                    weighted = (c_blk * a_blk[:, :, :, :, None]).sum(axis=(1, 3))
+                    plain = c_blk.mean(axis=(1, 3))
+                    cur_lin = np.where(w_sum[:, :, None] > 1e-5, weighted / np.maximum(w_sum[:, :, None], 1e-5), plain)
+                    cur_a = a_blk.mean(axis=(1, 3))
+                elif w > 1:
+                    cur_lin = cur_lin.reshape(h, nw, 2, 3).mean(axis=2)
+                    cur_a = cur_a.reshape(h, nw, 2).mean(axis=2)
+                else:
+                    cur_lin = cur_lin.reshape(nh, 2, w, 3).mean(axis=1)
+                    cur_a = cur_a.reshape(nh, 2, w).mean(axis=1)
+                w, h = nw, nh
+                if min(w, h) >= 4:
+                    cur_a = self._rescale_alpha_for_coverage(cur_a, target_cov, alpha_cutoff)
+                rgba_next = np.empty((h, w, 4), dtype=np.uint8)
+                rgba_next[:, :, :3] = _linear_to_srgb_u8(cur_lin)
+                rgba_next[:, :, 3] = np.clip(np.rint(cur_a * 255.0), 0.0, 255.0).astype(np.uint8)
+                if min(w, h) >= 4:
+                    rgba_next = np.asarray(
+                        dilate_transparent_rgb(Image.fromarray(rgba_next, mode="RGBA"), alpha_cutoff=alpha_cutoff, edge_passes=4),
+                        dtype=np.uint8,
+                    )
+                cur_rgba = rgba_next
+        else:
+            is_srgb = kind == "albedo"
+            vk_format = VK_FORMAT_BC7_SRGB_BLOCK if is_srgb else VK_FORMAT_BC7_UNORM_BLOCK
+            cur_f = _srgb_to_linear(mip0[:, :, :3]) if is_srgb else (mip0[:, :, :3].astype(np.float32) * (1.0 / 255.0))
+            cur_rgba = mip0
+            while True:
+                mip_payloads.append(self.encode_bc7_blocks(cur_rgba, has_alpha=False))
+                if w == 1 and h == 1:
+                    break
+                nw, nh = max(1, w // 2), max(1, h // 2)
+                if w > 1 and h > 1:
+                    cur_f = cur_f.reshape(nh, 2, nw, 2, 3).mean(axis=(1, 3))
+                elif w > 1:
+                    cur_f = cur_f.reshape(h, nw, 2, 3).mean(axis=2)
+                else:
+                    cur_f = cur_f.reshape(nh, 2, w, 3).mean(axis=1)
+                w, h = nw, nh
+                cur_rgba = np.empty((h, w, 4), dtype=np.uint8)
+                cur_rgba[:, :, :3] = _linear_to_srgb_u8(cur_f) if is_srgb else np.clip(np.rint(cur_f * 255.0), 0.0, 255.0).astype(np.uint8)
+                cur_rgba[:, :, 3] = 255
+
+        write_ktx2_file(out_path, tw, th, vk_format, mip_payloads)
+        self.encoded_count += 1
+        self.total_bytes += out_path.stat().st_size
+        return out_path
+
+
+# ---------------------------------------------------------------------------
 # glTF 2.0 Builder
 # ---------------------------------------------------------------------------
 
 class GltfBuilder:
-    def __init__(self, out_dir: Path) -> None:
+    def __init__(
+        self,
+        out_dir: Path,
+        ktx2_encoder: Ktx2BcEncoder | None = None,
+        force_ktx2: bool = False,
+    ) -> None:
         self.out_dir = out_dir
+        self.ktx2_encoder = ktx2_encoder
+        self.force_ktx2 = force_ktx2
         self.bin_chunks: list[bytes] = []
         self.bin_size = 0
         self.buffer_views: list[dict[str, Any]] = []
@@ -365,12 +730,33 @@ class GltfBuilder:
         max_dim: int = 1024,
         dilate_alpha: bool = False,
         alpha_cutoff: float = 0.25,
+        kind: str = "albedo",
     ) -> int:
         resolved = abs_path.resolve()
-        tex_cache_dir = self.out_dir / "Generated" / "tex"
-        tex_cache_dir.mkdir(parents=True, exist_ok=True)
         final_path = resolved
-        if resolved.suffix.lower() in (".png", ".jpg", ".jpeg"):
+        mime_type: str | None = None
+        cook_source_uri: str | None = None
+        if self.ktx2_encoder is not None and resolved.suffix.lower() in (".png", ".jpg", ".jpeg"):
+            ktx2_dir = self.out_dir / "Generated" / "ktx2"
+            ktx2_dir.mkdir(parents=True, exist_ok=True)
+            eff_kind = "albedo_mask" if (dilate_alpha or kind == "albedo_mask") else kind
+            stem = f"{resolved.parent.name}_{resolved.stem}_{eff_kind}_{max_dim}.ktx2"
+            final_path = self.ktx2_encoder.convert_to_ktx2(
+                resolved,
+                ktx2_dir / stem,
+                kind=eff_kind,
+                max_dim=max_dim,
+                alpha_cutoff=alpha_cutoff,
+                force=self.force_ktx2,
+            )
+            mime_type = "image/ktx2"
+            try:
+                cook_source_uri = os.path.relpath(resolved, self.out_dir).replace("\\", "/")
+            except ValueError:
+                cook_source_uri = resolved.as_posix()
+        elif resolved.suffix.lower() in (".png", ".jpg", ".jpeg"):
+            tex_cache_dir = self.out_dir / "Generated" / "tex"
+            tex_cache_dir.mkdir(parents=True, exist_ok=True)
             try:
                 with Image.open(resolved) as im:
                     w, h = im.size
@@ -402,7 +788,12 @@ class GltfBuilder:
             img_idx = self.image_uri_map[rel_uri]
         else:
             img_idx = len(self.images)
-            self.images.append({"uri": rel_uri})
+            img_doc: dict[str, Any] = {"uri": rel_uri}
+            if mime_type is not None:
+                img_doc["mimeType"] = mime_type
+            if cook_source_uri is not None:
+                img_doc["extras"] = {"metallicCookSourceUri": cook_source_uri}
+            self.images.append(img_doc)
             self.image_uri_map[rel_uri] = img_idx
         if img_idx in self.texture_img_map:
             return self.texture_img_map[img_idx]
@@ -810,9 +1201,9 @@ class ForestTerrain:
         for qz in range(2):
             for qx in range(2):
                 alb_p, nrm_p, orm_p = quad_tex_paths[qz][qx]
-                alb_tex = builder.add_texture_from_path(alb_p, max_dim=2048)
-                nrm_tex = builder.add_texture_from_path(nrm_p, max_dim=2048)
-                orm_tex = builder.add_texture_from_path(orm_p, max_dim=2048)
+                alb_tex = builder.add_texture_from_path(alb_p, max_dim=2048, kind="albedo")
+                nrm_tex = builder.add_texture_from_path(nrm_p, max_dim=2048, kind="normal")
+                orm_tex = builder.add_texture_from_path(orm_p, max_dim=2048, kind="orm")
                 quad_mats[qz][qx] = builder.add_material({
                     "name": f"ForestTerrainQuad_{qx}_{qz}",
                     "pbrMetallicRoughness": {
@@ -956,11 +1347,25 @@ def import_gltf_as_single_mesh(
     doc, bufs = _load_gltf_or_glb(src_path)
 
     mask_base_tex_cutoffs: dict[int, float] = {}
+    tex_kinds: dict[int, str] = {}
     for sm in doc.get("materials", []):
-        if sm.get("alphaMode") == "MASK":
-            bct = sm.get("pbrMetallicRoughness", {}).get("baseColorTexture")
-            if isinstance(bct, dict) and "index" in bct:
+        pbr_m = sm.get("pbrMetallicRoughness", {})
+        bct = pbr_m.get("baseColorTexture")
+        if isinstance(bct, dict) and "index" in bct:
+            if sm.get("alphaMode") == "MASK":
                 mask_base_tex_cutoffs[bct["index"]] = float(sm.get("alphaCutoff", 0.5))
+                tex_kinds[bct["index"]] = "albedo_mask"
+            else:
+                tex_kinds.setdefault(bct["index"], "albedo")
+        mrt = pbr_m.get("metallicRoughnessTexture")
+        if isinstance(mrt, dict) and "index" in mrt:
+            tex_kinds.setdefault(mrt["index"], "orm")
+        nt = sm.get("normalTexture")
+        if isinstance(nt, dict) and "index" in nt:
+            tex_kinds[nt["index"]] = "normal"
+        ot = sm.get("occlusionTexture")
+        if isinstance(ot, dict) and "index" in ot:
+            tex_kinds.setdefault(ot["index"], "orm")
 
     src_tex_to_dst: dict[int, int] = {}
     for ti, tex in enumerate(doc.get("textures", [])):
@@ -970,10 +1375,11 @@ def import_gltf_as_single_mesh(
         img = doc["images"][img_idx]
         dilate_tex = ti in mask_base_tex_cutoffs
         tex_cutoff = mask_base_tex_cutoffs.get(ti, 0.25)
+        tex_kind = tex_kinds.get(ti, "albedo")
         if "uri" in img and not img["uri"].startswith("data:"):
             img_path = (src_path.parent / img["uri"]).resolve()
             src_tex_to_dst[ti] = builder.add_texture_from_path(
-                img_path, max_dim=1024, dilate_alpha=dilate_tex, alpha_cutoff=tex_cutoff
+                img_path, max_dim=1024, dilate_alpha=dilate_tex, alpha_cutoff=tex_cutoff, kind=tex_kind
             )
         elif "bufferView" in img:
             bv = doc["bufferViews"][img["bufferView"]]
@@ -984,7 +1390,7 @@ def import_gltf_as_single_mesh(
             if not out_img.exists():
                 out_img.write_bytes(raw)
             src_tex_to_dst[ti] = builder.add_texture_from_path(
-                out_img, max_dim=1024, dilate_alpha=dilate_tex, alpha_cutoff=tex_cutoff
+                out_img, max_dim=1024, dilate_alpha=dilate_tex, alpha_cutoff=tex_cutoff, kind=tex_kind
             )
 
     src_mat_to_dst: dict[int, int] = {}
@@ -1188,7 +1594,11 @@ def import_speedtree_xml_full_canopy(
                 pass
             pbr["baseColorTexture"] = {
                 "index": builder.add_texture_from_path(
-                    alb_path, max_dim=1024, dilate_alpha=has_alpha, alpha_cutoff=0.42
+                    alb_path,
+                    max_dim=1024,
+                    dilate_alpha=has_alpha,
+                    alpha_cutoff=0.42,
+                    kind="albedo_mask" if has_alpha else "albedo",
                 )
             }
         mat_doc: dict[str, Any] = {
@@ -1197,7 +1607,10 @@ def import_speedtree_xml_full_canopy(
             "doubleSided": is_foliage,
         }
         if nrm_path is not None:
-            mat_doc["normalTexture"] = {"index": builder.add_texture_from_path(nrm_path, max_dim=1024), "scale": 1.0}
+            mat_doc["normalTexture"] = {
+                "index": builder.add_texture_from_path(nrm_path, max_dim=1024, kind="normal"),
+                "scale": 1.0,
+            }
         if has_alpha:
             mat_doc["alphaMode"] = "MASK"
             mat_doc["alphaCutoff"] = 0.42
@@ -1479,11 +1892,22 @@ def build_forest_scene(
     total_trees: int = 3200,
     include_dropship: bool = False,
     force_rebake_terrain: bool = True,
+    use_ktx2: bool = True,
+    force_ktx2: bool = False,
+    ispc_texcomp_dll: Path | None = None,
 ) -> None:
     t0 = time.time()
     gen_dir = forest_root / "Generated"
     gen_dir.mkdir(parents=True, exist_ok=True)
-    builder = GltfBuilder(forest_root)
+    ktx2_encoder: Ktx2BcEncoder | None = None
+    if use_ktx2:
+        dll = find_ispc_texcomp_dll(ispc_texcomp_dll)
+        if dll is not None:
+            ktx2_encoder = Ktx2BcEncoder(dll)
+            print(f"[KTX2] Using BC7/BC5 hardware block compression via {dll}")
+        else:
+            print("[KTX2] Warning: ispc_texcomp.dll not found; falling back to uncompressed PNG/JPG textures")
+    builder = GltfBuilder(forest_root, ktx2_encoder=ktx2_encoder, force_ktx2=force_ktx2)
 
     # Official NVIDIA overlook camera from nvidia_forest.nvforest:
     # Perched ~20m above the forested valley ridge looking ENE (+X, -Z) down the
@@ -1871,6 +2295,11 @@ def build_forest_scene(
         f"  meshes={len(builder.meshes)} materials={len(builder.materials)} "
         f"textures={len(builder.textures)} nodes={len(builder.nodes)}"
     )
+    if ktx2_encoder is not None:
+        print(
+            f"  KTX2 (BC7/BC5): encoded={ktx2_encoder.encoded_count} reused={ktx2_encoder.reused_count} "
+            f"total_disk={ktx2_encoder.total_bytes / 1e6:.2f} MB"
+        )
     print(
         f"  Suggested camera: eye=[{eye_local[0]:.2f}, {eye_local[1]:.2f}, {eye_local[2]:.2f}] "
         f"center=[{ctr_local[0]:.2f}, {ctr_local[1]:.2f}, {ctr_local[2]:.2f}] fov=55 zfar=4500"
@@ -1884,6 +2313,9 @@ def main() -> None:
     parser.add_argument("--trees", type=int, default=3200)
     parser.add_argument("--include-dropship", action="store_true")
     parser.add_argument("--reuse-terrain-splat", action="store_true")
+    parser.add_argument("--no-ktx2", action="store_true", help="Keep legacy uncompressed PNG/JPG textures")
+    parser.add_argument("--force-ktx2", action="store_true", help="Re-encode all KTX2 textures even if cached")
+    parser.add_argument("--ispc-texcomp-dll", type=Path, default=None, help="Path to Intel ispc_texcomp.dll")
     args = parser.parse_args()
     build_forest_scene(
         args.forest_root,
@@ -1891,6 +2323,9 @@ def main() -> None:
         total_trees=args.trees,
         include_dropship=args.include_dropship,
         force_rebake_terrain=not args.reuse_terrain_splat,
+        use_ktx2=not args.no_ktx2,
+        force_ktx2=args.force_ktx2,
+        ispc_texcomp_dll=args.ispc_texcomp_dll,
     )
 
 
