@@ -172,12 +172,36 @@ bool projectWorldAabbToVSM(
     return true;
 }
 
+bool vsmVoxelDirtyLevelBounds(uint level, out uint2 dirtyLow, out uint2 dirtyHigh)
+{
+    dirtyLow = uint2(0u, 0u);
+    dirtyHigh = uint2(0xffffffffu, 0xffffffffu);
+    if (level >= gPush.clipmapCount) { return true; }
+    if (gPush.statisticsBuffer != 0xffffffffu) {
+        let stats = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(gPush.statisticsBuffer));
+        if (stats[16] == 0u) { return false; }
+    }
+    if (gPush.ownersBuffer != 0xffffffffu && gPush.pageHierarchyLevelWords > 0u) {
+        let owners = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(gPush.ownersBuffer));
+        uint hBase = gPush.pageHierarchyOffset + level * gPush.pageHierarchyLevelWords;
+        dirtyLow = uint2(owners[hBase], owners[hBase + 1u]);
+        dirtyHigh = uint2(owners[hBase + 2u], owners[hBase + 3u]);
+        if (any(dirtyLow > dirtyHigh)) { return false; }
+    }
+    return true;
+}
+
 bool levelHasAnyDirtyPage(
+    uint level,
     float3 worldMin,
     float3 worldMax,
     VirtualShadowMapProjection proj,
     StructuredBuffer<uint4> pages)
 {
+    uint2 dirtyLow, dirtyHigh;
+    if (!vsmVoxelDirtyLevelBounds(level, dirtyLow, dirtyHigh)) {
+        return false;
+    }
     float2 ndcMin, ndcMax;
     if (!projectWorldAabbToVSM(worldMin, worldMax, proj, ndcMin, ndcMax)) {
         return false;
@@ -187,6 +211,9 @@ bool levelHasAnyDirtyPage(
     float2 pageFMax = (ndcMax * 0.5 + 0.5) * float(pagesPerAxis);
     uint2 pMin = uint2(clamp(floor(pageFMin), 0.0, float(pagesPerAxis - 1u)));
     uint2 pMax = uint2(clamp(floor(pageFMax), 0.0, float(pagesPerAxis - 1u)));
+    pMin = max(pMin, dirtyLow);
+    pMax = min(pMax, dirtyHigh);
+    if (any(pMin > pMax)) { return false; }
 
     for (uint py = pMin.y; py <= pMax.y; ++py) {
         for (uint px = pMin.x; px <= pMax.x; ++px) {
@@ -298,6 +325,11 @@ void emitVSMClusterBricksForLevels(
             float2 pageFMax = (ndcMax * 0.5 + 0.5) * float(pagesPerAxis);
             uint2 pMin = uint2(clamp(floor(pageFMin), 0.0, float(pagesPerAxis - 1u)));
             uint2 pMax = uint2(clamp(floor(pageFMax), 0.0, float(pagesPerAxis - 1u)));
+            uint2 dirtyLow, dirtyHigh;
+            if (!vsmVoxelDirtyLevelBounds(level, dirtyLow, dirtyHigh)) { continue; }
+            pMin = max(pMin, dirtyLow);
+            pMax = min(pMax, dirtyHigh);
+            if (any(pMin > pMax)) { continue; }
 
             for (uint py = pMin.y; py <= pMax.y; ++py) {
                 for (uint px = pMin.x; px <= pMax.x; ++px) {
@@ -375,7 +407,7 @@ void emitVSMVoxelInstanceQuads(
         float3 worldCenter = w0 * localCenter.x + w1 * localCenter.y + w2 * localCenter.z + w3;
         float maxScale = max(max(length(w0), length(w1)), max(length(w2), 1e-4));
         float worldRadius = max(cluster.boundsRadius, cluster.voxelSize * 2.0) * maxScale + cluster.voxelSize * maxScale;
-        if (levelHasAnyDirtyPage(worldCenter - worldRadius, worldCenter + worldRadius, projections[lane], pages)) {
+        if (levelHasAnyDirtyPage(lane, worldCenter - worldRadius, worldCenter + worldRadius, projections[lane], pages)) {
             InterlockedOr(sFineLevelMask, 1u << lane);
         }
     }
@@ -434,7 +466,7 @@ void emitVSMAssemblyVoxelQuads(
         // Skip sub-half-texel orthographic casters (e.g. 1-2m shrubs on coarse clipmaps or
         // trees on a 50m/texel scene-wide coarse page) before emitting hundreds of voxel quads.
         bool subTexelOrtho = !perspective && (worldRadius * 2.0 < proj.metric.y * 0.5);
-        if (!subTexelOrtho && levelHasAnyDirtyPage(worldCenter - worldRadius, worldCenter + worldRadius, proj, pages)) {
+        if (!subTexelOrtho && levelHasAnyDirtyPage(lane, worldCenter - worldRadius, worldCenter + worldRadius, proj, pages)) {
             bool useUfar = hasUfar && (!hasFine || isCoarse ||
                 (!perspective && proj.metric.y >= ufarVoxelSize * 0.45));
             if (useUfar) {
@@ -490,10 +522,21 @@ void vsmVoxelBuildWorkMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex
     }
 
     uint instIdx = groupID.x + groupID.y * 65535u;
+    let pages = resolveUniform(ResourceHandle<StructuredBuffer<uint4>>(gPush.pagesBuffer));
+    if (gPush.statisticsBuffer != 0xffffffffu) {
+        let stats = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(gPush.statisticsBuffer));
+        if (stats[16] == 0u) {
+            uint coarsePage = gPush.clipmapCount * gPush.virtualPagesPerAxis * gPush.virtualPagesPerAxis;
+            bool coarseDirty = coarsePage < gPush.totalPages &&
+                ((pages[coarsePage].y & 2u) != 0u) &&
+                ((pages[coarsePage].w & gPush.dirtyBitMask) != 0u) &&
+                (pages[coarsePage].x < gPush.physicalPageCount);
+            if (!coarseDirty) { return; }
+        }
+    }
     let clusters = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelCluster>>(gPush.clustersBuffer));
     let bricks = resolveUniform(ResourceHandle<StructuredBuffer<StreamVoxelBrick>>(gPush.bricksBuffer));
     let projections = resolveUniform(ResourceHandle<StructuredBuffer<VirtualShadowMapProjection>>(gPush.projectionsBuffer));
-    let pages = resolveUniform(ResourceHandle<StructuredBuffer<uint4>>(gPush.pagesBuffer));
     let workQuads = resolveUniform(ResourceHandle<RWStructuredBuffer<StreamVoxelVSMQuad>>(gPush.workQuadsBuffer));
 
     if (gPush.phase == 1u) {

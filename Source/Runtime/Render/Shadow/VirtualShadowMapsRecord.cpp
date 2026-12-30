@@ -134,7 +134,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
     const bool parallelStreamLOD = singleScanStreamLOD && settings.parallelStreamLOD && caps.computeSubgroupBallotArithmetic;
     static_assert((1u << kVSMLODStreamClusterShift) % 64u == 0u);
     const bool directBuildGroupLOD = settings.directBuildGroupLOD && gpuLOD && casters.streamed &&
-        packedRasterWork && !compactBuild && !settings.cacheLayering;
+        packedRasterWork && !settings.cacheLayering;
     const bool dirtyPageHierarchy = !singlePage && (settings.dirtyPageHierarchy || instanceBuild);
     if (light.type == VirtualShadowMapLightType::PointFace && settings.filter != VirtualShadowMapFilter::Hard && !deferProjection) {
         log += "Filtered point VSM requires six deferred faces before project().\n";
@@ -214,7 +214,8 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         state->leases.insert(state->leases.end(), poolFrame->storage->leases.begin(), poolFrame->storage->leases.end());
     }
     state->externalOutput = output != nullptr;
-    push.projectionFlags = output && output->sharedPointLayer ? kVSMSharedPointLayer : 0u;
+    push.projectionFlags = (output && output->sharedPointLayer ? kVSMSharedPointLayer : 0u) |
+        (settings.collectProjectionStatistics ? 0u : kVSMProjectionSkipStatistics);
     push.triangleCount = casters.triangleCapacity;
     push.clipmapCount = settings.clipmapCount;
     push.virtualPagesPerAxis = settings.virtualPagesPerAxis;
@@ -286,8 +287,9 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
     const bool staticPageHZB = layered && directional;
     const bool receiverMask = layered && directional &&
         push.filterMode == uint32_t(VirtualShadowMapFilter::SMRT);
-    std::array<uint32_t, kVSMCoarseRasterDispatchGroups + 1> cacheDiagnostics{};
+    std::array<uint32_t, kVSMMinInstanceTexelsBits + 1> cacheDiagnostics{};
     cacheDiagnostics[kVSMCoarseRasterQueue] = coarseQueueHandle;
+    cacheDiagnostics[kVSMMinInstanceTexelsBits] = std::bit_cast<uint32_t>(std::max(settings.minInstanceTexels, 0.0f));
     cacheDiagnostics[50] = UINT32_MAX;
     cacheDiagnostics[kVSMCacheInstanceTable] = casters.instanceTable;
     cacheDiagnostics[kVSMCacheInstanceCount] = static_cast<uint32_t>(casters.states.size());
@@ -809,6 +811,8 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         }
     }
     bool reuseLODSelection = false;
+    bool packedViewLOD = false;
+    uint32_t lodDispatchInstances = 0u;
     const uint32_t currentPageTableSerial = gpuLOD ? casters.gpuLOD->pageTableMutationSerial : 0u;
     const bool currentRequestsEnabled = gpuLOD && casters.gpuLOD->context.requestsEnabled != 0u;
     if (gpuLOD) {
@@ -819,21 +823,34 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         context.maxWorldError = 0.5f * settings.shadowBias;
         context.worldErrorTexels = directional ? settings.shadowLODWorldErrorTexels : 0.f;
         context.fineWorldErrorTexels = directional ? settings.shadowLODFineWorldErrorTexels : 0.f;
-        context.previousValid = reuse && cache_->lodSelection && cache_->lodLayoutKey == casters.gpuLOD->layoutKey;
+        const bool collectLODStats = settings.collectLODStatistics;
+        packedViewLOD = !collectLODStats && parallelStreamLOD && singleScanStreamLOD &&
+            casters.gpuLOD->maxGroupCount <= 32u && context.viewCount <= 32u && caps.subgroupSize >= 32u;
+        context.packedViewMask = packedViewLOD ? 1u : 0u;
+        context.previousValid = reuse && cache_->lodSelection &&
+            cache_->lodLayoutKey == casters.gpuLOD->layoutKey &&
+            cache_->lodPackedViewMask == packedViewLOD;
         context.previous = UINT32_MAX;
         const bool projectionsUnchanged = reuse &&
             cache_->projections.size() == projections.size() &&
             std::memcmp(cache_->projections.data(), projections.data(),
                 projections.size() * sizeof(ShadowProjection)) == 0;
+        context.alwaysSelectedClusterBase = casters.gpuLOD->dynamicClusterCount;
+        lodDispatchInstances = (!collectLODStats && context.previousValid)
+            ? casters.gpuLOD->dynamicInstanceCount : context.instanceCount;
+        context.dispatchInstanceCount = lodDispatchInstances;
         reuseLODSelection = context.previousValid && unchangedCasters && projectionsUnchanged &&
-            cache_->lodStatistics &&
+            (!collectLODStats || cache_->lodStatistics) &&
             cache_->lodPageTableSerial == currentPageTableSerial &&
             cache_->lodRequestsEnabled == currentRequestsEnabled &&
             cache_->settings.shadowLODErrorTexels == settings.shadowLODErrorTexels &&
             cache_->settings.shadowLODWorldErrorTexels == settings.shadowLODWorldErrorTexels &&
             cache_->settings.shadowLODFineWorldErrorTexels == settings.shadowLODFineWorldErrorTexels &&
             (!currentRequestsEnabled || !casters.gpuLOD->stream ||
-                (cache_->lodPageRequests && cache_->lodPageCount == casters.gpuLOD->pageCount));
+                (cache_->lodPageRequests && cache_->lodPageCount == casters.gpuLOD->pageCount &&
+                 (!sharedPhysicalPool ||
+                  (!poolFrame->lodPageRequestsDispatched &&
+                   (!poolFrame->lodPageRequestsCopied || poolFrame->lodPageRequestsSource == cache_->lodPageRequests)))));
         state->resources->lodSelectionReused = reuseLODSelection;
         if (reuseLODSelection && currentRequestsEnabled && casters.gpuLOD->stream) {
             state->resources->lodPageRequestsOwner = cache_->lodPageRequestsOwner;
@@ -841,11 +858,14 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             state->resources->lodPageCount = cache_->lodPageCount;
         }
         auto acquireLOD = [&](size_t slot, uint64_t words, std::shared_ptr<Buffer>& target,
-            uint32_t& handle, bool upload = false, uint32_t stride = sizeof(uint32_t), const Buffer* exclude = nullptr) -> Result<> {
+            uint32_t& handle, bool upload = false, uint32_t stride = sizeof(uint32_t), const Buffer* exclude = nullptr,
+            bool transferDst = false) -> Result<> {
             const auto mode = upload ? ResourcePool::ReuseMode::HostComplete :
-                slot == 19 ? ResourcePool::ReuseMode::DevicePingPong : ResourcePool::ReuseMode::DeviceSequential;
+                (slot == 19 || slot == 21) ? ResourcePool::ReuseMode::DevicePingPong : ResourcePool::ReuseMode::DeviceSequential;
+            const BufferUsageBits usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource |
+                (transferDst ? BufferUsageBits::TransferDestination : BufferUsageBits::None);
             auto buffer = pool_->buffer(slot, {.size = std::max<uint64_t>(words, 1) * sizeof(uint32_t), .structureStride = stride,
-                .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource,
+                .usage = usage,
                 .memoryLocation = upload ? MemoryLocation::HostUpload : MemoryLocation::Device},
                 commands, completion, mode, exclude);
             if (!buffer) { return std::unexpected(buffer.error()); }
@@ -857,17 +877,23 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         };
         const uint64_t lodChangeBaseWords = uint64_t(context.viewCount) * context.instanceCount;
         const uint64_t lodChangeSummaryWords = uint64_t(context.viewCount) + 1u;
-        const uint64_t lodChangeTotalWords = lodChangeBaseWords + lodChangeSummaryWords;
+        const uint64_t lodChangeCompactWords = uint64_t(context.viewCount) * kVirtualShadowMapLODCompactChangedPerView;
+        const uint64_t lodChangeTotalWords = lodChangeBaseWords + lodChangeSummaryWords + lodChangeCompactWords;
+        const uint64_t lodStatisticsWords = uint64_t(context.viewCount) * kVirtualShadowMapLODStatisticsWords;
         if (reuseLODSelection) {
             state->resources->lodSelection = cache_->lodSelection;
             auto selLease = state->registry->storageBuffer(*state->resources->lodSelection);
             if (!selLease) { return std::unexpected(selLease.error()); }
             context.selected = selLease->shaderIndex(); state->leases.push_back(*selLease);
 
-            state->resources->lodStatistics = cache_->lodStatistics;
-            auto statLease = state->registry->storageBuffer(*state->resources->lodStatistics);
-            if (!statLease) { return std::unexpected(statLease.error()); }
-            context.statistics = statLease->shaderIndex(); state->leases.push_back(*statLease);
+            if (collectLODStats) {
+                state->resources->lodStatistics = cache_->lodStatistics;
+                auto statLease = state->registry->storageBuffer(*state->resources->lodStatistics);
+                if (!statLease) { return std::unexpected(statLease.error()); }
+                context.statistics = statLease->shaderIndex(); state->leases.push_back(*statLease);
+            } else {
+                context.statistics = UINT32_MAX;
+            }
 
             if (cache_->lodZeroChanges &&
                 cache_->lodZeroChanges->desc().size >= std::max<uint64_t>(lodChangeTotalWords, 1) * sizeof(uint32_t)) {
@@ -876,36 +902,64 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
                 if (!chgLease) { return std::unexpected(chgLease.error()); }
                 context.changed = chgLease->shaderIndex(); state->leases.push_back(*chgLease);
             } else {
-                if (auto r = acquireLOD(20, lodChangeTotalWords, state->resources->lodChanges, context.changed, true); !r) {
-                    return std::unexpected(r.error());
-                }
-                void* zeroData = state->resources->lodChanges->map();
+                // One-time read-only zeroed change table kept outside slot 20 so Device lodChanges never aliases it.
+                auto zeroBuf = device.createBuffer({.size = std::max<uint64_t>(lodChangeTotalWords, 1) * sizeof(uint32_t),
+                    .structureStride = sizeof(uint32_t),
+                    .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource,
+                    .memoryLocation = MemoryLocation::HostUpload});
+                if (!zeroBuf) { return std::unexpected(zeroBuf.error()); }
+                void* zeroData = (*zeroBuf)->map();
                 if (!zeroData) { return makeError(Error::Failure); }
                 std::memset(zeroData, 0, size_t(std::max<uint64_t>(lodChangeTotalWords, 1) * sizeof(uint32_t)));
-                state->resources->lodChanges->flush(); state->resources->lodChanges->unmap();
+                (*zeroBuf)->flush(); (*zeroBuf)->unmap();
+                state->resources->lodChanges = std::move(*zeroBuf);
+                auto chgLease = state->registry->storageBuffer(*state->resources->lodChanges);
+                if (!chgLease) { return std::unexpected(chgLease.error()); }
+                context.changed = chgLease->shaderIndex(); state->leases.push_back(*chgLease);
             }
         } else {
             if (auto r = acquireLOD(18, uint64_t(context.viewCount) * context.groupStateCount,
                 state->resources->lodGroupStates, context.groupStates); !r) { return std::unexpected(r.error()); }
-            if (auto r = acquireLOD(19, uint64_t(context.viewCount) * context.clusterCount,
+            const uint64_t lodSelectionWords = packedViewLOD
+                ? uint64_t(context.clusterCount)
+                : uint64_t(context.viewCount) * context.clusterCount;
+            if (auto r = acquireLOD(19, lodSelectionWords,
                 state->resources->lodSelection, context.selected, false, sizeof(uint32_t),
                 context.previousValid ? cache_->lodSelection.get() : nullptr); !r) { return std::unexpected(r.error()); }
+            // Keep lodChanges and lodStatistics in Device VRAM so vsmLODSelectMain
+            // atomics never cross PCIe to HostUpload memory.
             if (auto r = acquireLOD(20, lodChangeTotalWords,
-                state->resources->lodChanges, context.changed, true); !r) { return std::unexpected(r.error()); }
-            auto* changeData = static_cast<uint32_t*>(state->resources->lodChanges->map());
-            if (!changeData) { return makeError(Error::Failure); }
-            std::fill_n(changeData + lodChangeBaseWords, size_t(lodChangeSummaryWords), 0u);
-            state->resources->lodChanges->flush(); state->resources->lodChanges->unmap();
-            if (auto r = acquireLOD(21, uint64_t(context.viewCount) * kVirtualShadowMapLODStatisticsWords,
-                state->resources->lodStatistics, context.statistics, true); !r) { return std::unexpected(r.error()); }
-            auto* statistics = static_cast<uint32_t*>(state->resources->lodStatistics->map());
-            if (!statistics) { return makeError(Error::Failure); }
-            std::fill_n(statistics, size_t(context.viewCount) * kVirtualShadowMapLODStatisticsWords, 0u);
-            for (uint32_t viewIndex = 0; viewIndex < context.viewCount; ++viewIndex) {
-                auto* row = statistics + viewIndex * kVirtualShadowMapLODStatisticsWords;
-                row[0] = 3; row[1] = 1; row[2] = 1;
+                state->resources->lodChanges, context.changed, false, sizeof(uint32_t), nullptr, true); !r) {
+                return std::unexpected(r.error());
             }
-            state->resources->lodStatistics->flush(); state->resources->lodStatistics->unmap();
+            if (collectLODStats) {
+                if (auto r = acquireLOD(21, lodStatisticsWords,
+                    state->resources->lodStatistics, context.statistics, false, sizeof(uint32_t),
+                    reuse && cache_->lodStatistics ? cache_->lodStatistics.get() : nullptr, true); !r) {
+                    return std::unexpected(r.error());
+                }
+            } else {
+                context.statistics = UINT32_MAX;
+            }
+            const uint64_t initWords = (collectLODStats ? lodStatisticsWords : 0u) + lodChangeSummaryWords;
+            auto staging = pool_->buffer(ResourcePool::kLODInitStaging, {
+                .size = std::max<uint64_t>(initWords, 1) * sizeof(uint32_t),
+                .structureStride = sizeof(uint32_t),
+                .usage = BufferUsageBits::TransferSource,
+                .memoryLocation = MemoryLocation::HostUpload},
+                commands, completion, ResourcePool::ReuseMode::HostComplete);
+            if (!staging) { return std::unexpected(staging.error()); }
+            state->resources->lodInitStaging = std::move(*staging);
+            auto* initData = static_cast<uint32_t*>(state->resources->lodInitStaging->map());
+            if (!initData) { return makeError(Error::Failure); }
+            std::fill_n(initData, size_t(initWords), 0u);
+            if (collectLODStats) {
+                for (uint32_t viewIndex = 0; viewIndex < context.viewCount; ++viewIndex) {
+                    auto* row = initData + viewIndex * kVirtualShadowMapLODStatisticsWords;
+                    row[0] = 3; row[1] = 1; row[2] = 1;
+                }
+            }
+            state->resources->lodInitStaging->flush(); state->resources->lodInitStaging->unmap();
             if (context.previousValid) {
                 auto lease = state->registry->storageBuffer(*cache_->lodSelection);
                 if (!lease) { return std::unexpected(lease.error()); }
@@ -1555,39 +1609,125 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
     if (gpuLOD) {
         if (reuseLODSelection) {
             commands.hostWriteBarrier();
-            const std::array lodReady{
-                BufferBarrierDesc{.buffer = state->resources->lodSelection.get(),
-                    .before = {PipelineStageBits::AllCommands, AccessBits::MemoryWrite},
-                    .after = {PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization | PipelineStageBits::Transfer,
-                        AccessBits::ShaderRead | AccessBits::TransferRead}},
-                BufferBarrierDesc{.buffer = state->resources->lodStatistics.get(),
+            if (currentRequestsEnabled && casters.gpuLOD->stream &&
+                state->resources->lodPageRequests && casters.gpuLOD->pageRequests &&
+                state->resources->lodPageRequests != casters.gpuLOD->pageRequests &&
+                (!sharedPhysicalPool || !poolFrame->lodPageRequestsCopied)) {
+                const uint64_t reqBytes = uint64_t(casters.gpuLOD->pageCount) * sizeof(uint32_t);
+                if (reqBytes != 0) {
+                    if (auto r = commands.retainResource(state->resources->lodPageRequestsOwner); !r) {
+                        return std::unexpected(r.error());
+                    }
+                    const std::array reqCopyPre{
+                        BufferBarrierDesc{.buffer = state->resources->lodPageRequests,
+                            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryWrite},
+                            .after = {PipelineStageBits::Transfer, AccessBits::TransferRead},
+                            .range = {0, reqBytes}},
+                        BufferBarrierDesc{.buffer = casters.gpuLOD->pageRequests,
+                            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+                            .after = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                            .range = {0, reqBytes}},
+                    };
+                    if (auto r = commands.synchronize({.buffers = reqCopyPre}); !r) { return std::unexpected(r.error()); }
+                    auto srcReq = state->resources->lodPageRequests->slice({0, reqBytes});
+                    auto dstReq = casters.gpuLOD->pageRequests->slice({0, reqBytes});
+                    if (!srcReq || !dstReq) { return makeError(Error::Failure); }
+                    if (auto r = commands.copyBuffer(*srcReq, *dstReq); !r) { return std::unexpected(r.error()); }
+                    const BufferBarrierDesc reqCopyPost{.buffer = casters.gpuLOD->pageRequests,
+                        .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                        .after = {PipelineStageBits::ComputeShader | PipelineStageBits::Transfer,
+                            AccessBits::ShaderRead | AccessBits::ShaderWrite | AccessBits::TransferRead},
+                        .range = {0, reqBytes}};
+                    if (auto r = commands.synchronize({.buffers = {&reqCopyPost, 1}}); !r) { return std::unexpected(r.error()); }
+                }
+                if (sharedPhysicalPool) {
+                    poolFrame->lodPageRequestsCopied = true;
+                    poolFrame->lodPageRequestsSource = state->resources->lodPageRequests;
+                }
+            }
+            std::vector<BufferBarrierDesc> lodReady;
+            lodReady.push_back({.buffer = state->resources->lodSelection.get(),
+                .before = {PipelineStageBits::AllCommands, AccessBits::MemoryWrite},
+                .after = {PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization | PipelineStageBits::Transfer,
+                    AccessBits::ShaderRead | AccessBits::TransferRead}});
+            if (state->resources->lodStatistics) {
+                lodReady.push_back({.buffer = state->resources->lodStatistics.get(),
                     .before = {PipelineStageBits::AllCommands, AccessBits::MemoryWrite},
                     .after = {PipelineStageBits::ComputeShader | PipelineStageBits::Transfer,
-                        AccessBits::ShaderRead | AccessBits::TransferRead}},
-            };
+                        AccessBits::ShaderRead | AccessBits::TransferRead}});
+            }
             if (auto r = commands.synchronize({.buffers = lodReady}); !r) { return std::unexpected(r.error()); }
         } else {
+            if (sharedPhysicalPool && currentRequestsEnabled && casters.gpuLOD->stream) {
+                poolFrame->lodPageRequestsDispatched = true;
+            }
             auto lodGpu = gpuProfiler ? gpuProfiler->profileScope(commands, "VSM per-view hierarchy LOD") : RenderGraphExecutionContext::ProfileScope{};
             commands.hostWriteBarrier();
+            const uint32_t lodViewCount = push.clipmapCount + 1u;
+            const bool hasLODStats = state->resources->lodStatistics != nullptr;
+            const uint64_t lodStatsBytes = hasLODStats ? uint64_t(lodViewCount) * kVirtualShadowMapLODStatisticsWords * sizeof(uint32_t) : 0u;
+            const uint64_t lodChangeBaseBytes = uint64_t(lodViewCount) * casters.gpuLOD->context.instanceCount * sizeof(uint32_t);
+            const uint64_t lodChangeSummaryBytes = uint64_t(lodViewCount + 1u) * sizeof(uint32_t);
+            std::vector<BufferBarrierDesc> initToTransfer;
+            if (hasLODStats) {
+                initToTransfer.push_back({.buffer = state->resources->lodStatistics.get(),
+                    .before = {PipelineStageBits::ComputeShader | PipelineStageBits::Transfer,
+                        AccessBits::ShaderRead | AccessBits::ShaderWrite | AccessBits::TransferRead | AccessBits::TransferWrite},
+                    .after = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                    .range = {0, lodStatsBytes}});
+            }
+            initToTransfer.push_back({.buffer = state->resources->lodChanges.get(),
+                .before = {PipelineStageBits::ComputeShader | PipelineStageBits::Transfer,
+                    AccessBits::ShaderRead | AccessBits::ShaderWrite | AccessBits::TransferRead | AccessBits::TransferWrite},
+                .after = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                .range = {lodChangeBaseBytes, lodChangeSummaryBytes}});
+            if (auto r = commands.synchronize({.buffers = initToTransfer}); !r) { return std::unexpected(r.error()); }
+            if (hasLODStats) {
+                auto srcStats = state->resources->lodInitStaging->slice({0, lodStatsBytes});
+                auto dstStats = state->resources->lodStatistics->slice({0, lodStatsBytes});
+                if (!srcStats || !dstStats) { return makeError(Error::Failure); }
+                if (auto r = commands.copyBuffer(*srcStats, *dstStats); !r) { return std::unexpected(r.error()); }
+            }
+            auto srcSummary = state->resources->lodInitStaging->slice({lodStatsBytes, lodChangeSummaryBytes});
+            auto dstSummary = state->resources->lodChanges->slice({lodChangeBaseBytes, lodChangeSummaryBytes});
+            if (!srcSummary || !dstSummary) { return makeError(Error::Failure); }
+            if (auto r = commands.copyBuffer(*srcSummary, *dstSummary); !r) { return std::unexpected(r.error()); }
+
             std::vector<BufferBarrierDesc> lodReady;
-            for (const auto& buffer : {state->resources->lodGroupStates, state->resources->lodSelection, state->resources->lodChanges}) {
-                lodReady.push_back({.buffer = buffer.get(),
-                    .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+            lodReady.push_back({.buffer = state->resources->lodGroupStates.get(),
+                .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite},
+                .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}});
+            lodReady.push_back({.buffer = state->resources->lodSelection.get(),
+                .before = {PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization | PipelineStageBits::Transfer,
+                    AccessBits::ShaderRead | AccessBits::ShaderWrite | AccessBits::TransferRead},
+                .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}});
+            lodReady.push_back({.buffer = state->resources->lodChanges.get(),
+                .before = {PipelineStageBits::Transfer | PipelineStageBits::ComputeShader,
+                    AccessBits::TransferWrite | AccessBits::ShaderRead | AccessBits::ShaderWrite},
+                .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}});
+            if (hasLODStats) {
+                lodReady.push_back({.buffer = state->resources->lodStatistics.get(),
+                    .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
                     .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}});
             }
             if (reuse && cache_->lodSelection) {
                 lodReady.push_back({.buffer = cache_->lodSelection.get(),
-                    .before = {PipelineStageBits::AllCommands, AccessBits::MemoryWrite},
+                    .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
                     .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead}});
             }
             if (auto r = commands.synchronize({.buffers = lodReady}); !r) { return std::unexpected(r.error()); }
-            for (uint32_t base = 0; base < casters.gpuLOD->context.instanceCount; base += kDrawBatchSize) {
+            const uint32_t lodBatchStep = parallelStreamLOD ? kDrawBatchSize : (kDrawBatchSize * 64u);
+            const uint32_t lodDispatchViews = packedViewLOD ? 1u : (push.clipmapCount + 1u);
+            for (uint32_t base = 0; base < lodDispatchInstances; base += lodBatchStep) {
                 auto lodPush = push; lodPush.workBase = base;
+                const uint32_t batchCount = std::min(lodBatchStep, lodDispatchInstances - base);
+                const uint32_t groupsX = parallelStreamLOD ? batchCount : ((batchCount + 63u) / 64u);
                 if (auto r = commands.bindExecution(state->programs->selectLOD->execution(), &lodPush, sizeof(lodPush)); !r) { return std::unexpected(r.error()); }
-                if (auto r = commands.dispatch(std::min(kDrawBatchSize, casters.gpuLOD->context.instanceCount - base), push.clipmapCount + 1); !r) { return std::unexpected(r.error()); }
+                if (auto r = commands.dispatch(groupsX, lodDispatchViews); !r) { return std::unexpected(r.error()); }
             }
             lodReady.clear();
             for (const auto& buffer : {state->resources->lodSelection, state->resources->lodChanges, state->resources->lodStatistics}) {
+                if (!buffer) { continue; }
                 lodReady.push_back({.buffer = buffer.get(), .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
                     .after = {PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization | PipelineStageBits::Transfer,
                         AccessBits::ShaderRead | AccessBits::ShaderWrite | AccessBits::TransferRead}});
@@ -1743,6 +1883,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             frameCtx->retain(patchShadowRasterizer);
         }
     }
+    state->streamCandidateJob = casters.streamCandidateJob;
     state->finish = [=, state = state.get(), &commands]() -> Result<> {
         auto& push = state->push;
         CPUProfileScope totals(profiler, "Record VSM build and raster");
@@ -1787,6 +1928,20 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             gpuProfiler->profileScope(commands, instanceBuild ? "VSM build instance cull" : compactBuild ? "VSM build compact" : "VSM build direct") :
             RenderGraphExecutionContext::ProfileScope{};
         const bool buildTriangles = !singlePage && push.triangleCount && enabled;
+        if (buildTriangles && state->streamCandidateJob.valid()) {
+            const VirtualShadowMapStreamCandidateFaceGate faceGate{
+                .statisticsHandle = layered ? UINT32_MAX : push.statistics,
+                .pagesHandle = push.pages,
+                .coarsePage = push.totalPages - 1u,
+                .dirtyBitMask = layered ? (2u | 8u) : 2u};
+            if (auto r = recordVirtualShadowMapStreamCandidateJob(
+                    commands, *state->registry, state->streamCandidateJob, {&faceGate, 1}, gpuProfiler); !r) {
+                return std::unexpected(r.error());
+            }
+            if (auto r = state->registry->bind(commands, state->leases); !r) {
+                return std::unexpected(r.error());
+            }
+        }
         if (buildTriangles) {
             // A merge-only frame can directly select its short cluster list on GPU.
             const uint32_t groups = instanceBuild ? std::max(cacheDiagnostics[kVSMCacheInstanceCount],
@@ -1976,10 +2131,19 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
             StreamVoxelVSMInputs voxelVsmInputs{};
             const bool renderVsmVoxels = enabled && voxelRasterizer && voxelCasters.valid();
             if (renderVsmVoxels) {
+                const uint32_t paddedAxis = std::bit_ceil(std::max(1u, push.virtualPagesPerAxis));
+                const uint32_t voxPageHierarchyLevelWords = 4u + (paddedAxis * paddedAxis - 1u) / 3u;
+                const uint32_t voxPageHierarchyOffset = push.physicalPageCount * 2u + push.totalPages +
+                    (push.totalPages + 255u) / 256u + (push.totalPages + 31u) / 32u +
+                    (receiverMask ? push.totalPages * 2u : 0u);
                 voxelVsmInputs = StreamVoxelVSMInputs{
                     .voxels = voxelCasters,
                     .projections = state->resources->buffers[5].get(),
                     .pages = state->resources->buffers[1].get(),
+                    .statistics = !staticPass ? state->resources->buffers[4].get() : nullptr,
+                    .owners = (dirtyPageHierarchy && !staticPass) ? state->resources->buffers[9].get() : nullptr,
+                    .pageHierarchyOffset = voxPageHierarchyOffset,
+                    .pageHierarchyLevelWords = voxPageHierarchyLevelWords,
                     .clipmapCount = push.clipmapCount,
                     .virtualPagesPerAxis = push.virtualPagesPerAxis,
                     .physicalPagesX = push.physicalPagesX,
@@ -2225,16 +2389,8 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         if (auto r = state->finish(); !r) { return std::unexpected(r.error()); }
         state->finish = {};
         if (gpuLOD && casters.gpuLOD->stream) {
-            if (reuseLODSelection) {
-                if (state->resources->lodPageRequests) {
-                    if (auto r = commands.retainResource(state->resources->lodPageRequestsOwner); !r) { return std::unexpected(r.error()); }
-                    if (auto r = casters.gpuLOD->stream->cmdCollectShadowPageRequests(commands,
-                        *state->resources->lodPageRequests, state->resources->lodPageCount); !r) { return std::unexpected(r.error()); }
-                }
-            } else {
-                if (auto r = casters.gpuLOD->stream->cmdCollectShadowPageRequests(commands,
-                    *casters.gpuLOD->pageRequests, casters.gpuLOD->pageCount); !r) { return std::unexpected(r.error()); }
-            }
+            if (auto r = casters.gpuLOD->stream->cmdCollectShadowPageRequests(commands,
+                *casters.gpuLOD->pageRequests, casters.gpuLOD->pageCount); !r) { return std::unexpected(r.error()); }
         }
     }
     phase.next("Prepare VSM cache snapshot");
@@ -2254,11 +2410,12 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         next->lodStatistics = state->resources->lodStatistics;
         next->lodZeroChanges = reuseLODSelection ? state->resources->lodChanges :
             (reuse && cache_->lodZeroChanges ? cache_->lodZeroChanges : nullptr);
-        next->lodPageRequestsOwner = gpuLOD ? (reuseLODSelection ? cache_->lodPageRequestsOwner : casters.gpuLOD->owner) : nullptr;
-        next->lodPageRequests = gpuLOD ? (reuseLODSelection ? cache_->lodPageRequests : casters.gpuLOD->pageRequests) : nullptr;
+        next->lodPageRequestsOwner = gpuLOD ? casters.gpuLOD->owner : nullptr;
+        next->lodPageRequests = gpuLOD ? casters.gpuLOD->pageRequests : nullptr;
         next->lodPageTableSerial = currentPageTableSerial;
         next->lodPageCount = gpuLOD ? casters.gpuLOD->pageCount : 0u;
         next->lodRequestsEnabled = currentRequestsEnabled;
+        next->lodPackedViewMask = packedViewLOD;
         next->lodLayoutKey = gpuLOD ? casters.gpuLOD->layoutKey : 0;
         next->casterOwner = casters.owner;
         next->casters = sharedPhysicalPool ? poolFrame->casters : unchangedCasters ? cache_->casters :

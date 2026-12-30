@@ -224,6 +224,7 @@ Result<> MeshletStreamRuntime::syncRuntimeScene(
     runtimeRenderNodeIndices_.assign(
         runtimeRenderNodeIndices.begin(),
         runtimeRenderNodeIndices.end());
+    ++runtimeRenderNodeRevision_;
     return {};
 }
 

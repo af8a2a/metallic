@@ -720,6 +720,7 @@ void MeshletStreamRuntime::setStreamAssemblyView(const StreamAssemblyBindingView
     streamAssemblyView_ = view;
     if (changed) {
         ++streamAssemblyRevision_;
+        rebuildShadowTrianglePageMask();
         if (quiescentCutState_) { quiescentCutState_->invalidate(); }
         if (assemblyRayShadowCache_) { assemblyRayShadowCache_->expandedValid = false; assemblyRayShadowCache_->tlasValid = false; }
     }
@@ -918,6 +919,7 @@ void MeshletStreamRuntime::setStreamVoxelView(const StreamVoxelBindingView& view
     streamVoxelView_ = view;
     if (changed) {
         ++streamVoxelRevision_;
+        rebuildShadowTrianglePageMask();
         if (quiescentCutState_) {
             quiescentCutState_->invalidate();
         }
@@ -1729,8 +1731,12 @@ MeshletStreamShadowGeometryView MeshletStreamRuntime::shadowGeometryResources() 
     return {.instanceBuffer = effectiveInstances, .pageBuffer = pageBuffer_.get(),
         .pageTableBuffer = pageTableBuffer_.get(), .asset = &asset_,
         .pageBufferBytes = static_cast<uint32_t>(residency_.pageBufferSize()),
-        .runtimeRenderNodeIndices = runtimeRenderNodeIndices_, .publishedRegionInstances = publishedRegionInstances_,
-        .geometryRevision = shadowGeometryRevision_, .pageTableMutationSerial = pageTableMutationSerial_,
+        .runtimeRenderNodeIndices = runtimeRenderNodeIndices_,
+        .runtimeRenderNodeRevision = runtimeRenderNodeRevision_,
+        .publishedRegionInstances = publishedRegionInstances_,
+        .publishedRegionRevision = regionPublicationRevision_,
+        .geometryRevision = shadowGeometryRevision_,
+        .pageTableMutationSerial = shadowTrianglePageTableMutationSerial_,
         .instanceStateRevision = shadingStateRevision_,
         .skinning = streamSkinningView_,
         .skinningRevision = streamSkinningRevision_,
@@ -1925,7 +1931,7 @@ uint64_t MeshletStreamRuntime::shadingRevision() const
     return shadingStateRevision_;
 }
 
-void MeshletStreamRuntime::advancePageTableMutationSerial()
+void MeshletStreamRuntime::advancePageTableMutationSerial(bool mutatesShadowTrianglePage)
 {
     // A recorded mutation may be cancelled or partially submitted. Never roll
     // back its serial: the next GPU cut must distinguish that recording too.
@@ -1933,6 +1939,52 @@ void MeshletStreamRuntime::advancePageTableMutationSerial()
         pageTableMutationSerial_ = 1;
         *blasCacheInitialized_ = false;
     }
+    if (mutatesShadowTrianglePage) {
+        if (++shadowTrianglePageTableMutationSerial_ == 0u) {
+            shadowTrianglePageTableMutationSerial_ = 1;
+        }
+    }
+}
+
+void MeshletStreamRuntime::rebuildShadowTrianglePageMask()
+{
+    const uint32_t pageCount = asset_.pageCount();
+    std::vector<uint8_t> nextMask(pageCount, 0u);
+    const auto primitives = asset_.primitives();
+    const auto markPrimitivePages = [&](uint32_t primitiveIndex) {
+        if (primitiveIndex >= primitives.size()) { return; }
+        const auto& primitive = primitives[primitiveIndex];
+        const uint32_t begin = std::min(primitive.pageOffset, pageCount);
+        const uint32_t end = std::min(begin + primitive.pageCount, pageCount);
+        for (uint32_t page = begin; page < end; ++page) {
+            nextMask[page] = 1u;
+        }
+    };
+    for (const auto& instance : asset_.instances()) {
+        if ((instance.visible & scene::kMeshletStreamInstanceAssemblyOwned) != 0u) { continue; }
+        markPrimitivePages(instance.primitiveIndex);
+    }
+    if (streamAssemblyView_.valid() && !streamAssemblyView_.cpuShadowSlots.empty()) {
+        const bool voxelDefinitionsReady = streamVoxelView_.hasDefinitions() &&
+            streamAssemblyView_.assemblies != nullptr && streamAssemblyView_.instances != nullptr &&
+            streamAssemblyView_.assemblyCount > 0u && streamAssemblyView_.instanceCount > 0u;
+        for (const StreamAssemblyShadowSlot& slot : streamAssemblyView_.cpuShadowSlots) {
+            if (voxelDefinitionsReady && slot.hasVoxelProxy) { continue; }
+            markPrimitivePages(slot.primitiveIndex);
+        }
+    }
+    if (nextMask != shadowTrianglePageMask_) {
+        shadowTrianglePageMask_ = std::move(nextMask);
+        if (++shadowTrianglePageTableMutationSerial_ == 0u) {
+            shadowTrianglePageTableMutationSerial_ = 1;
+        }
+    }
+}
+
+void MeshletStreamRuntime::setShadowObservedPageMask(std::shared_ptr<const std::vector<uint8_t>> pageMask)
+{
+    if (shadowObservedPageMask_ == pageMask) { return; }
+    shadowObservedPageMask_ = std::move(pageMask);
 }
 
 Result<> MeshletStreamRuntime::initializePageTableIfNeeded(CommandBuffer& commandBuffer)
@@ -1978,7 +2030,16 @@ Result<> MeshletStreamRuntime::applyPageTablePatches(CommandBuffer& commandBuffe
                 cache->value.ready = false;
             }));
         if (!tracked) { return tracked; }
-        advancePageTableMutationSerial();
+        const auto& observedMask = (shadowObservedPageMask_ && !shadowObservedPageMask_->empty())
+            ? *shadowObservedPageMask_ : shadowTrianglePageMask_;
+        bool mutatesShadowTrianglePage = false;
+        for (const StreamPageTablePatch& patch : patches) {
+            if (patch.pageId >= observedMask.size() || observedMask[patch.pageId] != 0u) {
+                mutatesShadowTrianglePage = true;
+                break;
+            }
+        }
+        advancePageTableMutationSerial(mutatesShadowTrianglePage);
     }
     Result<> result = updatePass_->apply(
         commandBuffer,

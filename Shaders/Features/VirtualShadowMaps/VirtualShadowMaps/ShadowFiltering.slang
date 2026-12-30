@@ -118,6 +118,92 @@ float vsmFilterDirectionalPCF(float3 position, float3 normal, float3 toLight, fl
                     filterCounts.x += 9u;
                     vsmWorkAdd(push, kVSMWorkProjectionAtlasLoads, 9u);
                     return sum / 9.0;
+                } else if (maxPage.x - minPage.x <= 1u && maxPage.y - minPage.y <= 1u) {
+                    // Page-boundary fast path: resolve the 2 (edge) or 4 (corner) adjacent
+                    // pages directly on sampleProj once instead of running 9 clipmap searches.
+#if VSM_PROJECTION_PAGE_SHIFT >= 0
+                    uint2 ownPage = receiverVirtualTexel >> VSM_PROJECTION_PAGE_SHIFT;
+#else
+                    uint2 ownPage = receiverVirtualTexel / push.pageSize;
+#endif
+                    StructuredBuffer<uint4> pages = resolveUniform(ResourceHandle<StructuredBuffer<uint4>>(push.pages));
+                    uint2 pageOriginGrid[2][2];
+                    uint atlasLayerGrid[2][2];
+                    bool allMapped = true;
+                    [unroll]
+                    for (uint gy = 0u; gy <= 1u; ++gy) {
+                        uint py = gy == 0u ? minPage.y : maxPage.y;
+                        if (gy == 1u && maxPage.y == minPage.y) {
+                            pageOriginGrid[1][0] = pageOriginGrid[0][0];
+                            atlasLayerGrid[1][0] = atlasLayerGrid[0][0];
+                            pageOriginGrid[1][1] = pageOriginGrid[0][1];
+                            atlasLayerGrid[1][1] = atlasLayerGrid[0][1];
+                            break;
+                        }
+                        [unroll]
+                        for (uint gx = 0u; gx <= 1u; ++gx) {
+                            uint px = gx == 0u ? minPage.x : maxPage.x;
+                            if (gx == 1u && maxPage.x == minPage.x) {
+                                pageOriginGrid[gy][1] = pageOriginGrid[gy][0];
+                                atlasLayerGrid[gy][1] = atlasLayerGrid[gy][0];
+                                break;
+                            }
+                            uint phys = receiverPhysicalPage;
+                            if (px != ownPage.x || py != ownPage.y) {
+                                uint pageIdx = sampleProj.page.x + py * sampleProj.page.y + px;
+                                vsmWorkAdd(push, kVSMWorkProjectionPageTableLoads, 1u);
+                                uint4 entry = pages[pageIdx];
+                                if (entry.x == 0xffffffffu || (entry.y & 2u) == 0u || (entry.w & 1u) == 0u) {
+                                    allMapped = false;
+                                } else {
+                                    phys = entry.x;
+                                }
+                            }
+                            if (allMapped) {
+                                uint2 physical = vsmPhysicalPageCoord(phys, push.physicalPagesX);
+                                vsmAtlasPageBase(physical, push, pageOriginGrid[gy][gx], atlasLayerGrid[gy][gx]);
+                            }
+                        }
+                    }
+                    if (allMapped) {
+                        VSMAtlas atlas = resolveUniform(ResourceHandle<VSMAtlas>(push.atlas));
+                        float2 sampleScaledSlope = normalSlope * extentS;
+                        float2 texelSlope = -sampleScaledSlope * receiverInvRes;
+                        float2 centerSampleNDC = fma(float2(receiverVirtualTexel), float2(receiverInvRes),
+                            float2(0.5 * receiverInvRes - 1.0));
+                        float centerCompareZ = centerProjected.z -
+                            dot(sampleScaledSlope, centerSampleNDC - centerProjected.xy) + biasZ;
+                        float sum = 0.0;
+                        [unroll]
+                        for (int y = -1; y <= 1; ++y) {
+                            uint ty = uint(floor(centerTexelF.y + float(y) * scaledRadius));
+#if VSM_PROJECTION_PAGE_SHIFT >= 0
+                            uint py = ty >> VSM_PROJECTION_PAGE_SHIFT;
+#else
+                            uint py = ty / push.pageSize;
+#endif
+                            uint gy = py != minPage.y ? 1u : 0u;
+                            uint localY = vsmPageLocalTexel(uint2(0u, ty), push.pageSize).y;
+                            float compareRow = fma(texelSlope.y, float(int(ty) - int(receiverVirtualTexel.y)), centerCompareZ);
+                            [unroll]
+                            for (int x = -1; x <= 1; ++x) {
+                                uint tx = uint(floor(centerTexelF.x + float(x) * scaledRadius));
+#if VSM_PROJECTION_PAGE_SHIFT >= 0
+                                uint px = tx >> VSM_PROJECTION_PAGE_SHIFT;
+#else
+                                uint px = tx / push.pageSize;
+#endif
+                                uint gx = px != minPage.x ? 1u : 0u;
+                                uint localX = vsmPageLocalTexel(uint2(tx, 0u), push.pageSize).x;
+                                float storedDepth = vsmAtlasLoadPage(atlas, pageOriginGrid[gy][gx], atlasLayerGrid[gy][gx], uint2(localX, localY));
+                                float compare = fma(texelSlope.x, float(int(tx) - int(receiverVirtualTexel.x)), compareRow);
+                                sum += storedDepth == 0.0 || compare >= storedDepth ? 1.0 : 0.0;
+                            }
+                        }
+                        filterCounts.x += 9u;
+                        vsmWorkAdd(push, kVSMWorkProjectionAtlasLoads, 9u);
+                        return sum / 9.0;
+                    }
                 }
             }
         }

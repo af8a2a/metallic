@@ -453,6 +453,7 @@ struct EnvironmentLightingSubsystem::IblPublication {
     std::shared_ptr<IblBacking> backing;
     GPUAtmosphereParameters parameters{};
     AtmosphereWindSnapshot wind{};
+    std::array<double, 3> observerWorldMetres{0.0, 0.0, 0.0};
     uint64_t revision = 0;
     uint64_t contentKey = 0;
     uint64_t nonWindKey = 0;
@@ -1398,6 +1399,34 @@ uint64_t hashNonWindAtmosphereParameters(
     return hash == 0 ? 1ull : hash;
 }
 
+bool sameClearSkyAtmosphereParameters(
+    const GPUAtmosphereParameters& a,
+    const AtmosphereWindSnapshot& windA,
+    const GPUAtmosphereParameters& b,
+    const AtmosphereWindSnapshot& windB)
+{
+    if (windA.activeClouds || windB.activeClouds) { return false; }
+    return a.observerPlanetBottom[3] == b.observerPlanetBottom[3] &&
+        a.observerWorldTop[3] == b.observerWorldTop[3] &&
+        a.rayleighScaleHeight == b.rayleighScaleHeight &&
+        a.mieScatteringScaleHeight == b.mieScatteringScaleHeight &&
+        a.mieExtinctionAnisotropy == b.mieExtinctionAnisotropy &&
+        a.ozoneCenter == b.ozoneCenter &&
+        a.groundOzoneWidth == b.groundOzoneWidth &&
+        a.sunDirectionRadius == b.sunDirectionRadius &&
+        a.sunIrradianceEnabled == b.sunIrradianceEnabled &&
+        a.moonDirectionRadius == b.moonDirectionRadius &&
+        a.moonIrradianceEnabled == b.moonIrradianceEnabled &&
+        a.settings[0] == b.settings[0] && a.settings[1] == b.settings[1] && a.settings[2] == b.settings[2] &&
+        a.cloudLayer == b.cloudLayer &&
+        a.cloudOptics == b.cloudOptics &&
+        a.weatherComposition[0] == b.weatherComposition[0] &&
+        a.weatherComposition[1] == b.weatherComposition[1] &&
+        a.weatherComposition[2] == b.weatherComposition[2] &&
+        a.moonToSun == b.moonToSun &&
+        a.moonPhase == b.moonPhase;
+}
+
 bool sameNonWindAtmosphereParameters(
     const GPUAtmosphereParameters& a,
     const AtmosphereWindSnapshot& windA,
@@ -2155,6 +2184,70 @@ Result<std::shared_ptr<const EnvironmentResourceSet>> EnvironmentLightingSubsyst
         return std::shared_ptr<const EnvironmentResourceSet>(std::move(set));
     }
 
+    // -------------------------------------------------------------------------
+    // Step 2b: Clear-sky observer position hysteresis (opt-in via
+    //          observerHysteresisMetres > 0). On a ~6,360 km planet, moving tens
+    //          of metres horizontally leaves clear-sky SkyView/IBL/Aerial LUTs
+    //          visually indistinguishable while updating the live parameter slot.
+    // -------------------------------------------------------------------------
+    if (allowTimeSlicing && !wind.activeClouds &&
+        request.observerHysteresisMetres > 0.0 && std::isfinite(request.observerHysteresisMetres)) {
+        const double maxHorizontalOr3D = request.observerHysteresisMetres;
+        const double maxVertical = std::min(request.observerHysteresisMetres, 25.0);
+        auto clearSkyIt = std::find_if(iblPublications_.begin(), iblPublications_.end(),
+            [&](const IblCacheEntry& entry) {
+                if (!entry.ibl || !entry.ibl->committed || entry.ibl->cancelled ||
+                    !entry.exactBundle || !entry.exactBundle->cloudShadow ||
+                    !entry.exactBundle->cloudShadow->committed || entry.exactBundle->cloudShadow->cancelled) {
+                    return false;
+                }
+                if (request.needAerialBuffer && !entry.ibl->hasAerial) { return false; }
+                if (!sameClearSkyAtmosphereParameters(entry.ibl->parameters, entry.ibl->wind, parameters, wind)) {
+                    return false;
+                }
+                const double dx = request.observerWorldMetres[0] - entry.ibl->observerWorldMetres[0];
+                const double dy = request.observerWorldMetres[1] - entry.ibl->observerWorldMetres[1];
+                const double dz = request.observerWorldMetres[2] - entry.ibl->observerWorldMetres[2];
+                return std::abs(dy) < maxVertical &&
+                    (dx * dx + dy * dy + dz * dz) < (maxHorizontalOr3D * maxHorizontalOr3D);
+            });
+        if (clearSkyIt != iblPublications_.end()) {
+            IblCacheEntry entry = std::move(*clearSkyIt);
+            iblPublications_.erase(clearSkyIt);
+            iblPublications_.push_back(entry);
+            auto committedIbl = entry.ibl;
+            auto committedShadow = entry.exactBundle->cloudShadow;
+            committedIbl->lastUsedFrame = frameSerial_;
+            committedShadow->lastUsedFrame = frameSerial_;
+            hydrateMediumCompletion(*committedIbl);
+            auto shadowIt = std::find(cloudShadowPublications_.begin(), cloudShadowPublications_.end(), committedShadow);
+            if (shadowIt != cloudShadowPublications_.end()) {
+                auto s = std::move(*shadowIt);
+                cloudShadowPublications_.erase(shadowIt);
+                cloudShadowPublications_.push_back(std::move(s));
+            }
+            auto slotResult = writeParameterSlot(parameters, UINT32_MAX, committedShadow->handle.shaderIndex);
+            if (!slotResult) { return makeError(slotResult.error()); }
+            auto bundle = std::make_shared<ResolvedPhysicalBundle>();
+            bundle->ibl = committedIbl;
+            bundle->cloudShadow = committedShadow;
+            bundle->parameters = std::move(*slotResult);
+            computeCombinedVersion(*committedIbl, *committedShadow,
+                bundle->combinedRevision, bundle->combinedAllocationGeneration);
+            bundle->producedThisFrame = false;
+            bundle->iblProducedThisFrame = false;
+            bundle->cloudShadowProducedThisFrame = false;
+            bundle->cloudLightingProducedThisFrame = false;
+            bundle->mediumProducedThisFrame = false;
+            bundle->parametersNeedsHostBarrier = true;
+            bundle->wasCacheHit = true;
+            frameResolvedBundles_.push_back(bundle);
+            ++physicalCacheHitCount_;
+            populateSetFromBundle(bundle, false, true);
+            return std::shared_ptr<const EnvironmentResourceSet>(std::move(set));
+        }
+    }
+
     // Helper lambdas for committing superseded wind publications.
     const auto commitCloudShadow = [this, offerCloudShadowBackingToPool](RenderSubsystemHost* hostCallbackPtr,
         const std::shared_ptr<CloudShadowPublication>& shadowPub,
@@ -2854,6 +2947,7 @@ Result<std::shared_ptr<const EnvironmentResourceSet>> EnvironmentLightingSubsyst
     newIbl->backing = std::move(*iblBackingResult);
     newIbl->parameters = parameters;
     newIbl->wind = wind;
+    newIbl->observerWorldMetres = request.observerWorldMetres;
     newIbl->revision = contentRevision;
     newIbl->contentKey = contentKey;
     newIbl->nonWindKey = nonWindKey;

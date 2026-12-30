@@ -941,6 +941,18 @@ bool RenderGraphExecutionContext::isOutputConsumed(std::string_view fieldName) c
     return iter != bindings_.end() && iter->outputConsumed;
 }
 
+bool RenderGraphExecutionContext::isOutputGraphConsumed(std::string_view fieldName) const
+{
+    const auto iter = std::find_if(
+        bindings_.begin(),
+        bindings_.end(),
+        [fieldName](const Binding& binding) {
+            return binding.visibility == RenderGraphFieldVisibility::Output &&
+                binding.fieldName == fieldName;
+        });
+    return iter != bindings_.end() && iter->outputGraphConsumed;
+}
+
 bool RenderGraphExecutionContext::isOutputPassThrough(std::string_view fieldName) const
 {
     const auto iter = std::find_if(

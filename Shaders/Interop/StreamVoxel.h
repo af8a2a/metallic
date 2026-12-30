@@ -207,7 +207,7 @@ METALLIC_STREAM_VOXEL_PUBLIC struct StreamVoxelVSMQuad
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t reserved0;
 };
 
-// 112 B push-constant packet for StreamVoxelVSM.slang (fits within 128 B limit).
+// 128 B push-constant packet for StreamVoxelVSM.slang (fits within 128 B limit).
 METALLIC_STREAM_VOXEL_PUBLIC struct StreamVoxelVSMShadowPush
 {
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t clustersBuffer;
@@ -238,6 +238,10 @@ METALLIC_STREAM_VOXEL_PUBLIC struct StreamVoxelVSMShadowPush
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t assemblyInstancesBuffer;
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t assemblyCount;
     METALLIC_STREAM_VOXEL_PUBLIC uint32_t assemblyInstanceCount;
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t statisticsBuffer;       // VSM statistics[] for statistics[16] dirty-fine early-out
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t ownersBuffer;           // VSM owners[] holding dirty page hierarchy bounds per fine clipmap
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t pageHierarchyOffset;    // Word offset of dirty page hierarchy inside ownersBuffer
+    METALLIC_STREAM_VOXEL_PUBLIC uint32_t pageHierarchyLevelWords;// Word stride per clipmap level inside ownersBuffer
 };
 
 // 80 B BDA sidecar published into blasHeader[METALLIC_STREAM_BLAS_VOXEL_ADDRESS_WORD..+1].
@@ -305,7 +309,7 @@ static_assert(sizeof(StreamVoxelBinMultiItem) == 16);
 static_assert(sizeof(StreamVoxelRasterStats) == 32);
 static_assert(sizeof(StreamVoxelRasterPush) == 116);
 static_assert(sizeof(StreamVoxelVSMQuad) == 32);
-static_assert(sizeof(StreamVoxelVSMShadowPush) == 112);
+static_assert(sizeof(StreamVoxelVSMShadowPush) == 128);
 static_assert(sizeof(StreamVoxelRayGeometry) == 80);
 static_assert(sizeof(StreamVoxelRayBuildPush) == 112);
 } // namespace metallic::render

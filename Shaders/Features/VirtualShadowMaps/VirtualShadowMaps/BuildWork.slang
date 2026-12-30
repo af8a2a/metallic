@@ -457,6 +457,9 @@ void vsmBuildMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
     uint candidate = vsmCompactCandidateOffset(push) + 1u + (push.workBase + group.x) * 2u;
 #if VSM_INSTANCE_BUILD
     uint firstSlot = candidates[candidate];
+    uint packedCandidate = candidates[candidate + 1u];
+    uint endSlot = firstSlot + (packedCandidate & 0xffu);
+    uint candidateLevelMask = packedCandidate >> 8u;
     uint firstTriangle = firstSlot & ~63u;
     uint triangleIndex = firstTriangle + lane;
 #else
@@ -494,10 +497,10 @@ void vsmBuildMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
     StructuredBuffer<ShadowProjection> projections = resolveUniform(ResourceHandle<StructuredBuffer<ShadowProjection>>(push.projections));
     StructuredBuffer<uint4> pages = resolveUniform(ResourceHandle<StructuredBuffer<uint4>>(push.pages));
 #if VSM_INSTANCE_BUILD
-    uint levelMask = vsmCullCluster(firstTriangle, lane, push, projections, pages);
+    uint levelMask = vsmCullCluster(firstTriangle, lane, push, projections, pages, false, candidateLevelMask, VSM_GPU_LOD != 0);
     if (levelMask == 0u) { return; }
 #if !VSM_CLUSTER_PAGE_RASTER
-    if (triangleIndex < firstSlot || triangleIndex >= candidates[candidate + 1u]) { return; }
+    if (triangleIndex < firstSlot || triangleIndex >= endSlot) { return; }
 #endif
 #endif
 #if !VSM_COMPACT_BUILD
@@ -510,7 +513,7 @@ void vsmBuildMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID,
 #if VSM_CLUSTER_PAGE_RASTER
     // All 64 lanes of this surviving cluster participate in per-level LDS init and flush.
 #if VSM_INSTANCE_BUILD
-    bool laneActive = triangleIndex >= firstSlot && triangleIndex < candidates[candidate + 1u];
+    bool laneActive = triangleIndex >= firstSlot && triangleIndex < endSlot;
 #elif VSM_COMPACT_BUILD
     bool laneActive = triangleIndex < push.triangleCount;
 #else

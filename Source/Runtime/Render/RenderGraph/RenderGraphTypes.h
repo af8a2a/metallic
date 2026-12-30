@@ -665,6 +665,9 @@ public:
     RenderGraphResource* output(std::string_view fieldName) const;
     // Compile-time liveness and zero-copy forwarding queries for reflected outputs.
     bool isOutputConsumed(std::string_view fieldName) const;
+    // True when the output has an active graph edge, explicit export, or temporal consumer
+    // (excludes blanket enableDebugReadback allocation-capability pinning).
+    bool isOutputGraphConsumed(std::string_view fieldName) const;
     bool isOutputPassThrough(std::string_view fieldName) const;
     // Returns true unless every active downstream reader of this AccelerationStructure
     // output declared triangleOnly() and the output is not externally exported.
@@ -757,6 +760,7 @@ private:
         SyncScope scope;
         bool internalLayouts = false;
         bool outputConsumed = true;
+        bool outputGraphConsumed = true;
         bool passThrough = false;
         bool outputNeedsProceduralPrimitives = true;
         BindlessHandle bindlessHandle;

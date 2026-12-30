@@ -326,9 +326,10 @@ bool vsmClusterNeedsLevel(float3 minimum, float3 maximum, ShadowProjection proje
 
 uint vsmCullCluster(uint firstTriangle, uint lane, ShadowPush push,
     StructuredBuffer<ShadowProjection> projections, StructuredBuffer<uint4> pages,
-    bool singleWaveGroup = false)
+    bool singleWaveGroup = false, uint allowedLevelMask = 0xffffffffu, bool lodPreChecked = false)
 {
     uint clusterLevel = vsmFineViewForLane(push, lane);
+    bool levelAllowed = clusterLevel < push.clipmapCount && ((allowedLevelMask & (1u << clusterLevel)) != 0u);
 #if !VSM_WORKLOAD_DIAGNOSTICS
     // Single-barrier Warp-0 fast path (zero barriers and zero LDS when a
     // 32-thread compact group fits inside one hardware wave).
@@ -361,8 +362,8 @@ uint vsmCullCluster(uint firstTriangle, uint lane, ShadowPush push,
                     float2 projected = behind ? float2(0.0) : (clip.xy / clip.w);
                     float2 lo = WaveActiveMin(behind ? float2(1e30) : projected);
                     float2 hi = WaveActiveMax(behind ? float2(-1e30) : projected);
-                    if (outsideMask == 0u && !allBehindNear && clusterLevel < push.clipmapCount &&
-                        vsmLODSelectedRange(push, firstTriangle, clusterLevel)) {
+                    if (outsideMask == 0u && !allBehindNear && levelAllowed &&
+                        (lodPreChecked || vsmLODSelectedRange(push, firstTriangle, clusterLevel))) {
                         ShadowProjection projection = projections[clusterLevel];
                         int axis = int(projection.page.y);
                         int2 first, last;
@@ -385,7 +386,7 @@ uint vsmCullCluster(uint firstTriangle, uint lane, ShadowPush push,
                     }
                 } else
 #endif
-                if (clusterLevel < push.clipmapCount && vsmLODSelectedRange(push, firstTriangle, clusterLevel)) {
+                if (levelAllowed && (lodPreChecked || vsmLODSelectedRange(push, firstTriangle, clusterLevel))) {
                     levelHit = vsmClusterNeedsLevel(minimum, maximum, projections[clusterLevel], pages, push);
                 }
                 waveMask = WaveActiveBitOr(levelHit ? (1u << clusterLevel) : 0u);
@@ -419,13 +420,13 @@ uint vsmCullCluster(uint firstTriangle, uint lane, ShadowPush push,
     if (g_vsmClusterValid == 0u) { return 0u; }
 #if VSM_WORKLOAD_DIAGNOSTICS
     // Keep the predicate's diagnostic side effects inside the lane/valid guard.
-    if (clusterLevel < push.clipmapCount && vsmLODSelectedRange(push, firstTriangle, clusterLevel)) {
+    if (levelAllowed && (lodPreChecked || vsmLODSelectedRange(push, firstTriangle, clusterLevel))) {
         if (vsmClusterNeedsLevel(g_vsmClusterMinimum, g_vsmClusterMaximum, projections[clusterLevel], pages, push)) {
             InterlockedOr(g_vsmClusterLevelMask, 1u << clusterLevel);
         }
     }
 #else
-    if (clusterLevel < push.clipmapCount && vsmLODSelectedRange(push, firstTriangle, clusterLevel) &&
+    if (levelAllowed && (lodPreChecked || vsmLODSelectedRange(push, firstTriangle, clusterLevel)) &&
         vsmClusterNeedsLevel(g_vsmClusterMinimum, g_vsmClusterMaximum, projections[clusterLevel], pages, push)) {
         InterlockedOr(g_vsmClusterLevelMask, 1u << clusterLevel);
     }
@@ -488,6 +489,13 @@ bool vsmInstanceNeedsLevel(VSMInstanceRange instance, ShadowProjection projectio
         float3 lo, hi;
         vsmOrthoAABBBounds(instance.minimum, instance.maximum, projection, lo, hi);
         if (hi.z < -1e-4 || lo.z > 1.0 + 1e-4 || any(hi.xy < -1.0 - guard) || any(lo.xy > 1.0 + guard)) { return false; }
+        if (projection.page.w == 0u) {
+            float minTexels = asfloat(vsmCacheMetadata(push, kVSMMinInstanceTexelsBits));
+            if (minTexels > 0.0) {
+                float2 texelSpan = (hi.xy - lo.xy) * (0.5 * float(axis * push.pageSize));
+                if (max(texelSpan.x, texelSpan.y) < minTexels) { return false; }
+            }
+        }
         first = clamp(int2(floor(saturate(lo.xy * 0.5 + 0.5) * float(axis))) - 1, int2(0), int2(axis - 1));
         last = clamp(int2(floor(saturate(hi.xy * 0.5 + 0.5) * float(axis))) + 1, int2(0), int2(axis - 1));
     }
@@ -495,13 +503,109 @@ bool vsmInstanceNeedsLevel(VSMInstanceRange instance, ShadowProjection projectio
 }
 
 groupshared uint g_vsmInstanceTicketBase;
+groupshared uint g_vsmEmitWarpCounts[4];
 
-void vsmEmitInstanceRange(uint first, uint end, uint lane, ShadowPush push)
+void vsmEmitInstanceRange(uint first, uint end, uint lane, ShadowPush push, uint instanceLevelMask = 0xffffffu)
 {
+    uint allLevelsMask = push.clipmapCount >= 24u ? 0xffffffu : ((1u << push.clipmapCount) - 1u);
+    uint activeMask = instanceLevelMask & allLevelsMask;
+    if (activeMask == 0u || first >= end) { return; }
     uint clusterFirst = first >> 6u;
     uint count = ((end - 1u) >> 6u) - clusterFirst + 1u;
     RWStructuredBuffer<uint> candidates = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.owners));
     uint offset = vsmCompactCandidateOffset(push);
+#if VSM_GPU_LOD
+    uint lodHandle = vsmCacheMetadata(push, 50u);
+    if (lodHandle != 0xffffffffu) {
+        VirtualShadowMapLODContextGPU lodCtx = vsmLODContext(lodHandle);
+        StructuredBuffer<uint> triangleClusters =
+            resolveUniform(ResourceHandle<StructuredBuffer<uint>>(lodCtx.triangleClusters));
+        StructuredBuffer<uint> selected =
+            resolveUniform(ResourceHandle<StructuredBuffer<uint>>(lodCtx.selected));
+        uint laneCount = WaveGetLaneCount();
+        uint warpIndex = lane / laneCount;
+        uint warpCount = 64u / laneCount;
+        for (uint chunk = 0u; chunk < count; chunk += 64u) {
+            uint j = chunk + lane;
+            uint slotFirst = 0u;
+            uint slotLen = 0u;
+            uint clusterMask = 0u;
+            if (j < count) {
+                uint aligned = (clusterFirst + j) * 64u;
+                slotFirst = max(aligned, first);
+                uint slotEnd = aligned + min(end - aligned, 64u);
+                slotLen = slotEnd - slotFirst;
+                uint s0 = slotFirst >> lodCtx.triangleClusterShift;
+                uint s1 = (slotEnd - 1u) >> lodCtx.triangleClusterShift;
+                if (s0 == s1) {
+                    uint cid = triangleClusters[s0];
+                    if (cid != 0xffffffffu) {
+                        if (cid >= lodCtx.alwaysSelectedClusterBase) {
+                            clusterMask = activeMask;
+                        } else if (lodCtx.packedViewMask != 0u) {
+                            clusterMask = activeMask & selected[cid];
+                        } else {
+                            uint m = activeMask;
+                            while (m != 0u) {
+                                uint lv = uint(firstbitlow(m));
+                                m &= m - 1u;
+                                if (lv < lodCtx.viewCount && selected[lv * lodCtx.clusterCount + cid] != 0u) {
+                                    clusterMask |= (1u << lv);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    uint m = activeMask;
+                    while (m != 0u) {
+                        uint lv = uint(firstbitlow(m));
+                        m &= m - 1u;
+                        if (vsmLODSelectedRange(push, slotFirst, lv, slotLen)) {
+                            clusterMask |= (1u << lv);
+                        }
+                    }
+                }
+            }
+            bool keep = clusterMask != 0u;
+            uint warpPrefix = WavePrefixCountBits(keep);
+            uint warpTotal = WaveActiveCountBits(keep);
+            if (WaveIsFirstLane()) { g_vsmEmitWarpCounts[warpIndex] = warpTotal; }
+            GroupMemoryBarrierWithGroupSync();
+            uint chunkTotal = 0u;
+            uint warpOffset = 0u;
+            for (uint w = 0u; w < warpCount; ++w) {
+                if (w < warpIndex) { warpOffset += g_vsmEmitWarpCounts[w]; }
+                chunkTotal += g_vsmEmitWarpCounts[w];
+            }
+            if (chunkTotal != 0u) {
+                if (lane == 0u) {
+                    uint slot;
+                    InterlockedAdd(candidates[offset], chunkTotal, slot);
+                    g_vsmInstanceTicketBase = slot;
+                    RWStructuredBuffer<uint> arguments = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.arguments));
+                    uint stop = slot + chunkTotal;
+                    for (uint i = slot; i < stop;) {
+                        uint bin = i / 65535u;
+                        uint remaining = min(stop - i, 65535u - i % 65535u);
+                        InterlockedMax(arguments[(push.batchCount + push.coarseBatchCount + bin) * 3u], i % 65535u + remaining);
+                        i += remaining;
+                    }
+#if VSM_WORKLOAD_DIAGNOSTICS
+                    vsmBuildDiagnosticAdd(push, kVSMBuildDiagnosticInstanceClusterTickets, chunkTotal);
+#endif
+                }
+                GroupMemoryBarrierWithGroupSync();
+                if (keep) {
+                    uint ticket = offset + 1u + (g_vsmInstanceTicketBase + warpOffset + warpPrefix) * 2u;
+                    candidates[ticket] = slotFirst;
+                    candidates[ticket + 1u] = slotLen | (clusterMask << 8u);
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+        return;
+    }
+#endif
     if (lane == 0u) {
         uint slot;
         InterlockedAdd(candidates[offset], count, slot);
@@ -522,9 +626,11 @@ void vsmEmitInstanceRange(uint first, uint end, uint lane, ShadowPush push)
     GroupMemoryBarrierWithGroupSync();
     for (uint j = lane; j < count; j += 64u) {
         uint aligned = (clusterFirst + j) * 64u;
+        uint slotFirst = max(aligned, first);
+        uint slotEnd = aligned + min(end - aligned, 64u);
         uint ticket = offset + 1u + (g_vsmInstanceTicketBase + j) * 2u;
-        candidates[ticket] = max(aligned, first);
-        candidates[ticket + 1u] = aligned + min(end - aligned, 64u);
+        candidates[ticket] = slotFirst;
+        candidates[ticket + 1u] = (slotEnd - slotFirst) | (activeMask << 8u);
     }
     // A hierarchy group may emit several consecutive instances using this reservation.
 #if VSM_HIERARCHY_HZB
@@ -560,6 +666,7 @@ void vsmCompactMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
     }
 #endif
     uint first, end;
+    uint emitLevelMask = 0xffffffu;
     if (statistics[16] == 0u) {
         if ((push.cacheMode & 32u) == 0u || input >= vsmCacheMetadata(push, kVSMCacheMergeClusterCount)) { return; }
         first = vsmMergeCluster(push, input).x;
@@ -595,10 +702,11 @@ void vsmCompactMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
         }
 #endif
         if (g_vsmClusterLevelMask == 0u) { return; }
+        emitLevelMask = g_vsmClusterLevelMask;
         first = instance.first;
         end = first + instance.count;
     }
-    vsmEmitInstanceRange(first, end, lane, push);
+    vsmEmitInstanceRange(first, end, lane, push, emitLevelMask);
 #else
     // 32-thread compact: each group screens one 64-triangle cluster across
     // all clipmap levels (clipmapCount <= 12 <= 32) without an idle second warp.

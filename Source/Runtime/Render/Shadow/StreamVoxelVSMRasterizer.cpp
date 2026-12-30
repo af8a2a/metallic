@@ -178,6 +178,10 @@ Result<> StreamVoxelVSMRasterizer::recordBuildWork(
     if (auto r = bindBuf(inputs.voxels.assemblyInstances, push.assemblyInstancesBuffer); !r) { return r; }
     if (auto r = bindBuf(inputs.projections, push.projectionsBuffer); !r) { return r; }
     if (auto r = bindBuf(inputs.pages, push.pagesBuffer); !r) { return r; }
+    if (auto r = bindBuf(inputs.statistics, push.statisticsBuffer); !r) { return r; }
+    if (auto r = bindBuf(inputs.owners, push.ownersBuffer); !r) { return r; }
+    push.pageHierarchyOffset = inputs.owners != nullptr ? inputs.pageHierarchyOffset : 0u;
+    push.pageHierarchyLevelWords = inputs.owners != nullptr ? inputs.pageHierarchyLevelWords : 0u;
     push.workQuadsBuffer = p.workQuadsLease.shaderIndex();
     push.drawIndirectBuffer = p.drawIndirectLease.shaderIndex();
     push.clusterCount = inputs.voxels.clusterCount;
@@ -202,6 +206,7 @@ Result<> StreamVoxelVSMRasterizer::recordBuildWork(
     for (Buffer* buf : {inputs.voxels.clusters, inputs.voxels.bricks, inputs.voxels.instances,
              inputs.voxels.dynamicInstances, inputs.voxels.stats, inputs.voxels.assemblies,
              inputs.voxels.assemblyInstances, inputs.projections, inputs.pages,
+             inputs.statistics, inputs.owners,
              p.workQuads.get(), p.drawIndirect.get()}) {
         if (buf == nullptr) { continue; }
         auto alloc = buf->retainAllocation();

@@ -73,6 +73,13 @@ struct StreamCandidatePreparePush
 };
 static_assert(sizeof(StreamCandidatePreparePush) == 20);
 
+struct StreamCandidateGatePush
+{
+    uint32_t stateBuffer, statisticsBuffer, pagesBuffer, coarsePage;
+    uint32_t dirtyBitMask, requiredSerial, groupsX, resetArgs;
+};
+static_assert(sizeof(StreamCandidateGatePush) == 32);
+
 struct CasterHierarchyNode
 {
     std::array<float, 3> minimum;
@@ -841,6 +848,12 @@ static Result<VirtualShadowMapCasterResources> prepareCasterGeometry(
         if (!candidateIndex) { return std::unexpected(candidateIndex.error()); }
         Buffer* candidateBufferPtr = owner->buffers.back().get();
         parameters.candidates = *candidateIndex;
+        const uint32_t assetPageCount = stream->asset->pageCount();
+        auto observedPages = std::make_shared<std::vector<uint8_t>>(assetPageCount, 0u);
+        for (const auto& candidate : candidates) {
+            if (candidate[1] < assetPageCount) { (*observedPages)[candidate[1]] = 1u; }
+        }
+        resources.observedStreamPages = std::move(observedPages);
         if (settings.adaptivePatchShadows && resources.displacedGeometry &&
             tessellationBufferPtr != nullptr && !candidates.empty()) {
             resources.adaptivePatchCasters = VirtualShadowMapAdaptivePatchCasters{
@@ -1375,7 +1388,8 @@ static Result<VirtualShadowMapCasterResources> buildGPUShadowLOD(
         const auto& node = scene.renderNodes()[state.id];
         const scene::RenderMaterial defaultMaterial;
         const auto& material = scene.materials().empty() ? defaultMaterial : scene.materials()[std::max(node.materialIndex, 0)];
-        const bool protectedCaster = material.alphaMode == "MASK" || material.alphaMode == "BLEND" || displacementBound(material) != 0;
+        const bool protectedCaster = (!settings.shadowLODAllowMask && material.alphaMode == "MASK") ||
+            material.alphaMode == "BLEND" || displacementBound(material) != 0;
         protectedCasters.push_back(protectedCaster);
         if (protectedCaster) {
             ++diagnostics.protectedCasters;
@@ -1473,6 +1487,9 @@ static Result<VirtualShadowMapCasterResources> buildGPUShadowLOD(
     std::vector<uint32_t> triangleClusters(result->triangleCapacity >> triangleClusterShift, UINT32_MAX);
     ContentHash layout;
     layout.append(triangleClusterShift);
+    std::vector<uint32_t> dynamicOrder;
+    std::vector<uint32_t> constantBaseOrder;
+    dynamicOrder.reserve(result->states.size());
     for (uint32_t instanceIndex = 0; instanceIndex < result->states.size(); ++instanceIndex) {
         auto& state = result->states[instanceIndex];
         assert(state.id == base.states[instanceIndex].id);
@@ -1480,6 +1497,24 @@ static Result<VirtualShadowMapCasterResources> buildGPUShadowLOD(
         state = base.states[instanceIndex];
         state.triangleFirst = triangleFirst; state.triangleCount = triangleCount;
         const bool isAssemblyCaster = state.id >= scene.renderNodes().size();
+        const auto* hierarchy = hierarchies[instanceIndex];
+        // Voxel-backed Assembly trees carry zero triangle slots and no triangle
+        // LOD hierarchy; omit them from GPU triangle-LOD selection.
+        if (isAssemblyCaster && state.triangleCount == 0u && !hierarchy) { continue; }
+        // Partition dynamic LOD instances ahead of constant streamed base-only
+        // casters (e.g. MASK protectedCasters) so warm frames without LOD stats
+        // dispatch only the dynamic prefix while trailing clusters stay always-selected.
+        if (stream && !hierarchy) {
+            constantBaseOrder.push_back(instanceIndex);
+        } else {
+            dynamicOrder.push_back(instanceIndex);
+        }
+    }
+    const auto appendLODInstance = [&](uint32_t instanceIndex) {
+        const auto& state = result->states[instanceIndex];
+        const bool isAssemblyCaster = state.id >= scene.renderNodes().size();
+        const auto* hierarchy = hierarchies[instanceIndex];
+        const uint32_t lodInstanceIndex = uint32_t(instances.size());
         VirtualShadowMapLODInstanceGPU instance{};
         if (isAssemblyCaster) {
             instance.world0 = {1.0f, 0.0f, 0.0f, 0.0f};
@@ -1504,12 +1539,11 @@ static Result<VirtualShadowMapCasterResources> buildGPUShadowLOD(
         uint32_t nextTriangle = state.triangleFirst;
         const auto addCluster = [&](uint32_t group, uint32_t refined, uint32_t count, uint32_t level, uint32_t flags) {
             const uint32_t id = uint32_t(clusters.size());
-            clusters.push_back({group, refined, nextTriangle, count, level, instanceIndex, flags, 0});
+            clusters.push_back({group, refined, nextTriangle, count, level, lodInstanceIndex, flags, 0});
             assert(!stream || (nextTriangle % kStreamTrianglesPerCluster == 0 && count % kStreamTrianglesPerCluster == 0));
             std::fill_n(triangleClusters.begin() + (nextTriangle >> triangleClusterShift), count >> triangleClusterShift, id);
             nextTriangle += count;
         };
-        const auto* hierarchy = hierarchies[instanceIndex];
         if (!stream || !hierarchy) {
             const uint32_t baseCount = hierarchy ? base.states[instanceIndex].triangleCount : state.triangleCount;
             addCluster(UINT32_MAX, UINT32_MAX, baseCount, 0, kVirtualShadowMapLODClusterBase);
@@ -1550,8 +1584,25 @@ static Result<VirtualShadowMapCasterResources> buildGPUShadowLOD(
         layout.append(state.id); layout.append(layoutPrimIndex);
         layout.append(&instance.groupOffset, 12 * sizeof(uint32_t));
         instances.push_back(instance);
+    };
+    uint32_t maxGroupCount = 0u;
+    for (uint32_t instanceIndex : dynamicOrder) {
+        appendLODInstance(instanceIndex);
+        maxGroupCount = std::max(maxGroupCount, instances.back().groupCount);
+    }
+    const uint32_t dynamicInstanceCount = uint32_t(instances.size());
+    const uint32_t dynamicClusterCount = uint32_t(clusters.size());
+    for (uint32_t instanceIndex : constantBaseOrder) {
+        appendLODInstance(instanceIndex);
+        maxGroupCount = std::max(maxGroupCount, instances.back().groupCount);
     }
     context.instanceCount = uint32_t(instances.size()); context.clusterCount = uint32_t(clusters.size());
+    context.dispatchInstanceCount = context.instanceCount;
+    context.alwaysSelectedClusterBase = dynamicClusterCount;
+    context.packedViewMask = 0u;
+    gpu->dynamicInstanceCount = dynamicInstanceCount;
+    gpu->dynamicClusterCount = dynamicClusterCount;
+    gpu->maxGroupCount = maxGroupCount;
     phase.next("VSM LOD hash and upload hierarchy");
     auto uploadRecords = [&](const auto& records, uint32_t& handle, size_t bufferIndex) -> Result<> {
         using Record = typename std::decay_t<decltype(records)>::value_type;
@@ -1585,15 +1636,30 @@ static Result<VirtualShadowMapCasterResources> buildGPUShadowLOD(
     return result;
 }
 
+struct VirtualShadowMapCasterCache::PageRequestPool
+{
+    struct Slot
+    {
+        std::shared_ptr<Buffer> buffer;
+        GPUCompletionPoint completion;
+        std::shared_ptr<SubmissionTransaction> submission;
+    };
+    const Device* device = nullptr;
+    uint32_t pageCount = 0;
+    std::shared_ptr<Buffer> zeroStaging;
+    std::vector<Slot> slots;
+};
+
 static Result<VirtualShadowMapCasterResources> recordGPUShadowLOD(Device& device, CommandBuffer& commands,
     const MeshletStreamShadowGeometryView* stream, VirtualShadowMapCasterResources result, std::string& log,
-    CPUProfileRecorder* profiler)
+    CPUProfileRecorder* profiler, VirtualShadowMapCasterCache::PageRequestPool* requestPool = nullptr)
 {
     CPUProfileScope phase(profiler, "VSM LOD prepare frame feedback");
     auto registry = ResourceRegistry::forDevice(device);
     if (!registry) { return std::unexpected(registry.error()); }
     if (stream) {
-        // Each recording owns a fresh feedback buffer; the hierarchy uploads
+        // Each recording owns a fresh Device-local feedback buffer so GPU LOD
+        // atomics stay in VRAM (never PCIe HostUpload) and hierarchy uploads
         // remain immutable across in-flight or cancelled recordings.
         auto gpu = std::make_shared<VirtualShadowMapGPUHierarchy>(*result.gpuLOD);
         auto owner = std::make_shared<CasterUploads>();
@@ -1606,24 +1672,110 @@ static Result<VirtualShadowMapCasterResources> recordGPUShadowLOD(Device& device
         if (!pageTable) { return std::unexpected(pageTable.error()); }
         context.pageTable = pageTable->shaderIndex(); gpu->leases.push_back(*pageTable);
         result.leases.push_back(*pageTable);
-        auto requests = device.createBuffer({.size = std::max<uint64_t>(gpu->pageCount, 1u) * sizeof(uint32_t),
-            .structureStride = sizeof(uint32_t), .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource,
-            .memoryLocation = MemoryLocation::HostUpload});
-        if (!requests) { return std::unexpected(requests.error()); }
-        void* destination = (*requests)->map();
-        if (!destination) { log += "Unable to map VSM LOD page requests.\n"; return makeError(Error::Failure); }
-        std::memset(destination, 0, size_t((*requests)->desc().size));
-        (*requests)->flush(); (*requests)->unmap();
-        gpu->pageRequests = requests->get();
-        auto lease = (*registry)->storageBuffer(**requests);
+
+        const uint64_t requestBytes = std::max<uint64_t>(gpu->pageCount, 1u) * sizeof(uint32_t);
+        std::shared_ptr<Buffer> zeroStaging;
+        std::shared_ptr<Buffer> requestsBuffer;
+        auto* frame = RenderFrameContext::from(commands);
+        const GPUCompletionPoint completion = frame && frame->recording() ? frame->completion() : GPUCompletionPoint{};
+        if (requestPool) {
+            if (requestPool->device != &device || requestPool->pageCount != gpu->pageCount) {
+                requestPool->device = &device;
+                requestPool->pageCount = gpu->pageCount;
+                requestPool->zeroStaging.reset();
+                requestPool->slots.clear();
+            }
+            if (!requestPool->zeroStaging) {
+                auto staging = device.createBuffer({.size = requestBytes, .structureStride = sizeof(uint32_t),
+                    .usage = BufferUsageBits::TransferSource, .memoryLocation = MemoryLocation::HostUpload});
+                if (!staging) { return std::unexpected(staging.error()); }
+                void* destination = (*staging)->map();
+                if (!destination) { log += "Unable to map VSM LOD zero staging buffer.\n"; return makeError(Error::Failure); }
+                std::memset(destination, 0, size_t(requestBytes));
+                (*staging)->flush(); (*staging)->unmap();
+                requestPool->zeroStaging = std::move(*staging);
+            }
+            zeroStaging = requestPool->zeroStaging;
+            for (auto& slot : requestPool->slots) {
+                if (slot.submission && (slot.submission->cancelled() || slot.submission->resolved())) {
+                    if (slot.submission->cancelled()) { slot.completion = {}; }
+                    slot.submission.reset();
+                }
+            }
+            for (auto& slot : requestPool->slots) {
+                if (!slot.submission && slot.buffer.use_count() == 1 &&
+                    (!slot.completion.valid() || slot.completion.isComplete() || slot.completion.isCancelled())) {
+                    requestsBuffer = slot.buffer;
+                    if (completion.valid()) {
+                        auto tx = std::make_shared<SubmissionTransaction>(nullptr, nullptr);
+                        if (auto r = commands.addSubmissionTransaction(tx); !r) { return std::unexpected(r.error()); }
+                        slot.completion = completion;
+                        slot.submission = std::move(tx);
+                    }
+                    break;
+                }
+            }
+            if (!requestsBuffer) {
+                auto created = device.createBuffer({.size = requestBytes, .structureStride = sizeof(uint32_t),
+                    .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource | BufferUsageBits::TransferDestination,
+                    .memoryLocation = MemoryLocation::Device});
+                if (!created) { return std::unexpected(created.error()); }
+                requestsBuffer = std::move(*created);
+                VirtualShadowMapCasterCache::PageRequestPool::Slot nextSlot{.buffer = requestsBuffer};
+                if (completion.valid()) {
+                    auto tx = std::make_shared<SubmissionTransaction>(nullptr, nullptr);
+                    if (auto r = commands.addSubmissionTransaction(tx); !r) { return std::unexpected(r.error()); }
+                    nextSlot.completion = completion;
+                    nextSlot.submission = std::move(tx);
+                }
+                requestPool->slots.push_back(std::move(nextSlot));
+            }
+        } else {
+            auto staging = device.createBuffer({.size = requestBytes, .structureStride = sizeof(uint32_t),
+                .usage = BufferUsageBits::TransferSource, .memoryLocation = MemoryLocation::HostUpload});
+            if (!staging) { return std::unexpected(staging.error()); }
+            void* destination = (*staging)->map();
+            if (!destination) { log += "Unable to map VSM LOD page requests.\n"; return makeError(Error::Failure); }
+            std::memset(destination, 0, size_t(requestBytes));
+            (*staging)->flush(); (*staging)->unmap();
+            zeroStaging = std::move(*staging);
+            auto created = device.createBuffer({.size = requestBytes, .structureStride = sizeof(uint32_t),
+                .usage = BufferUsageBits::Storage | BufferUsageBits::TransferSource | BufferUsageBits::TransferDestination,
+                .memoryLocation = MemoryLocation::Device});
+            if (!created) { return std::unexpected(created.error()); }
+            requestsBuffer = std::move(*created);
+        }
+        auto srcSlice = zeroStaging->slice({0, requestBytes});
+        auto dstSlice = requestsBuffer->slice({0, requestBytes});
+        if (!srcSlice || !dstSlice) { return makeError(Error::Failure); }
+        commands.hostWriteBarrier();
+        const BufferBarrierDesc toTransfer{.buffer = requestsBuffer.get(),
+            .before = {PipelineStageBits::ComputeShader | PipelineStageBits::Transfer,
+                AccessBits::ShaderRead | AccessBits::ShaderWrite | AccessBits::TransferRead | AccessBits::TransferWrite},
+            .after = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+            .range = {0, requestBytes}};
+        if (auto r = commands.synchronize({.buffers = {&toTransfer, 1}}); !r) { return std::unexpected(r.error()); }
+        if (auto r = commands.copyBuffer(*srcSlice, *dstSlice); !r) { return std::unexpected(r.error()); }
+        const BufferBarrierDesc ready{.buffer = requestsBuffer.get(),
+            .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite},
+            .range = {0, requestBytes}};
+        if (auto r = commands.synchronize({.buffers = {&ready, 1}}); !r) { return std::unexpected(r.error()); }
+        gpu->pageRequests = requestsBuffer.get();
+        auto lease = (*registry)->storageBuffer(*requestsBuffer);
         if (!lease) { return std::unexpected(lease.error()); }
         context.pageRequests = lease->shaderIndex(); gpu->leases.push_back(*lease);
         result.leases.push_back(*lease);
-        owner->buffers.push_back(std::move(*requests));
-        const BufferBarrierDesc ready{.buffer = gpu->pageRequests,
-            .before = {PipelineStageBits::Host, AccessBits::HostWrite},
-            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}};
-        if (auto r = commands.synchronize({.buffers = {&ready, 1}}); !r) { return std::unexpected(r.error()); }
+        if (auto r = commands.retainResource(zeroStaging); !r) { return std::unexpected(r.error()); }
+        // Retain the shared_ptr so requestPool observes use_count > 1 while any
+        // VSM cache snapshot or in-flight recording owns this feedback buffer.
+        struct RetainedRequestBuffer {
+            std::shared_ptr<Buffer> buffer;
+            std::shared_ptr<CasterUploads> baseOwner;
+        };
+        auto holder = std::make_shared<RetainedRequestBuffer>(RetainedRequestBuffer{
+            .buffer = std::move(requestsBuffer), .baseOwner = owner});
+        gpu->owner = std::move(holder);
         result.gpuLOD = std::move(gpu);
     }
     if (auto r = commands.retainResource(result.gpuLOD->owner); !r) { return std::unexpected(r.error()); }
@@ -1731,6 +1883,7 @@ struct VirtualShadowMapCasterCache::Resident
         bool adaptivePatchShadows = false;
         bool instanceBuild = false;
         bool hierarchyHZB = false;
+        bool shadowLODAllowMask = false;
         uint32_t tessellationFactor = 0;
         uint32_t subdivisionDepth = 0;
         uint32_t adaptiveShadowMaxSplitDepth = 0;
@@ -1756,6 +1909,7 @@ struct VirtualShadowMapCasterCache::Resident
             .adaptivePatchShadows = settings.adaptivePatchShadows,
             .instanceBuild = settings.instanceBuild,
             .hierarchyHZB = settings.hierarchyHZB,
+            .shadowLODAllowMask = settings.shadowLODAllowMask,
             .tessellationFactor = settings.tessellationFactor,
             .subdivisionDepth = settings.subdivisionDepth,
             .adaptiveShadowMaxSplitDepth = settings.adaptiveShadowMaxSplitDepth,
@@ -1800,6 +1954,8 @@ struct VirtualShadowMapCasterCache::StreamedBase
     uint32_t voxelInstanceCount = 0;
     uint32_t voxelBrickCount = 0;
     bool voxelBoundsValid = false;
+    uint64_t runtimeRenderNodeRevision = 0;
+    uint64_t publishedRegionRevision = 0;
     std::vector<uint32_t> renderNodes;
     std::vector<uint8_t> publishedRegionInstances;
     std::vector<TextureView*> displacementTextures;
@@ -1813,6 +1969,7 @@ struct VirtualShadowMapCasterCache::StreamedHierarchy
     const scene::MeshletStreamAsset* asset;
     std::array<Buffer*, 3> bindings;
     uint32_t pageBufferBytes;
+    uint64_t runtimeRenderNodeRevision = 0;
     std::vector<uint32_t> renderNodes;
     std::vector<TextureView*> displacementTextures;
     std::vector<VirtualShadowMapMaterialTextureRevisions> materialTextureRevisions;
@@ -1828,19 +1985,25 @@ Result<VirtualShadowMapCasterResources> VirtualShadowMapCasterCache::prepareGPUS
     const VirtualShadowMapCasterSettings& settings, std::string& log, CPUProfileRecorder* profiler)
 {
     if (stream) {
+        if (!pageRequestPool_) { pageRequestPool_ = std::make_shared<PageRequestPool>(); }
         CPUProfileScope lookup(profiler, "VSM LOD look up streamed snapshot");
         const auto key = Resident::makeKey(device, scene, settings);
         const std::array bindings{stream->instanceBuffer, stream->pageBuffer, stream->pageTableBuffer};
         // The base metadata generation covers region publication and cooked topology.
         // The runtime scene can rebase its node mapping independently.
         const auto& cached = streamedHierarchy_;
+        const bool sameRenderNodes = cached &&
+            ((stream->runtimeRenderNodeRevision != 0 &&
+              cached->runtimeRenderNodeRevision == stream->runtimeRenderNodeRevision &&
+              cached->renderNodes.size() == stream->runtimeRenderNodeIndices.size()) ||
+             std::ranges::equal(cached->renderNodes, stream->runtimeRenderNodeIndices));
         const bool hit = cached && cached->key == key && cached->asset == stream->asset &&
             cached->bindings == bindings && cached->pageBufferBytes == stream->pageBufferBytes &&
             cached->assemblyRevision == stream->assemblyRevision &&
             cached->assemblySlotCount == stream->assembly.slotCount &&
             cached->voxelRevision == stream->voxelRevision &&
             cached->geometry.gpuLOD->stream == stream->owner && cached->geometry.lodMetadata == base.lodMetadata &&
-            std::ranges::equal(cached->renderNodes, stream->runtimeRenderNodeIndices) &&
+            sameRenderNodes &&
             std::ranges::equal(cached->materialTextureRevisions, settings.materialTextureRevisions) &&
             std::ranges::equal(cached->displacementTextures, settings.displacementTextures);
         lookup.work("cacheHit", hit);
@@ -1854,15 +2017,16 @@ Result<VirtualShadowMapCasterResources> VirtualShadowMapCasterCache::prepareGPUS
             auto geometry = cached->geometry;
             geometry.shadowLOD.metadataCacheHits += geometry.shadowLOD.metadataBuilds;
             geometry.shadowLOD.metadataBuilds = 0;
-            return recordGPUShadowLOD(device, commands, stream, std::move(geometry), log, profiler);
+            return recordGPUShadowLOD(device, commands, stream, std::move(geometry), log, profiler, pageRequestPool_.get());
         }
 
         auto geometry = buildGPUShadowLOD(device, commands, scene, stream, base, settings, log, profiler);
         if (!geometry) { return std::unexpected(geometry.error()); }
-        auto recorded = recordGPUShadowLOD(device, commands, stream, *geometry, log, profiler);
+        auto recorded = recordGPUShadowLOD(device, commands, stream, *geometry, log, profiler, pageRequestPool_.get());
         if (!recorded) { return recorded; }
         streamedHierarchy_ = std::make_shared<StreamedHierarchy>(StreamedHierarchy{
             .key = key, .asset = stream->asset, .bindings = bindings, .pageBufferBytes = stream->pageBufferBytes,
+            .runtimeRenderNodeRevision = stream->runtimeRenderNodeRevision,
             .renderNodes = {stream->runtimeRenderNodeIndices.begin(), stream->runtimeRenderNodeIndices.end()},
             .displacementTextures = {settings.displacementTextures.begin(), settings.displacementTextures.end()},
             .materialTextureRevisions = {settings.materialTextureRevisions.begin(), settings.materialTextureRevisions.end()},
@@ -1962,6 +2126,16 @@ Result<VirtualShadowMapCasterResources> VirtualShadowMapCasterCache::prepare(
         uint32_t skinPadBits = 0u;
         std::memcpy(&skinPadBits, &stream->skinning.maxBoundsPadding, sizeof(skinPadBits));
         const auto& cached = streamedBase_;
+        const bool sameRenderNodes = cached &&
+            ((stream->runtimeRenderNodeRevision != 0 &&
+              cached->runtimeRenderNodeRevision == stream->runtimeRenderNodeRevision &&
+              cached->renderNodes.size() == stream->runtimeRenderNodeIndices.size()) ||
+             std::ranges::equal(cached->renderNodes, stream->runtimeRenderNodeIndices));
+        const bool samePublishedRegions = cached &&
+            ((stream->publishedRegionRevision != 0 &&
+              cached->publishedRegionRevision == stream->publishedRegionRevision &&
+              cached->publishedRegionInstances.size() == stream->publishedRegionInstances.size()) ||
+             std::ranges::equal(cached->publishedRegionInstances, stream->publishedRegionInstances));
         const bool hit = cached && cached->key == key &&
             cached->asset == stream->asset &&
             cached->streamOwner == stream->owner &&
@@ -1980,8 +2154,8 @@ Result<VirtualShadowMapCasterResources> VirtualShadowMapCasterCache::prepare(
             cached->voxelBrickCount == stream->voxel.brickCount &&
             cached->voxelBoundsValid == stream->voxel.boundsValid &&
             cached->resources.lodMetadata == lodMetadata_ &&
-            std::ranges::equal(cached->renderNodes, stream->runtimeRenderNodeIndices) &&
-            std::ranges::equal(cached->publishedRegionInstances, stream->publishedRegionInstances) &&
+            sameRenderNodes &&
+            samePublishedRegions &&
             std::ranges::equal(cached->materialTextureRevisions, settings.materialTextureRevisions) &&
             std::ranges::equal(cached->displacementTextures, settings.displacementTextures);
         if (hit) {
@@ -2031,6 +2205,8 @@ Result<VirtualShadowMapCasterResources> VirtualShadowMapCasterCache::prepare(
             .voxelInstanceCount = stream->voxel.instanceCount,
             .voxelBrickCount = stream->voxel.brickCount,
             .voxelBoundsValid = stream->voxel.boundsValid,
+            .runtimeRenderNodeRevision = stream->runtimeRenderNodeRevision,
+            .publishedRegionRevision = stream->publishedRegionRevision,
             .renderNodes = {stream->runtimeRenderNodeIndices.begin(), stream->runtimeRenderNodeIndices.end()},
             .publishedRegionInstances = {stream->publishedRegionInstances.begin(), stream->publishedRegionInstances.end()},
             .displacementTextures = {settings.displacementTextures.begin(), settings.displacementTextures.end()},
@@ -2105,19 +2281,120 @@ struct VirtualShadowMapCasterCache::StreamCandidateCache
         std::vector<GPUCompletionPoint> completions;
     };
 
+    struct PersistentRetainer
+    {
+        std::shared_ptr<void> sourceOwner;
+        std::shared_ptr<Buffer> bounds, locators, params, state;
+    };
+
+    struct PersistentSlot
+    {
+        const Device* device = nullptr;
+        std::shared_ptr<void> sourceOwner;
+        Buffer* sourceParams = nullptr;
+        uint32_t capacity = 0;
+        std::array<Buffer*, 3> bindings{};
+        std::array<Buffer*, 4> skinBindings{};
+        uint32_t pageBufferBytes = 0;
+        std::shared_ptr<Buffer> bounds, locators, params, state;
+        std::shared_ptr<CasterUploads> owner;
+        std::vector<ResourceLease> leases;
+        std::vector<ResourceLease> jobLeases;
+        uint32_t sourceParamsHandle = UINT32_MAX;
+        uint32_t boundsHandle = UINT32_MAX;
+        uint32_t locatorsHandle = UINT32_MAX;
+        uint32_t stateHandle = UINT32_MAX;
+        uint32_t requiredSerial = 0;
+        Key lastKey;
+    };
+
     const Device* pipelineDevice = nullptr;
     std::unique_ptr<ComputePipeline> pipeline;
+    std::unique_ptr<ComputePipeline> gatePipeline;
+    std::shared_ptr<Buffer> zeroStateStaging;
+    PersistentSlot persistent;
     std::vector<Slot> slots;
     size_t activeSlot = SIZE_MAX;
     Key key;
     std::shared_ptr<bool> valid;
 };
 
+Result<> recordVirtualShadowMapStreamCandidateJob(
+    CommandBuffer& commands,
+    ResourceRegistry& registry,
+    const VirtualShadowMapStreamCandidateJob& job,
+    std::span<const VirtualShadowMapStreamCandidateFaceGate> faces,
+    RenderGraphExecutionContext* gpuProfiler)
+{
+    if (!job.valid() || faces.empty()) { return {}; }
+    constexpr uint32_t kPrepareThreads = 64u;
+    const uint32_t groupsX = (job.candidateCount + kPrepareThreads - 1u) / kPrepareThreads;
+    if (auto r = commands.retainResource(job.retainer); !r) { return r; }
+    if (auto r = registry.bind(commands, job.leases); !r) { return r; }
+
+    auto gpu = gpuProfiler ? gpuProfiler->profileScope(commands, "VSM prepare stream candidates") :
+        RenderGraphExecutionContext::ProfileScope{};
+
+    const BufferBarrierDesc stateToGate{
+        .buffer = job.stateBuffer,
+        .before = {PipelineStageBits::ComputeShader | PipelineStageBits::DrawIndirect | PipelineStageBits::Transfer,
+            AccessBits::ShaderRead | AccessBits::ShaderWrite | AccessBits::IndirectRead | AccessBits::TransferWrite},
+        .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}};
+    if (auto r = commands.synchronize({.buffers = {&stateToGate, 1}}); !r) { return r; }
+
+    for (size_t i = 0; i < faces.size(); ++i) {
+        const auto& face = faces[i];
+        const StreamCandidateGatePush gatePush{
+            job.stateHandle, face.statisticsHandle, face.pagesHandle, face.coarsePage,
+            face.dirtyBitMask, job.requiredSerial, groupsX, i == 0u ? 1u : 0u};
+        if (auto r = commands.bindExecution(job.gatePipeline->execution(), &gatePush, sizeof(gatePush)); !r) { return r; }
+        if (auto r = commands.dispatch(1u, 1u, 1u); !r) { return r; }
+        if (i + 1u < faces.size()) {
+            const BufferBarrierDesc betweenGates{
+                .buffer = job.stateBuffer,
+                .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}};
+            if (auto r = commands.synchronize({.buffers = {&betweenGates, 1}}); !r) { return r; }
+        }
+    }
+
+    const std::array<BufferBarrierDesc, 3> beforePrepare{
+        BufferBarrierDesc{.buffer = job.stateBuffer,
+            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::DrawIndirect, AccessBits::IndirectRead}},
+        BufferBarrierDesc{.buffer = job.bounds,
+            .before = {PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization,
+                AccessBits::ShaderRead | AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite}},
+        BufferBarrierDesc{.buffer = job.locators,
+            .before = {PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization,
+                AccessBits::ShaderRead | AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite}}};
+    if (auto r = commands.synchronize({.buffers = beforePrepare}); !r) { return r; }
+
+    const StreamCandidatePreparePush prepPush{
+        job.sourceParamsHandle, job.boundsHandle, job.locatorsHandle, job.candidateCount, 0u};
+    if (auto r = commands.bindExecution(job.preparePipeline->execution(), &prepPush, sizeof(prepPush)); !r) { return r; }
+    auto argsSlice = job.stateBuffer->slice({0u, 12u});
+    if (!argsSlice) { return std::unexpected(argsSlice.error()); }
+    if (auto r = commands.dispatchIndirect(*argsSlice); !r) { return r; }
+
+    const std::array<BufferBarrierDesc, 2> afterPrepare{
+        BufferBarrierDesc{.buffer = job.bounds,
+            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization, AccessBits::ShaderRead}},
+        BufferBarrierDesc{.buffer = job.locators,
+            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization, AccessBits::ShaderRead}}};
+    return commands.synchronize({.buffers = afterPrepare});
+}
+
 Result<> VirtualShadowMapCasterCache::prepareStreamCandidateCache(
     Device& device, CommandBuffer& commands, const MeshletStreamShadowGeometryView& stream,
     VirtualShadowMapCasterResources& casters, std::string& log, RenderGraphExecutionContext* gpuProfiler)
 {
     casters.hasStreamCandidateCache = false;
+    casters.streamCandidateJob = {};
     if (!casters.streamed || casters.displacedGeometry || casters.triangleCapacity == 0 || !stream.valid()) {
         return {};
     }
@@ -2130,12 +2407,14 @@ Result<> VirtualShadowMapCasterCache::prepareStreamCandidateCache(
 
     if (!streamCandidateCache_) { streamCandidateCache_ = std::make_shared<StreamCandidateCache>(); }
     auto& cache = *streamCandidateCache_;
-    if (cache.pipelineDevice != &device || !cache.pipeline) {
+    if (cache.pipelineDevice != &device || !cache.pipeline || !cache.gatePipeline) {
         if (cache.pipelineDevice != &device) {
             cache.slots.clear();
             cache.activeSlot = SIZE_MAX;
             cache.key = {};
             cache.valid.reset();
+            cache.persistent = {};
+            cache.zeroStateStaging.reset();
         }
         constexpr const char* entry = "vsmPrepareStreamCandidatesMain";
         auto shader = ShaderRegistry::instance().getShader({
@@ -2149,7 +2428,20 @@ Result<> VirtualShadowMapCasterCache::prepareStreamCandidateCache(
             .computeShader = {module->get()}, .usesBindlessHeap = true,
             .bindlessUserPushDataSize = sizeof(StreamCandidatePreparePush)});
         if (!pipeline) { return std::unexpected(pipeline.error()); }
+        constexpr const char* gateEntry = "vsmGateStreamCandidatesMain";
+        auto gateShader = ShaderRegistry::instance().getShader({
+            .moduleName = "Features/VirtualShadowMaps/VirtualShadowMapStreamCandidates",
+            .entryPointName = gateEntry,
+            .searchPath = PROJECT_SOURCE_DIR "/Shaders"}, {.logCacheHitsAtInfo = false}, log);
+        if (!gateShader) { return std::unexpected(gateShader.error()); }
+        auto gateModule = ShaderRegistry::instance().getShaderModule(device, {.spirv = gateShader->spirv, .debugName = gateEntry});
+        if (!gateModule) { return std::unexpected(gateModule.error()); }
+        auto gatePipeline = ShaderRegistry::instance().getComputePipeline(device, {
+            .computeShader = {gateModule->get()}, .usesBindlessHeap = true,
+            .bindlessUserPushDataSize = sizeof(StreamCandidateGatePush)});
+        if (!gatePipeline) { return std::unexpected(gatePipeline.error()); }
         cache.pipeline = std::move(*pipeline);
+        cache.gatePipeline = std::move(*gatePipeline);
         cache.pipelineDevice = &device;
     }
 
@@ -2168,6 +2460,161 @@ Result<> VirtualShadowMapCasterCache::prepareStreamCandidateCache(
         .assemblyRevision = stream.assemblyRevision,
         .assemblySlotCount = stream.assembly.slotCount,
         .voxelRevision = stream.voxelRevision};
+
+    // Fast GPU-gated persistent path: avoids eagerly rebuilding all candidates on
+    // frames with zero dirty shadow pages, while guaranteeing fresh bounds/locators
+    // whenever any shadow face actually builds/rasterizes after a page mutation.
+    constexpr uint32_t kMaxSingleIndirectCandidates = 65535u * 64u;
+    if (candidateCount <= kMaxSingleIndirectCandidates) {
+        auto& persistent = cache.persistent;
+        const bool sameStructure = persistent.device == &device &&
+            persistent.sourceOwner == casters.owner &&
+            persistent.sourceParams == casters.parameters &&
+            persistent.capacity >= candidateCount &&
+            persistent.bindings == key.bindings &&
+            persistent.skinBindings == key.skinBindings &&
+            persistent.pageBufferBytes == key.pageBufferBytes &&
+            persistent.bounds && persistent.locators && persistent.params && persistent.state && persistent.owner;
+        if (!sameStructure) {
+            auto bounds = device.createBuffer({
+                .size = uint64_t(candidateCount) * sizeof(CasterClusterBounds),
+                .structureStride = sizeof(CasterClusterBounds),
+                .usage = BufferUsageBits::Storage,
+                .memoryLocation = MemoryLocation::Device});
+            if (!bounds) { return std::unexpected(bounds.error()); }
+            auto locators = device.createBuffer({
+                .size = uint64_t(candidateCount) * sizeof(StreamTriangleLocator),
+                .structureStride = sizeof(StreamTriangleLocator),
+                .usage = BufferUsageBits::Storage,
+                .memoryLocation = MemoryLocation::Device});
+            if (!locators) { return std::unexpected(locators.error()); }
+            auto params = device.createBuffer({
+                .size = sizeof(GeometryParameters),
+                .structureStride = sizeof(GeometryParameters),
+                .usage = BufferUsageBits::Storage,
+                .memoryLocation = MemoryLocation::HostUpload});
+            if (!params) { return std::unexpected(params.error()); }
+            auto stateBuf = device.createBuffer({
+                .size = 5u * sizeof(uint32_t),
+                .structureStride = sizeof(uint32_t),
+                .usage = BufferUsageBits::Storage | BufferUsageBits::Indirect | BufferUsageBits::TransferDestination,
+                .memoryLocation = MemoryLocation::Device});
+            if (!stateBuf) { return std::unexpected(stateBuf.error()); }
+            if (!cache.zeroStateStaging) {
+                auto staging = device.createBuffer({
+                    .size = 5u * sizeof(uint32_t),
+                    .structureStride = sizeof(uint32_t),
+                    .usage = BufferUsageBits::TransferSource,
+                    .memoryLocation = MemoryLocation::HostUpload});
+                if (!staging) { return std::unexpected(staging.error()); }
+                auto* dst = static_cast<uint32_t*>((*staging)->map());
+                if (!dst) { return makeError(Error::Failure); }
+                dst[0] = 0u; dst[1] = 1u; dst[2] = 1u; dst[3] = 0u; dst[4] = 0u;
+                (*staging)->flush(); (*staging)->unmap();
+                cache.zeroStateStaging = std::move(*staging);
+            }
+            std::shared_ptr<Buffer> boundsBuf = std::move(*bounds);
+            std::shared_ptr<Buffer> locatorsBuf = std::move(*locators);
+            std::shared_ptr<Buffer> paramsBuf = std::move(*params);
+            std::shared_ptr<Buffer> stateShared = std::move(*stateBuf);
+            auto srcSlice = cache.zeroStateStaging->slice({0u, 5u * sizeof(uint32_t)});
+            auto dstSlice = stateShared->slice({0u, 5u * sizeof(uint32_t)});
+            if (!srcSlice || !dstSlice) { return makeError(Error::Failure); }
+            commands.hostWriteBarrier();
+            if (auto r = commands.copyBuffer(*srcSlice, *dstSlice); !r) { return r; }
+            if (auto r = commands.retainResource(cache.zeroStateStaging); !r) { return r; }
+
+            auto sourceParamsLease = (*registry)->storageBuffer(*casters.parameters);
+            if (!sourceParamsLease) { return std::unexpected(sourceParamsLease.error()); }
+            auto boundsLease = (*registry)->storageBuffer(*boundsBuf);
+            if (!boundsLease) { return std::unexpected(boundsLease.error()); }
+            auto locatorsLease = (*registry)->storageBuffer(*locatorsBuf);
+            if (!locatorsLease) { return std::unexpected(locatorsLease.error()); }
+            auto paramsLease = (*registry)->storageBuffer(*paramsBuf);
+            if (!paramsLease) { return std::unexpected(paramsLease.error()); }
+            auto stateLease = (*registry)->storageBuffer(*stateShared);
+            if (!stateLease) { return std::unexpected(stateLease.error()); }
+
+            auto updatedParams = std::static_pointer_cast<CasterUploads>(casters.owner)->parameters;
+            updatedParams.residentClusterBounds = boundsLease->shaderIndex();
+            updatedParams.streamTriangleLocators = locatorsLease->shaderIndex();
+            void* mapped = paramsBuf->map();
+            if (!mapped) {
+                log += "Unable to map VSM stream candidate cache parameters.\n";
+                return makeError(Error::Failure);
+            }
+            std::memcpy(mapped, &updatedParams, sizeof(updatedParams));
+            paramsBuf->flush({0, sizeof(updatedParams)});
+            paramsBuf->unmap();
+
+            auto owner = std::make_shared<CasterUploads>();
+            owner->parameters = updatedParams;
+            owner->sourceOwner = std::make_shared<StreamCandidateCache::PersistentRetainer>(
+                StreamCandidateCache::PersistentRetainer{
+                    .sourceOwner = casters.owner,
+                    .bounds = boundsBuf,
+                    .locators = locatorsBuf,
+                    .params = paramsBuf,
+                    .state = stateShared});
+
+            persistent = StreamCandidateCache::PersistentSlot{
+                .device = &device,
+                .sourceOwner = casters.owner,
+                .sourceParams = casters.parameters,
+                .capacity = candidateCount,
+                .bindings = key.bindings,
+                .skinBindings = key.skinBindings,
+                .pageBufferBytes = key.pageBufferBytes,
+                .bounds = std::move(boundsBuf),
+                .locators = std::move(locatorsBuf),
+                .params = std::move(paramsBuf),
+                .state = std::move(stateShared),
+                .owner = std::move(owner),
+                .leases = casters.leases,
+                .jobLeases = casters.leases,
+                .sourceParamsHandle = sourceParamsLease->shaderIndex(),
+                .boundsHandle = boundsLease->shaderIndex(),
+                .locatorsHandle = locatorsLease->shaderIndex(),
+                .stateHandle = stateLease->shaderIndex(),
+                .requiredSerial = 1u,
+                .lastKey = key};
+            persistent.leases.push_back(*boundsLease);
+            persistent.leases.push_back(*locatorsLease);
+            persistent.leases.push_back(*paramsLease);
+            persistent.jobLeases.push_back(*boundsLease);
+            persistent.jobLeases.push_back(*locatorsLease);
+            persistent.jobLeases.push_back(*paramsLease);
+            persistent.jobLeases.push_back(*sourceParamsLease);
+            persistent.jobLeases.push_back(*stateLease);
+        } else if (!(persistent.lastKey == key)) {
+            if (++persistent.requiredSerial == 0u) { persistent.requiredSerial = 1u; }
+            persistent.lastKey = key;
+        }
+
+        if (auto r = commands.retainResource(persistent.owner); !r) { return r; }
+        for (const auto& lease : persistent.leases) {
+            if (auto r = (*registry)->retain(commands, lease); !r) { return r; }
+        }
+        casters.parameters = persistent.params.get();
+        casters.owner = persistent.owner;
+        casters.leases = persistent.leases;
+        casters.hasStreamCandidateCache = true;
+        casters.streamCandidateJob = VirtualShadowMapStreamCandidateJob{
+            .gatePipeline = cache.gatePipeline.get(),
+            .preparePipeline = cache.pipeline.get(),
+            .bounds = persistent.bounds.get(),
+            .locators = persistent.locators.get(),
+            .stateBuffer = persistent.state.get(),
+            .sourceParamsHandle = persistent.sourceParamsHandle,
+            .boundsHandle = persistent.boundsHandle,
+            .locatorsHandle = persistent.locatorsHandle,
+            .stateHandle = persistent.stateHandle,
+            .candidateCount = candidateCount,
+            .requiredSerial = persistent.requiredSerial,
+            .retainer = persistent.owner,
+            .leases = persistent.jobLeases};
+        return {};
+    }
 
     for (auto& slot : cache.slots) {
         std::erase_if(slot.completions, [](const GPUCompletionPoint& point) {

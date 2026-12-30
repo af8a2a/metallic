@@ -445,6 +445,7 @@ void RenderGraphExecutor::Impl::buildPassThroughAndLivenessPlan(
     outputAliases.clear();
     unusedPassFields.clear();
     consumedOutputs.clear();
+    graphConsumedOutputs.clear();
     proceduralAccelerationStructureOutputs.clear();
 
     const RenderGraphCompileContext compileContext{
@@ -561,6 +562,9 @@ void RenderGraphExecutor::Impl::buildPassThroughAndLivenessPlan(
             if (externallyObserved) {
                 consumedOutputs.insert(std::string(canonicalResourceName(outFull)));
             }
+            if (explicitlyExported) {
+                graphConsumedOutputs.insert(std::string(canonicalResourceName(outFull)));
+            }
             if (field.resourceType == RenderGraphResourceType::AccelerationStructure && explicitlyExported) {
                 proceduralAccelerationStructureOutputs.insert(std::string(canonicalResourceName(outFull)));
             }
@@ -577,6 +581,7 @@ void RenderGraphExecutor::Impl::buildPassThroughAndLivenessPlan(
         const std::string srcFull = makeRenderGraphFieldName(edge.srcPass, edge.srcField);
         const std::string canonicalSrc(canonicalResourceName(srcFull));
         consumedOutputs.insert(canonicalSrc);
+        graphConsumedOutputs.insert(canonicalSrc);
         if (const RenderGraphField* dstField = reflectedField(
                 edge.dstPass, edge.dstField, RenderGraphFieldVisibility::Input);
             dstField != nullptr &&
@@ -669,6 +674,7 @@ void RenderGraphExecutor::Impl::rebuildInputAliases(const RenderGraph& graph, co
     outputAliases.clear();
     unusedPassFields.clear();
     consumedOutputs.clear();
+    graphConsumedOutputs.clear();
     proceduralAccelerationStructureOutputs.clear();
     for (const RenderGraphEdge& edge : graph.edges()) {
         if (!activeGraph.activePasses.contains(edge.srcPass) ||

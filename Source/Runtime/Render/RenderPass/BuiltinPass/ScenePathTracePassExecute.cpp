@@ -46,6 +46,7 @@ Result<> ScenePathTracePass::declareResourceRequests(
             .viewId = context.viewKey(),
             .needCelestial = true,
             .needAerialBuffer = needAerialBuffer,
+            .observerHysteresisMetres = visibilityDeferred_ ? 100.0 : 0.0,
         },
         log);
     if (!declared) {

@@ -183,6 +183,7 @@ Result<> RenderGraphExecutor::compile(
         impl_->outputAliases.clear();
         impl_->unusedPassFields.clear();
         impl_->consumedOutputs.clear();
+        impl_->graphConsumedOutputs.clear();
         impl_->proceduralAccelerationStructureOutputs.clear();
         impl_->resourceRegistry.reset();
         impl_->bindlessLeases.clear();

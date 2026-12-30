@@ -95,6 +95,7 @@ static const uint32_t kVSMHybridSoftwareTriangles = 85;
 static const uint32_t kVSMHybridHardwareTriangles = 86;
 static const uint32_t kVSMCoarseRasterQueue = 87;
 static const uint32_t kVSMCoarseRasterDispatchGroups = 88;
+static const uint32_t kVSMMinInstanceTexelsBits = 89;
 static const uint32_t kVSMCoarseRasterSlotsPerTicket = 16;
 static const uint32_t kVSMCacheRestoreInactive = 64u; // ShadowPush.cacheMode
 static const uint32_t kVSMCompareWorldMapping = 128u; // ShadowPush.cacheMode

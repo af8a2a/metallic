@@ -105,14 +105,17 @@ bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
     float3 position = receiver.position;
     float linearDepth = receiver.linearDepth;
     bool sharedPointLayer = !kDirectionalOnly && vsmSharedPointLayer(push);
+    bool skipStats = (push.projectionFlags & kVSMProjectionSkipStatistics) != 0u;
+    if (!skipStats) {
 #if VSM_ONE_PASS_PROJECTION
-    projectionCounts |= 1u << 1u;
+        projectionCounts |= 1u << 1u;
 #elif VSM_OPTIMIZE_PROJECTION_STATISTICS
-    if (push.filterMode != 0u) { projectionCounts |= 1u << 1u; }
-    else InterlockedAdd(statistics[6], 1u);
+        if (push.filterMode != 0u) { projectionCounts |= 1u << 1u; }
+        else InterlockedAdd(statistics[6], 1u);
 #else
-    InterlockedAdd(statistics[6], 1u);
+        InterlockedAdd(statistics[6], 1u);
 #endif
+    }
     // The original per-face counters include every admitted receiver. Keep
     // those counts and the neutral stores on separate output layers.
     bool pointFaceSelected = !kDirectionalOnly && pointFace != 0xffffffffu;
@@ -125,7 +128,7 @@ bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
     if (!kDirectionalOnly) {
         bool nearPlane;
         if (!vsmReceiverDomain(position, proj0, push, nearPlane, pointFaceSelected)) {
-            if (nearPlane) {
+            if (nearPlane && !skipStats) {
 #if VSM_ONE_PASS_PROJECTION
                 projectionCounts |= 1u << 2u;
 #elif VSM_OPTIMIZE_PROJECTION_STATISTICS
@@ -259,31 +262,35 @@ bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
         if (!inCoarse) {
             visibility = 0.0;
             debugValue = float4(1.0, 0.0, 1.0, 1.0);
+            if (!skipStats) {
 #if VSM_ONE_PASS_PROJECTION
-            projectionCounts |= 1u << 3u;
+                projectionCounts |= 1u << 3u;
 #elif VSM_OPTIMIZE_PROJECTION_STATISTICS
-            if (push.filterMode != 0u) { projectionCounts |= 1u << 3u; }
-            else InterlockedAdd(statistics[9], 1u);
+                if (push.filterMode != 0u) { projectionCounts |= 1u << 3u; }
+                else InterlockedAdd(statistics[9], 1u);
 #else
-            InterlockedAdd(statistics[9], 1u);
+                InterlockedAdd(statistics[9], 1u);
 #endif
+            }
             return true;
         }
         physicalPage = pages[coarse.page.x].x;
         virtualTexel = kDirectionalOnly ?
             uint2(floor((projected.xy * 0.5 + 0.5) * float(coarse.page.y * push.pageSize))) :
             vsmVirtualTexel(projected, coarse, push.pageSize);
+        if (!skipStats) {
 #if VSM_ONE_PASS_PROJECTION
-        projectionCounts |= 1u << 4u;
+            projectionCounts |= 1u << 4u;
 #elif VSM_OPTIMIZE_PROJECTION_STATISTICS
-        if (push.filterMode != 0u) { projectionCounts |= 1u << 4u; }
-        else InterlockedAdd(statistics[7], 1u);
+            if (push.filterMode != 0u) { projectionCounts |= 1u << 4u; }
+            else InterlockedAdd(statistics[7], 1u);
 #else
-        InterlockedAdd(statistics[7], 1u);
+            InterlockedAdd(statistics[7], 1u);
 #endif
+        }
         debugValue = float4(0.0, 0.0, 1.0, 1.0);
     } else {
-        if (selectedLevel > firstLevel) {
+        if (selectedLevel > firstLevel && !skipStats) {
 #if VSM_ONE_PASS_PROJECTION
             projectionCounts |= 1u << 5u;
 #elif VSM_OPTIMIZE_PROJECTION_STATISTICS
@@ -430,15 +437,21 @@ void vsmProjectAndStoreCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
     // background ownership and its neutral store before the foreground search.
     if (!receiver.valid) {
         filterCounts = uint3(0u);
+        bool skipStats = (push.projectionFlags & kVSMProjectionSkipStatistics) != 0u;
 #if VSM_ONE_PASS_PROJECTION
-        projectionCounts = 1u;
+        projectionCounts = skipStats ? 0u : 1u;
 #else
-        RWStructuredBuffer<uint> statistics = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.statistics));
 #if VSM_OPTIMIZE_PROJECTION_STATISTICS
-        projectionCounts = push.filterMode != 0u ? 1u : 0u;
-        if (push.filterMode == 0u) { InterlockedAdd(statistics[8], 1u); }
+        projectionCounts = (!skipStats && push.filterMode != 0u) ? 1u : 0u;
+        if (!skipStats && push.filterMode == 0u) {
+            RWStructuredBuffer<uint> statistics = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.statistics));
+            InterlockedAdd(statistics[8], 1u);
+        }
 #else
-        InterlockedAdd(statistics[8], 1u);
+        if (!skipStats) {
+            RWStructuredBuffer<uint> statistics = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.statistics));
+            InterlockedAdd(statistics[8], 1u);
+        }
 #endif
 #endif
         if (kDirectionalOnly || !vsmSharedPointLayer(push) || push.projectionFace == 0u) {
@@ -490,6 +503,7 @@ void vsmRecordProjectionStatistics(uint3 counts
 #if VSM_PROJECTION_FILTER_MODE == 0 && !VSM_ONE_PASS_PROJECTION
     return;
 #else
+    if ((push.projectionFlags & kVSMProjectionSkipStatistics) != 0u) { return; }
 #if !VSM_ONE_PASS_PROJECTION
     if (VSM_PROJECTION_FILTER_MODE < 0 && push.filterMode == 0u) { return; }
 #endif
@@ -650,12 +664,14 @@ void vsmProjectOnePassRange(uint3 id, ShadowPush common, StructuredBuffer<Shadow
         bool inPointGroup = index < pointGroupEnd;
         if (inPointGroup && (job.projectionFlags & kVSMSharedPointLayer) != 0u &&
             job.projectionFace != 0u && (wavePointFaceMask & (1u << job.projectionFace)) == 0u) {
-            uint validCount = WaveActiveCountBits(member && receiver.valid);
-            uint skyCount = WaveActiveCountBits(member && !receiver.valid);
-            if (WaveIsFirstLane() && (validCount != 0u || skyCount != 0u)) {
-                RWStructuredBuffer<uint> statistics = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(job.statistics));
-                if (validCount != 0u) { InterlockedAdd(statistics[6], validCount); }
-                if (skyCount != 0u) { InterlockedAdd(statistics[8], skyCount); }
+            if ((job.projectionFlags & kVSMProjectionSkipStatistics) == 0u) {
+                uint validCount = WaveActiveCountBits(member && receiver.valid);
+                uint skyCount = WaveActiveCountBits(member && !receiver.valid);
+                if (WaveIsFirstLane() && (validCount != 0u || skyCount != 0u)) {
+                    RWStructuredBuffer<uint> statistics = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(job.statistics));
+                    if (validCount != 0u) { InterlockedAdd(statistics[6], validCount); }
+                    if (skyCount != 0u) { InterlockedAdd(statistics[8], skyCount); }
+                }
             }
             continue;
         }

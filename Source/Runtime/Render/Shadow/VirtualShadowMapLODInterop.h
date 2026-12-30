@@ -54,6 +54,13 @@ struct VirtualShadowMapLODContextGPU
     uint32_t previousValid, requestsEnabled, triangleClusterShift;
     // Directional per-view depth-error allowances in texels (coarse fallback, fine clipmaps).
     float worldErrorTexels, fineWorldErrorTexels;
+    // Active instances dispatched by vsmLODSelectMain (constant trailing base-only
+    // instances are omitted when stats are disabled and previousValid != 0) and
+    // the first cluster index that is unconditionally selected across all views.
+    uint32_t dispatchInstanceCount, alwaysSelectedClusterBase;
+    // Nonzero when selected/previous store one packed bitmask uint per cluster
+    // (bit v = selected in view v) and vsmLODSelectMain dispatches (instances, 1).
+    uint32_t packedViewMask;
 };
 
 // Instance flags: resident geometry and protected base geometry, respectively.
@@ -68,7 +75,7 @@ static_assert(sizeof(VirtualShadowMapLODGroupGPU) == 48);
 static_assert(sizeof(VirtualShadowMapLODNodeGPU) == 32);
 static_assert(sizeof(VirtualShadowMapLODClusterGPU) == 32);
 static_assert(sizeof(VirtualShadowMapLODInstanceGPU) == 144);
-static_assert(sizeof(VirtualShadowMapLODContextGPU) == 100);
+static_assert(sizeof(VirtualShadowMapLODContextGPU) == 112);
 } // namespace metallic::render
 #else
 #undef uint32_t

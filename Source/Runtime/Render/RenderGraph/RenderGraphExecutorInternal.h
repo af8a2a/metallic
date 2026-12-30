@@ -393,6 +393,8 @@ struct RenderGraphExecutor::Impl {
     std::unordered_set<std::string> unusedPassFields;
     // Canonical producer output names with at least one active reader or external observation.
     std::unordered_set<std::string> consumedOutputs;
+    // Canonical producer output names with an active downstream edge or explicit export (excludes blanket debugReadback).
+    std::unordered_set<std::string> graphConsumedOutputs;
     // Canonical AccelerationStructure producer outputs with at least one active
     // non-triangleOnly consumer or explicit graph export.
     std::unordered_set<std::string> proceduralAccelerationStructureOutputs;

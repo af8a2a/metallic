@@ -86,6 +86,8 @@ struct EnvironmentRequest {
     uint64_t viewId = 0;
     bool needCelestial = true;
     bool needAerialBuffer = true;
+    // Clear-sky observer position hysteresis (metres). 0 preserves exact bitwise matching.
+    double observerHysteresisMetres = 0.0;
 };
 
 // Immutable per-execution environment resource bundle resolved by

@@ -839,6 +839,7 @@ void MeshletStreamRuntime::reset()
     sceneResourceIdentity_ = 0;
     instanceUpload_.reset();
     runtimeRenderNodeIndices_.clear();
+    runtimeRenderNodeRevision_ = 0;
     gpuSceneInstanceMapping_.clear();
     rasterInstanceCandidates_.clear();
     pageBuffer_.reset();
@@ -1082,6 +1083,9 @@ void MeshletStreamRuntime::reset()
     rtRepresentationGroupCapacity_ = 0;
     rtRepresentationStateWordCount_ = 0;
     pageTableMutationSerial_ = 1;
+    shadowTrianglePageTableMutationSerial_ = 1;
+    shadowTrianglePageMask_.clear();
+    shadowObservedPageMask_.reset();
     maxBlasClustersPerBuild_ = 0;
     blasPublicationEpoch_ = std::make_shared<uint32_t>(0);
     blasAddressBufferState_ = ResourceState::Undefined;

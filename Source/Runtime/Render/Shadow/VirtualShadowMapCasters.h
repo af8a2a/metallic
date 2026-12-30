@@ -28,6 +28,9 @@ struct VirtualShadowMapGPUHierarchy
     std::shared_ptr<MeshletStreamRuntime> stream;
     uint32_t pageCount = 0;
     uint32_t pageTableMutationSerial = 0;
+    uint32_t dynamicInstanceCount = 0;
+    uint32_t dynamicClusterCount = 0;
+    uint32_t maxGroupCount = 0;
     uint64_t layoutKey = 0;
 };
 
@@ -60,6 +63,7 @@ struct VirtualShadowMapCasterSettings
     uint64_t texturePublicationRevision = 0;
     bool instanceBuild = false;
     bool hierarchyHZB = false;
+    bool shadowLODAllowMask = false; // Allow MASK casters to use cooked GPU shadow LOD instead of forcing base geometry.
     // One entry per material when individual image publications are available.
     // Direct producers with only a global revision leave this empty.
     std::span<const VirtualShadowMapMaterialTextureRevisions> materialTextureRevisions;
@@ -138,6 +142,45 @@ struct VirtualShadowMapVoxelCasters
     }
 };
 
+struct VirtualShadowMapStreamCandidateFaceGate
+{
+    uint32_t statisticsHandle = UINT32_MAX;
+    uint32_t pagesHandle = UINT32_MAX;
+    uint32_t coarsePage = 0u;
+    uint32_t dirtyBitMask = 2u;
+};
+
+struct VirtualShadowMapStreamCandidateJob
+{
+    ComputePipeline* gatePipeline = nullptr;
+    ComputePipeline* preparePipeline = nullptr;
+    Buffer* bounds = nullptr;
+    Buffer* locators = nullptr;
+    Buffer* stateBuffer = nullptr;
+    uint32_t sourceParamsHandle = UINT32_MAX;
+    uint32_t boundsHandle = UINT32_MAX;
+    uint32_t locatorsHandle = UINT32_MAX;
+    uint32_t stateHandle = UINT32_MAX;
+    uint32_t candidateCount = 0u;
+    uint32_t requiredSerial = 0u;
+    std::shared_ptr<void> retainer;
+    std::vector<ResourceLease> leases;
+
+    bool valid() const
+    {
+        return gatePipeline != nullptr && preparePipeline != nullptr &&
+            bounds != nullptr && locators != nullptr && stateBuffer != nullptr &&
+            candidateCount != 0u && requiredSerial != 0u;
+    }
+};
+
+Result<> recordVirtualShadowMapStreamCandidateJob(
+    CommandBuffer& commands,
+    ResourceRegistry& registry,
+    const VirtualShadowMapStreamCandidateJob& job,
+    std::span<const VirtualShadowMapStreamCandidateFaceGate> faces,
+    RenderGraphExecutionContext* gpuProfiler = nullptr);
+
 struct VirtualShadowMapCasterResources
 {
     Buffer* parameters = nullptr;
@@ -163,6 +206,10 @@ struct VirtualShadowMapCasterResources
     // CPU-only immutable primitive topology, shared across base upload snapshots.
     std::shared_ptr<VirtualShadowMapLODMetadataCache> lodMetadata;
     std::shared_ptr<VirtualShadowMapGPUHierarchy> gpuLOD;
+    // Exact asset pages referenced by streamed shadow triangle candidates.
+    std::shared_ptr<const std::vector<uint8_t>> observedStreamPages;
+    // Optional GPU-gated stream candidate cache update executed right before VSM build.
+    VirtualShadowMapStreamCandidateJob streamCandidateJob;
     VirtualShadowMapVoxelCasters voxelCasters;
     VirtualShadowMapAdaptivePatchCasters adaptivePatchCasters;
     // Sorted by id. Hidden/deleted casters are absent so the cache can invalidate
@@ -246,6 +293,7 @@ public:
         Device& device, CommandBuffer& commands, const scene::Scene& scene,
         const MeshletStreamShadowGeometryView* stream, const VirtualShadowMapCasterResources& base,
         const VirtualShadowMapCasterSettings& settings, std::string& log, CPUProfileRecorder* profiler = nullptr);
+    struct PageRequestPool;
     Result<> prepareStreamCandidateCache(
         Device& device, CommandBuffer& commands, const MeshletStreamShadowGeometryView& stream,
         VirtualShadowMapCasterResources& casters, std::string& log, RenderGraphExecutionContext* gpuProfiler = nullptr);
@@ -259,6 +307,7 @@ private:
     std::shared_ptr<StreamedBase> streamedBase_;
     std::shared_ptr<StreamedHierarchy> streamedHierarchy_;
     std::shared_ptr<StreamCandidateCache> streamCandidateCache_;
+    std::shared_ptr<PageRequestPool> pageRequestPool_;
     std::shared_ptr<VirtualShadowMapLODMetadataCache> lodMetadata_;
 };
 
