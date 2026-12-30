@@ -7,12 +7,14 @@ Key features:
      Ash_A2, Maple_Med1, YoungTree_A1, Cornus_A1, Bramble_A1) with zero dropped
      LeafReferences, spatially clustered into 8-16 Nanite Assembly bough parts
      per tree so thousands of trees stay compact and stream cleanly.
-  2. Large-scale 2.2 km x 2.2 km canyon & river valley ROI aligned to the
-     official nvidia_forest.nvforest overlook camera, with density-map-driven
-     placement (~3,200 trees) and a sloping reflective alpine river/lake mesh.
+  2. Large-scale 2.2 km x 2.2 km canyon & valley ROI aligned to the official
+     nvidia_forest.nvforest overlook camera, with density-map-driven placement
+     (~3,200 trees) and authentic terrain-only ground geometry (no synthetic
+     water sheets).
   3. Multi-layer 4096x4096 (2x2 x 2048) PBR terrain splat baking driven by
-     RgbMask01 (dirty/damaged), RgbMask02 (road/rock/wet), density maps, and
-     cliff slope using the official terrain/materials PBR library.
+     RgbMask01 (dirty/damaged), RgbMask02 (road/rock/wet streambed mud),
+     density maps, and cliff slope using the official terrain/materials PBR
+     library.
 
 Outputs:
   Asset/Forest/ForestScene.gltf
@@ -188,24 +190,6 @@ def simplify_mesh_grid(
         out_uv[used].astype(np.float32),
         remap.astype(np.uint32),
     )
-
-
-def box_blur_2d(arr: np.ndarray, radius: int, passes: int = 2) -> np.ndarray:
-    """Fast separable box blur using cumulative sums (no scipy dependency)."""
-    if radius <= 0:
-        return arr.copy()
-    out = arr.astype(np.float32, copy=True)
-    k = 2 * radius + 1
-    for _ in range(passes):
-        # Horizontal pass
-        pad = np.pad(out, ((0, 0), (radius, radius)), mode="edge")
-        cs = np.cumsum(np.pad(pad, ((0, 0), (1, 0)), mode="constant"), axis=1)
-        out = (cs[:, k:] - cs[:, :-k]) / float(k)
-        # Vertical pass
-        pad = np.pad(out, ((radius, radius), (0, 0)), mode="edge")
-        cs = np.cumsum(np.pad(pad, ((1, 0), (0, 0)), mode="constant"), axis=0)
-        out = (cs[k:, :] - cs[:-k, :]) / float(k)
-    return out
 
 
 def smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
@@ -499,7 +483,7 @@ class GltfBuilder:
 
 
 # ---------------------------------------------------------------------------
-# Terrain heightfield, multi-layer RgbMask01/02 splat baking & river builder
+# Terrain heightfield & multi-layer RgbMask01/02 splat baking
 # ---------------------------------------------------------------------------
 
 class ForestTerrain:
@@ -904,104 +888,6 @@ class ForestTerrain:
                 prim = builder.add_primitive(pos, nrm, uv, tris, quad_mats[qz][qx])
                 mesh_idx = builder.add_mesh(f"TerrainTile_{tx_idx}_{tz_idx}", [prim])
                 builder.add_node({"name": f"TerrainTile_{tx_idx}_{tz_idx}", "mesh": mesh_idx}, root=True)
-
-        # Save cached grid for river generation
-        self._grid_xs = xs
-        self._grid_zs = zs
-        self._grid_y = grid_y
-
-    def emit_river_water(self, builder: GltfBuilder) -> int:
-        """Build a sloping reflective alpine river & valley lake mesh following RgbMask02.B (wet)."""
-        xs = self._grid_xs
-        zs = self._grid_zs
-        grid_y = self._grid_y
-        n = xs.size
-
-        wx_grid = self.center_wx + xs[None, :]
-        wz_grid = self.center_wz + zs[:, None]
-        fx = np.clip(((wx_grid + 2500.0) / self.world_size) * (self.w - 1) - self.px0, 0.0, self.mask2.shape[1] - 1.0001)
-        fy = np.clip(((wz_grid + 2500.0) / self.world_size) * (self.h - 1) - self.py0, 0.0, self.mask2.shape[0] - 1.0001)
-        wet = self.mask2[fy.astype(np.int32), fx.astype(np.int32), 2]
-
-        # Identify river channel & valley lakes (wet > 0.54) strictly on gentle valley floors
-        # (avoiding steep upper mountain runoff gullies so water never clings to cliffs).
-        step = self.roi_size / float(n - 1)
-        dy_dx = np.gradient(grid_y, step, axis=1)
-        dy_dz = np.gradient(grid_y, step, axis=0)
-        slope_ny = 1.0 / np.sqrt(1.0 + dy_dx * dy_dx + dy_dz * dy_dz)
-        raw_y = grid_y + self.base_elev
-        core = (wet > 0.54) & (slope_ny > 0.89) & (raw_y < 305.0)
-        dil = core.copy()
-        for _ in range(2):
-            p = np.pad(dil, 1, mode="constant", constant_values=False)
-            dil = (
-                p[1:-1, 1:-1] | p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:]
-                | p[:-2, :-2] | p[:-2, 2:] | p[2:, :-2] | p[2:, 2:]
-            )
-        # Keep dilated bank edges strictly on low-slope valley margins
-        dil = dil & (slope_ny > 0.80) & (raw_y < 312.0)
-
-        # Smooth water surface: lift riverbed slightly along wet centerline, smooth downhill
-        wet_w = np.where(core, 1.0, 0.0).astype(np.float32)
-        weighted_h = box_blur_2d(grid_y.astype(np.float32) * wet_w, radius=4, passes=2)
-        weight_sum = box_blur_2d(wet_w, radius=4, passes=2)
-        water_y = np.where(weight_sum > 1e-4, weighted_h / np.maximum(weight_sum, 1e-4) + 1.15, grid_y - 2.0)
-        water_y = np.minimum(water_y, grid_y + 1.8)
-
-        ripple_nrm = builder.add_texture_from_path(
-            self.forest_root / "terrain/materials/water/sand_ripples_normal.jpg", max_dim=512
-        )
-        water_mat = builder.add_material({
-            "name": "AlpineRiverWater",
-            "pbrMetallicRoughness": {
-                "baseColorFactor": [0.055, 0.125, 0.155, 1.0],
-                "metallicFactor": 0.08,
-                "roughnessFactor": 0.075,
-            },
-            "normalTexture": {"index": ripple_nrm, "scale": 0.16},
-            "doubleSided": False,
-        })
-
-        # Emit river in 4x4 chunks so off-screen river segments frustum-cull cleanly
-        chunks = 4
-        q_step = (n - 1) // chunks
-        emitted_tris = 0
-        for cz in range(chunks):
-            for cx in range(chunks):
-                ix0, ix1 = cx * q_step, (cx + 1) * q_step
-                iz0, iz1 = cz * q_step, (cz + 1) * q_step
-                cell_mask = (
-                    dil[iz0:iz1, ix0:ix1]
-                    & dil[iz0:iz1, ix0 + 1 : ix1 + 1]
-                    & dil[iz0 + 1 : iz1 + 1, ix0:ix1]
-                    & dil[iz0 + 1 : iz1 + 1, ix0 + 1 : ix1 + 1]
-                )
-                ci, cj = np.where(cell_mask)
-                if ci.size == 0:
-                    continue
-                n_vx = ix1 - ix0 + 1
-                sub_x = xs[ix0 : ix1 + 1]
-                sub_z = zs[iz0 : iz1 + 1]
-                gx, gz = np.meshgrid(sub_x, sub_z, indexing="xy")
-                gy = water_y[iz0 : iz1 + 1, ix0 : ix1 + 1]
-
-                v00 = ci * n_vx + cj
-                v10 = v00 + 1
-                v01 = v00 + n_vx
-                v11 = v01 + 1
-                tris = np.stack([v00, v01, v10, v10, v01, v11], axis=-1).reshape(-1).astype(np.uint32)
-
-                pos_all = np.stack([gx, gy, gz], axis=-1).reshape(-1, 3).astype(np.float32)
-                uv_all = np.stack([(gx / 28.0), (gz / 28.0)], axis=-1).reshape(-1, 2).astype(np.float32)
-                used, remap = np.unique(tris, return_inverse=True)
-                pos = pos_all[used]
-                uv = uv_all[used]
-                nrm = np.tile(np.array([[0.0, 1.0, 0.0]], dtype=np.float32), (pos.shape[0], 1))
-                prim = builder.add_primitive(pos, nrm, uv, remap.astype(np.uint32), water_mat)
-                mesh_idx = builder.add_mesh(f"RiverChunk_{cx}_{cz}", [prim])
-                builder.add_node({"name": f"RiverChunk_{cx}_{cz}", "mesh": mesh_idx}, root=True)
-                emitted_tris += int(remap.size // 3)
-        return emitted_tris
 
 
 # ---------------------------------------------------------------------------
@@ -1624,8 +1510,6 @@ def build_forest_scene(
     terrain = ForestTerrain(forest_root, center_wx=center_wx, center_wz=center_wz, roi_size=roi_size)
     print(f"[Terrain] Loaded EXR ROI {roi_size:.0f}m x {roi_size:.0f}m at ({center_wx:.0f}, {center_wz:.0f}), base_elev={terrain.base_elev:.1f}m")
     terrain.emit_tiles(builder, gen_dir, tiles_per_axis=8, quads_per_tile=64, force_rebake=force_rebake_terrain)
-    river_tris = terrain.emit_river_water(builder)
-    print(f"[River] Emitted reflective alpine river & valley lake mesh ({river_tris:,} tris)")
 
     # Elevate overlook camera slightly (+14m) above immediate ridge crowns to reveal the
     # winding alpine river, forested valley slopes, and sunlit limestone peaks clearly.
