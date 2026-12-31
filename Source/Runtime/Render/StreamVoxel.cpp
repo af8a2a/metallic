@@ -1,4 +1,5 @@
 #include "Runtime/Render/StreamVoxel.h"
+#include "Runtime/Render/Core/StaticTextureUpload.h"
 #include "Runtime/Scene/MeshletStreamAsset.h"
 
 #include <algorithm>
@@ -229,27 +230,123 @@ Result<> StreamVoxelRuntime::setDefinitions(
         return makeError(Error::InvalidArgument);
     }
 
-    auto createAndUpload = [&](const void* data, uint64_t bytes, uint32_t stride,
-                               std::unique_ptr<Buffer>& outBuf, const char* label) -> Result<> {
-        auto created = device.createBuffer({
-            .size = bytes,
-            .structureStride = stride,
-            .usage = BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress,
-            .memoryLocation = MemoryLocation::HostUpload,
-        });
-        if (!created) {
-            log = std::string("StreamVoxelRuntime: failed to allocate ") + label;
-            return makeError(created.error());
+    struct StaticUploadChunk {
+        const void* data = nullptr;
+        uint64_t bytes = 0u;
+        uint32_t stride = 0u;
+        const char* label = "";
+        uint64_t stagingOffset = 0u;
+        std::unique_ptr<Buffer> dst;
+    };
+    auto alignUp256 = [](uint64_t value) -> uint64_t {
+        return (value + 255ull) & ~255ull;
+    };
+    auto uploadStaticDeviceBuffers = [&](std::span<StaticUploadChunk> chunks) -> Result<> {
+        Queue* uploadQueue = device.getQueue(QueueType::Graphics);
+        Queue* computeQueue = device.getQueue(QueueType::Compute);
+        if (uploadQueue == nullptr) { uploadQueue = computeQueue; }
+        if (uploadQueue == nullptr) {
+            log = "StreamVoxelRuntime: device has no graphics or compute queue for static upload";
+            return makeError(Error::Unsupported);
         }
-        if (auto r = writeVoxelHostBuffer(**created, data, bytes, log); !r) { return r; }
-        outBuf = std::move(*created);
+
+        uint64_t totalStagingBytes = 0u;
+        for (StaticUploadChunk& chunk : chunks) {
+            chunk.stagingOffset = alignUp256(totalStagingBytes);
+            totalStagingBytes = chunk.stagingOffset + chunk.bytes;
+        }
+        auto staging = device.createBuffer({
+            .size = std::max<uint64_t>(totalStagingBytes, 16u),
+            .usage = BufferUsageBits::TransferSource,
+            .memoryLocation = MemoryLocation::HostUpload,
+            .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
+        });
+        if (!staging) {
+            log = "StreamVoxelRuntime: failed to allocate static staging buffer";
+            return makeError(staging.error());
+        }
+        void* mapped = (*staging)->map();
+        if (mapped == nullptr) {
+            log = "StreamVoxelRuntime: failed to map static staging buffer";
+            return makeError(Error::Failure);
+        }
+        auto* dstBytes = static_cast<uint8_t*>(mapped);
+        for (const StaticUploadChunk& chunk : chunks) {
+            std::memcpy(dstBytes + chunk.stagingOffset, chunk.data, static_cast<size_t>(chunk.bytes));
+        }
+        (*staging)->flush({.offset = 0u, .size = totalStagingBytes});
+        (*staging)->unmap();
+
+        for (StaticUploadChunk& chunk : chunks) {
+            auto created = device.createBuffer({
+                .size = chunk.bytes,
+                .structureStride = chunk.stride,
+                .usage = BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress | BufferUsageBits::TransferDestination,
+                .memoryLocation = MemoryLocation::Device,
+                .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
+            });
+            if (!created) {
+                log = std::string("StreamVoxelRuntime: failed to allocate device ") + chunk.label;
+                return makeError(created.error());
+            }
+            chunk.dst = std::move(*created);
+        }
+
+        auto pool = device.createCommandPool(*uploadQueue);
+        if (!pool) {
+            log = "StreamVoxelRuntime: failed to create static upload command pool";
+            return makeError(pool.error());
+        }
+        auto commands = (*pool)->createCommandBuffer();
+        if (!commands) {
+            log = "StreamVoxelRuntime: failed to create static upload command buffer";
+            return makeError(commands.error());
+        }
+        if (auto r = (*commands)->begin(); !r) { return r; }
+        std::vector<BufferBarrierDesc> barriers;
+        barriers.reserve(chunks.size());
+        for (const StaticUploadChunk& chunk : chunks) {
+            auto srcSlice = (*staging)->slice({chunk.stagingOffset, chunk.bytes});
+            if (!srcSlice) { return makeError(srcSlice.error()); }
+            auto dstSlice = chunk.dst->slice({0u, chunk.bytes});
+            if (!dstSlice) { return makeError(dstSlice.error()); }
+            if (auto r = (*commands)->copyBuffer(*srcSlice, *dstSlice); !r) { return r; }
+            barriers.push_back(BufferBarrierDesc{
+                .buffer = chunk.dst.get(),
+                .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+                .after = {PipelineStageBits::AllCommands, AccessBits::ShaderRead},
+                .range = {.offset = 0u, .size = chunk.bytes},
+            });
+        }
+        if (auto r = (*commands)->synchronize(BarrierDesc{.buffers = barriers}); !r) { return r; }
+        if (auto r = (*commands)->end(); !r) { return r; }
+        if (auto r = submitStaticComputeUpload(device, *uploadQueue, **commands, computeQueue); !r) {
+            log = "StreamVoxelRuntime: failed to submit static device upload";
+            return r;
+        }
         return {};
     };
 
     // Precompute per-brick material-override bit (packedStartPos1 bit 31) so Pass 1 skips
-    // 16.5 MB attributes[] global reads on ~70% of bricks that inherit cluster.materialIndex.
+    // 16.5 MB attributes[] global reads on ~70% of bricks that inherit cluster.materialIndex,
+    // and pack 1-bit-per-brick porous mask trailer after u8 coverage so 100%-opaque bricks
+    // take the zero-fetch Pass 2a/2b opaque DDA fast path.
     std::vector<StreamVoxelCluster> preparedClusters(clusters.begin(), clusters.end());
     std::vector<StreamVoxelBrick> preparedBricks(bricks.begin(), bricks.end());
+    const size_t coverageWords = (attributes.size() + 3u) / 4u;
+    const size_t brickPorousWords = (preparedBricks.size() + 31u) / 32u;
+    std::vector<uint32_t> packedCoverage(coverageWords + brickPorousWords, 0u);
+    std::fill_n(packedCoverage.begin(), coverageWords, 0xffffffffu);
+    for (size_t i = 0u; i < attributes.size(); ++i) {
+        const uint32_t covU16 = attributes[i].packedMeta & 0xffffu;
+        uint32_t covU8 = 255u;
+        if (covU16 < 65000u) {
+            covU8 = std::clamp((covU16 + 128u) >> 8u, 0u, 254u);
+        }
+        const size_t wordIdx = i >> 2u;
+        const uint32_t shift = static_cast<uint32_t>((i & 3u) << 3u);
+        packedCoverage[wordIdx] = (packedCoverage[wordIdx] & ~(0xffu << shift)) | (covU8 << shift);
+    }
     for (StreamVoxelCluster& cluster : preparedClusters) {
         cluster.flags |= METALLIC_STREAM_VOXEL_CLUSTER_FLAG_BRICK_MAT_OVERRIDE;
         const uint32_t brickEnd = std::min(cluster.brickOffset + cluster.brickCount, static_cast<uint32_t>(preparedBricks.size()));
@@ -262,32 +359,32 @@ Result<> StreamVoxelRuntime::setDefinitions(
                 if (attrMat != METALLIC_STREAM_VOXEL_INVALID_INDEX && attrMat != cluster.materialIndex) {
                     brick.packedStartPos1 |= METALLIC_STREAM_VOXEL_BRICK_FLAG_MAT_OVERRIDE;
                 }
+                const uint64_t revBits = static_cast<uint64_t>(brick.reverseBrickBitsLo) |
+                    (static_cast<uint64_t>(brick.reverseBrickBitsHi) << 32ull);
+                const uint32_t occCount = static_cast<uint32_t>(std::popcount(revBits));
+                const size_t attrEnd = std::min(static_cast<size_t>(firstAttrIdx) + occCount, attributes.size());
+                for (size_t ai = firstAttrIdx; ai < attrEnd; ++ai) {
+                    if ((attributes[ai].packedMeta & 0xffffu) < 65000u) {
+                        packedCoverage[coverageWords + (bi >> 5u)] |= (1u << (bi & 31u));
+                        break;
+                    }
+                }
             }
         }
     }
 
-    std::vector<uint32_t> packedCoverage((attributes.size() + 3u) / 4u, 0xffffffffu);
-    for (size_t i = 0u; i < attributes.size(); ++i) {
-        const uint32_t covU16 = attributes[i].packedMeta & 0xffffu;
-        uint32_t covU8 = 255u;
-        if (covU16 < 65000u) {
-            covU8 = std::clamp((covU16 + 128u) >> 8u, 0u, 254u);
-        }
-        const size_t wordIdx = i >> 2u;
-        const uint32_t shift = static_cast<uint32_t>((i & 3u) << 3u);
-        packedCoverage[wordIdx] = (packedCoverage[wordIdx] & ~(0xffu << shift)) | (covU8 << shift);
-    }
+    std::array<StaticUploadChunk, 4> chunks{{
+        {preparedClusters.data(), preparedClusters.size() * sizeof(StreamVoxelCluster), sizeof(StreamVoxelCluster), "clusters"},
+        {preparedBricks.data(), preparedBricks.size() * sizeof(StreamVoxelBrick), sizeof(StreamVoxelBrick), "bricks"},
+        {attributes.data(), attributes.size_bytes(), sizeof(StreamVoxelAttribute), "attributes"},
+        {packedCoverage.data(), packedCoverage.size() * sizeof(uint32_t), sizeof(uint32_t), "coverage"},
+    }};
+    if (auto r = uploadStaticDeviceBuffers(chunks); !r) { return r; }
 
-    std::unique_ptr<Buffer> cBuf, bBuf, aBuf, covBuf;
-    if (auto r = createAndUpload(preparedClusters.data(), preparedClusters.size() * sizeof(StreamVoxelCluster), sizeof(StreamVoxelCluster), cBuf, "clusters"); !r) { return r; }
-    if (auto r = createAndUpload(preparedBricks.data(), preparedBricks.size() * sizeof(StreamVoxelBrick), sizeof(StreamVoxelBrick), bBuf, "bricks"); !r) { return r; }
-    if (auto r = createAndUpload(attributes.data(), attributes.size_bytes(), sizeof(StreamVoxelAttribute), aBuf, "attributes"); !r) { return r; }
-    if (auto r = createAndUpload(packedCoverage.data(), packedCoverage.size() * sizeof(uint32_t), sizeof(uint32_t), covBuf, "coverage"); !r) { return r; }
-
-    clustersBuffer_ = std::move(cBuf);
-    bricksBuffer_ = std::move(bBuf);
-    attributesBuffer_ = std::move(aBuf);
-    coverageBuffer_ = std::move(covBuf);
+    clustersBuffer_ = std::move(chunks[0].dst);
+    bricksBuffer_ = std::move(chunks[1].dst);
+    attributesBuffer_ = std::move(chunks[2].dst);
+    coverageBuffer_ = std::move(chunks[3].dst);
     cpuClusters_ = std::move(preparedClusters);
     clusterCount_ = static_cast<uint32_t>(clusters.size());
     brickCount_ = static_cast<uint32_t>(bricks.size());

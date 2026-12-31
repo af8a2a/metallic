@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cctype>
 #include <chrono>
@@ -2645,6 +2646,26 @@ struct CookVoxelMaterialContext {
         return (img.width > 0u && img.height > 0u && !img.rgba0.empty()) ? &img : nullptr;
     }
 
+    static float sampleAlphaFast(
+        const CookVoxelMaterialInfo& mat,
+        const CookVoxelTextureImage& img,
+        float u,
+        float v)
+    {
+        const auto& xf = mat.uvTransform;
+        float tu = xf[0] * u + xf[1] * v + xf[2];
+        float tv = xf[3] * u + xf[4] * v + xf[5];
+        if (!std::isfinite(tu)) { tu = 0.5f; }
+        if (!std::isfinite(tv)) { tv = 0.5f; }
+        tu = mat.wrapRepeatU ? (tu - std::floor(tu)) : std::clamp(tu, 0.0f, 1.0f);
+        tv = mat.wrapRepeatV ? (tv - std::floor(tv)) : std::clamp(tv, 0.0f, 1.0f);
+
+        const uint32_t x0 = std::min(static_cast<uint32_t>(tu * static_cast<float>(img.width)), img.width - 1u);
+        const uint32_t y0 = std::min(static_cast<uint32_t>(tv * static_cast<float>(img.height)), img.height - 1u);
+        const size_t idx0 = (static_cast<size_t>(y0) * img.width + x0) * 4u;
+        return static_cast<float>(img.rgba0[idx0 + 3u]) * (1.0f / 255.0f);
+    }
+
     static void sampleTexture(
         const CookVoxelMaterialInfo& mat,
         const CookVoxelTextureImage& img,
@@ -2692,6 +2713,361 @@ struct CookVoxelMaterialContext {
         }
     }
 };
+
+// UE6 SGGX.h (Heitz et al. 2015) microflake covariance NDF for coverage-conserving thinning.
+struct CookSGGX {
+    float xx = 0.0f, yy = 0.0f, zz = 0.0f;
+    float xy = 0.0f, xz = 0.0f, yz = 0.0f;
+
+    void addNormal(float nx, float ny, float nz)
+    {
+        xx += nx * nx;
+        yy += ny * ny;
+        zz += nz * nz;
+        xy += nx * ny;
+        xz += nx * nz;
+        yz += ny * nz;
+    }
+
+    void scale(float s)
+    {
+        xx *= s; yy *= s; zz *= s;
+        xy *= s; xz *= s; yz *= s;
+    }
+
+    void blendIn(const CookSGGX& src, float srcScale, float dstScale)
+    {
+        xx = src.xx * srcScale + xx * dstScale;
+        yy = src.yy * srcScale + yy * dstScale;
+        zz = src.zz * srcScale + zz * dstScale;
+        xy = src.xy * srcScale + xy * dstScale;
+        xz = src.xz * srcScale + xz * dstScale;
+        yz = src.yz * srcScale + yz * dstScale;
+    }
+
+    float projectedArea(float dx, float dy, float dz) const
+    {
+        const float x = dx * xx + dy * xy + dz * xz;
+        const float y = dx * xy + dy * yy + dz * yz;
+        const float z = dx * xz + dy * yz + dz * zz;
+        const float wSw = dx * x + dy * y + dz * z;
+        return std::sqrt(std::max(0.0f, wSw));
+    }
+};
+
+constexpr uint32_t kCookVoxelNumRays = 64u;
+constexpr uint32_t kCookVoxelRayVariations = 64u;
+constexpr uint32_t kCookVoxelDirBins = 7u;
+
+struct CookUnitVoxelRay {
+    float ox, oy, oz;
+    float dx, dy, dz;
+    float invDx, invDy, invDz;
+    float tMax;
+    uint8_t dirBin;
+};
+
+float cookRadicalInverse(uint32_t index, uint32_t base)
+{
+    float invBase = 1.0f / static_cast<float>(base);
+    float invBi = invBase;
+    float result = 0.0f;
+    while (index > 0u) {
+        const uint32_t digit = index % base;
+        result += static_cast<float>(digit) * invBi;
+        index /= base;
+        invBi *= invBase;
+    }
+    return result;
+}
+
+uint32_t cookVoxelHash3(int32_t x, int32_t y, int32_t z)
+{
+    uint32_t h = static_cast<uint32_t>(x) * 73856093u ^
+                 static_cast<uint32_t>(y) * 19349663u ^
+                 static_cast<uint32_t>(z) * 83492791u;
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= h >> 15u;
+    h *= 0x846ca68bu;
+    h ^= h >> 16u;
+    return h;
+}
+
+uint64_t packCookVoxelGridKey(int32_t gx, int32_t gy, int32_t gz)
+{
+    // Bias by 2^20 so signed grid coordinates in [-1M, +1M) pack losslessly into 63 bits.
+    constexpr int64_t kBias = 1ll << 20;
+    const uint64_t ux = static_cast<uint64_t>(static_cast<int64_t>(gx) + kBias) & 0x1fffffull;
+    const uint64_t uy = static_cast<uint64_t>(static_cast<int64_t>(gy) + kBias) & 0x1fffffull;
+    const uint64_t uz = static_cast<uint64_t>(static_cast<int64_t>(gz) + kBias) & 0x1fffffull;
+    return ux | (uy << 21u) | (uz << 42u);
+}
+
+// Precomputed 64-variation x 64-ray table in unit-voxel coordinates [0, 1]^3
+// (UE6 Cluster.cpp::GenerateRay uniform-line-through-cube sampler + 7 orientation-agnostic direction bins).
+const std::array<std::array<CookUnitVoxelRay, kCookVoxelNumRays>, kCookVoxelRayVariations>& cookUnitVoxelRayTable()
+{
+    static const auto kTable = [] {
+        constexpr float kTwoPi = 6.28318530717958647692f;
+        constexpr float kHalfSqrt3 = 0.86602540378443864676f;
+        constexpr float kInvSqrt3 = 0.57735026918962576451f;
+        constexpr float kDirAxes[kCookVoxelDirBins][3] = {
+            {1.0f, 0.0f, 0.0f},
+            {0.0f, 1.0f, 0.0f},
+            {0.0f, 0.0f, 1.0f},
+            { kInvSqrt3,  kInvSqrt3, kInvSqrt3},
+            {-kInvSqrt3,  kInvSqrt3, kInvSqrt3},
+            { kInvSqrt3, -kInvSqrt3, kInvSqrt3},
+            {-kInvSqrt3, -kInvSqrt3, kInvSqrt3},
+        };
+
+        std::array<std::array<CookUnitVoxelRay, kCookVoxelNumRays>, kCookVoxelRayVariations> table{};
+        for (uint32_t var = 0u; var < kCookVoxelRayVariations; ++var) {
+            const float shift0 = cookRadicalInverse(var + 1u, 11u);
+            const float shift1 = cookRadicalInverse(var + 1u, 13u);
+            const float shift2 = cookRadicalInverse(var + 1u, 17u);
+            const float shift3 = cookRadicalInverse(var + 1u, 19u);
+            uint32_t sampleIdx = 1u;
+            for (uint32_t r = 0u; r < kCookVoxelNumRays; ++r) {
+                CookUnitVoxelRay ray{};
+                for (;;) {
+                    const uint32_t s = sampleIdx++;
+                    float u0 = cookRadicalInverse(s, 2u) + shift0; u0 -= std::floor(u0);
+                    float u1 = cookRadicalInverse(s, 3u) + shift1; u1 -= std::floor(u1);
+                    float u2 = cookRadicalInverse(s, 5u) + shift2; u2 -= std::floor(u2);
+                    float u3 = cookRadicalInverse(s, 7u) + shift3; u3 -= std::floor(u3);
+
+                    const float dz = 1.0f - 2.0f * u0;
+                    const float sinTheta = std::sqrt(std::max(0.0f, 1.0f - dz * dz));
+                    const float phi = kTwoPi * u1;
+                    const float dx = sinTheta * std::cos(phi);
+                    const float dy = sinTheta * std::sin(phi);
+
+                    // Duff et al. 2017 branchless orthonormal basis.
+                    const float sign = dz >= 0.0f ? 1.0f : -1.0f;
+                    const float a = -1.0f / (sign + dz);
+                    const float b = dx * dy * a;
+                    const float tx0 = 1.0f + sign * a * dx * dx, tx1 = sign * b, tx2 = -sign * dx;
+                    const float ty0 = b, ty1 = sign + a * dy * dy, ty2 = -dy;
+
+                    const float diskR = std::sqrt(u2) * kHalfSqrt3;
+                    const float diskPhi = kTwoPi * u3;
+                    const float diskX = diskR * std::cos(diskPhi);
+                    const float diskY = diskR * std::sin(diskPhi);
+                    const float ox0 = tx0 * diskX + ty0 * diskY;
+                    const float oy0 = tx1 * diskX + ty1 * diskY;
+                    const float oz0 = tx2 * diskX + ty2 * diskY;
+
+                    auto safeInv = [](float d) -> float {
+                        return std::abs(d) > 1e-7f ? (1.0f / d) : (d >= 0.0f ? 1e7f : -1e7f);
+                    };
+                    const float invX = safeInv(dx);
+                    const float invY = safeInv(dy);
+                    const float invZ = safeInv(dz);
+                    const float cx = -ox0 * invX, cy = -oy0 * invY, cz = -oz0 * invZ;
+                    const float ex = std::abs(invX) * 0.5f;
+                    const float ey = std::abs(invY) * 0.5f;
+                    const float ez = std::abs(invZ) * 0.5f;
+                    const float t0 = std::max({cx - ex, cy - ey, cz - ez});
+                    const float t1 = std::min({cx + ex, cy + ey, cz + ez});
+                    if (t0 < t1 - 1e-5f) {
+                        ray.ox = 0.5f + ox0 + dx * t0;
+                        ray.oy = 0.5f + oy0 + dy * t0;
+                        ray.oz = 0.5f + oz0 + dz * t0;
+                        ray.dx = dx;
+                        ray.dy = dy;
+                        ray.dz = dz;
+                        ray.invDx = invX;
+                        ray.invDy = invY;
+                        ray.invDz = invZ;
+                        ray.tMax = t1 - t0;
+                        uint8_t bestBin = 0u;
+                        float bestAbsDot = -1.0f;
+                        for (uint8_t bIdx = 0u; bIdx < kCookVoxelDirBins; ++bIdx) {
+                            const float ad = std::abs(
+                                dx * kDirAxes[bIdx][0] + dy * kDirAxes[bIdx][1] + dz * kDirAxes[bIdx][2]);
+                            if (ad > bestAbsDot) {
+                                bestAbsDot = ad;
+                                bestBin = bIdx;
+                            }
+                        }
+                        ray.dirBin = bestBin;
+                        break;
+                    }
+                }
+                table[var][r] = ray;
+            }
+        }
+        return table;
+    }();
+    return kTable;
+}
+
+// Exact Akenine-Moller 13-axis SAT triangle vs unit voxel box [gx, gx+1]^3 overlap test.
+bool cookTriOverlapsUnitBox(
+    const float v0[3],
+    const float v1[3],
+    const float v2[3],
+    int32_t gx,
+    int32_t gy,
+    int32_t gz)
+{
+    constexpr float kH = 0.50005f;
+    const float cx = static_cast<float>(gx) + 0.5f;
+    const float cy = static_cast<float>(gy) + 0.5f;
+    const float cz = static_cast<float>(gz) + 0.5f;
+
+    const float a0 = v0[0] - cx, a1 = v0[1] - cy, a2 = v0[2] - cz;
+    const float b0 = v1[0] - cx, b1 = v1[1] - cy, b2 = v1[2] - cz;
+    const float c0 = v2[0] - cx, c1 = v2[1] - cy, c2 = v2[2] - cz;
+
+    // 3 box face axes
+    if (std::min({a0, b0, c0}) > kH || std::max({a0, b0, c0}) < -kH) { return false; }
+    if (std::min({a1, b1, c1}) > kH || std::max({a1, b1, c1}) < -kH) { return false; }
+    if (std::min({a2, b2, c2}) > kH || std::max({a2, b2, c2}) < -kH) { return false; }
+
+    const float e0x = b0 - a0, e0y = b1 - a1, e0z = b2 - a2;
+    const float e1x = c0 - b0, e1y = c1 - b1, e1z = c2 - b2;
+    const float e2x = a0 - c0, e2y = a1 - c1, e2z = a2 - c2;
+
+    // 1 triangle normal axis
+    const float nx = e0y * (c2 - a2) - e0z * (c1 - a1);
+    const float ny = e0z * (c0 - a0) - e0x * (c2 - a2);
+    const float nz = e0x * (c1 - a1) - e0y * (c0 - a0);
+    const float planeD = nx * a0 + ny * a1 + nz * a2;
+    const float planeR = kH * (std::abs(nx) + std::abs(ny) + std::abs(nz));
+    if (std::abs(planeD) > planeR) { return false; }
+
+    // 9 edge x box-axis cross products
+    auto axisTest = [&](float ex, float ey, float ez) -> bool {
+        // X x edge = (0, -ez, ey)
+        {
+            const float p0 = -ez * a1 + ey * a2;
+            const float p1 = -ez * b1 + ey * b2;
+            const float p2 = -ez * c1 + ey * c2;
+            const float rad = kH * (std::abs(ez) + std::abs(ey));
+            if (std::min({p0, p1, p2}) > rad || std::max({p0, p1, p2}) < -rad) { return false; }
+        }
+        // Y x edge = (ez, 0, -ex)
+        {
+            const float p0 = ez * a0 - ex * a2;
+            const float p1 = ez * b0 - ex * b2;
+            const float p2 = ez * c0 - ex * c2;
+            const float rad = kH * (std::abs(ez) + std::abs(ex));
+            if (std::min({p0, p1, p2}) > rad || std::max({p0, p1, p2}) < -rad) { return false; }
+        }
+        // Z x edge = (-ey, ex, 0)
+        {
+            const float p0 = -ey * a0 + ex * a1;
+            const float p1 = -ey * b0 + ex * b1;
+            const float p2 = -ey * c0 + ex * c1;
+            const float rad = kH * (std::abs(ey) + std::abs(ex));
+            if (std::min({p0, p1, p2}) > rad || std::max({p0, p1, p2}) < -rad) { return false; }
+        }
+        return true;
+    };
+    return axisTest(e0x, e0y, e0z) && axisTest(e1x, e1y, e1z) && axisTest(e2x, e2y, e2z);
+}
+
+struct CookRayTri {
+    float v0[3];
+    float e1[3];
+    float e2[3];
+    float minB[3];
+    float maxB[3];
+    uint32_t triIndex;
+};
+
+struct CookCellBvhNode {
+    float minX, minY, minZ;
+    uint32_t firstOrLeft;
+    float maxX, maxY, maxZ;
+    uint32_t count; // > 0 => leaf count, 0 => internal (children: firstOrLeft, firstOrLeft + 1)
+};
+
+void buildCookCellBvh(
+    std::span<const CookRayTri> rayTris,
+    std::vector<uint32_t>& cellTris,
+    std::vector<CookCellBvhNode>& outNodes)
+{
+    outNodes.clear();
+    if (cellTris.empty()) { return; }
+    outNodes.reserve(cellTris.size() * 2u);
+
+    auto makeBounds = [&](uint32_t begin, uint32_t end, CookCellBvhNode& node,
+                          float (&cMin)[3], float (&cMax)[3]) {
+        node.minX = node.minY = node.minZ = std::numeric_limits<float>::max();
+        node.maxX = node.maxY = node.maxZ = std::numeric_limits<float>::lowest();
+        cMin[0] = cMin[1] = cMin[2] = std::numeric_limits<float>::max();
+        cMax[0] = cMax[1] = cMax[2] = std::numeric_limits<float>::lowest();
+        for (uint32_t i = begin; i < end; ++i) {
+            const CookRayTri& t = rayTris[cellTris[i]];
+            node.minX = std::min(node.minX, t.minB[0]);
+            node.minY = std::min(node.minY, t.minB[1]);
+            node.minZ = std::min(node.minZ, t.minB[2]);
+            node.maxX = std::max(node.maxX, t.maxB[0]);
+            node.maxY = std::max(node.maxY, t.maxB[1]);
+            node.maxZ = std::max(node.maxZ, t.maxB[2]);
+            for (int a = 0; a < 3; ++a) {
+                const float c = 0.5f * (t.minB[a] + t.maxB[a]);
+                cMin[a] = std::min(cMin[a], c);
+                cMax[a] = std::max(cMax[a], c);
+            }
+        }
+    };
+
+    struct BuildTask {
+        uint32_t nodeIdx;
+        uint32_t begin;
+        uint32_t end;
+    };
+    outNodes.push_back({});
+    std::array<BuildTask, 64> stack{};
+    uint32_t sp = 0u;
+    stack[sp++] = {0u, 0u, static_cast<uint32_t>(cellTris.size())};
+
+    while (sp > 0u) {
+        const BuildTask task = stack[--sp];
+        float cMin[3], cMax[3];
+        CookCellBvhNode node{};
+        makeBounds(task.begin, task.end, node, cMin, cMax);
+        const uint32_t count = task.end - task.begin;
+        if (count <= 4u || sp + 2u >= stack.size()) {
+            node.firstOrLeft = task.begin;
+            node.count = count;
+            outNodes[task.nodeIdx] = node;
+            continue;
+        }
+        int axis = 0;
+        float span = cMax[0] - cMin[0];
+        if (cMax[1] - cMin[1] > span) { span = cMax[1] - cMin[1]; axis = 1; }
+        if (cMax[2] - cMin[2] > span) { span = cMax[2] - cMin[2]; axis = 2; }
+        if (span <= 1e-6f) {
+            node.firstOrLeft = task.begin;
+            node.count = count;
+            outNodes[task.nodeIdx] = node;
+            continue;
+        }
+        const uint32_t mid = task.begin + count / 2u;
+        std::nth_element(
+            cellTris.begin() + task.begin,
+            cellTris.begin() + mid,
+            cellTris.begin() + task.end,
+            [&](uint32_t lhs, uint32_t rhs) {
+                return (rayTris[lhs].minB[axis] + rayTris[lhs].maxB[axis]) <
+                       (rayTris[rhs].minB[axis] + rayTris[rhs].maxB[axis]);
+            });
+        const uint32_t leftIdx = static_cast<uint32_t>(outNodes.size());
+        outNodes.push_back({});
+        outNodes.push_back({});
+        node.firstOrLeft = leftIdx;
+        node.count = 0u;
+        outNodes[task.nodeIdx] = node;
+        stack[sp++] = {leftIdx + 1u, mid, task.end};
+        stack[sp++] = {leftIdx, task.begin, mid};
+    }
+}
 
 bool voxelizeTrianglesTo4x4x4Bricks(
     std::span<const CookVoxelTriangle> triangles,
@@ -2862,125 +3238,538 @@ bool voxelizeTrianglesTo4x4x4Bricks(
         }
     };
 
-    using GridKey = std::tuple<int32_t, int32_t, int32_t>;
-    std::map<GridKey, VoxelAccum> cells;
-    float voxelSize = std::max(maxExtent / static_cast<float>(res), 1e-4f);
-
-    constexpr float kSmallTriBary[4][3] = {
-        {1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f},
-        {0.70f, 0.15f, 0.15f},
-        {0.15f, 0.70f, 0.15f},
-        {0.15f, 0.15f, 0.70f},
+    struct CandidateCell {
+        int32_t gx = 0;
+        int32_t gy = 0;
+        int32_t gz = 0;
+        uint64_t key = 0ull;
+    };
+    struct CellRecord {
+        int32_t gx = 0;
+        int32_t gy = 0;
+        int32_t gz = 0;
+        uint64_t key = 0ull;
+        VoxelAccum acc{};
+        CookSGGX ndf{};
+        uint32_t winSlot = kMaxMaterials;
+        uint32_t winMat = kMeshletStreamVoxelInvalidIndex;
+        const CookVoxelMaterialInfo* winMatInfo = nullptr;
+        bool winDoubleSided = false;
+        bool winAlphaMasked = false;
+        bool alive = false;
+        float coverage = 1.0f;
     };
 
-    // Retry with coarser voxel size if total voxels would overflow 16-bit local vertOffset.
+    const auto& rayTable = cookUnitVoxelRayTable();
+    float voxelSize = std::max(maxExtent / static_cast<float>(res), 1e-4f);
+    std::vector<CellRecord> cellRecords;
+    size_t survivingTotal = 0u;
+
+    // Pre-resolve per-material pointers once per triangle (zero map/bounds work inside ray loop).
+    std::vector<const CookVoxelMaterialInfo*> triMatInfos(triangles.size(), nullptr);
+    std::vector<const CookVoxelTextureImage*> triImages(triangles.size(), nullptr);
+    for (size_t ti = 0u; ti < triangles.size(); ++ti) {
+        const CookVoxelMaterialInfo* mi =
+            materialContext != nullptr ? materialContext->materialFor(triangles[ti].materialIndex) : nullptr;
+        triMatInfos[ti] = mi;
+        triImages[ti] = materialContext != nullptr ? materialContext->imageFor(mi) : nullptr;
+    }
+
+    // Retry with coarser voxel size if surviving voxels would overflow 16-bit local vertOffset.
     for (uint32_t attempt = 0u; attempt < 8u; ++attempt) {
         const float invVoxel = 1.0f / voxelSize;
-        for (int alphaPass = 0; alphaPass < 2; ++alphaPass) {
-            const bool enforceAlphaCutoff = (alphaPass == 0);
-            cells.clear();
-            for (const CookVoxelTriangle& tri : triangles) {
-                const float e0x = tri.p1[0] - tri.p0[0], e0y = tri.p1[1] - tri.p0[1], e0z = tri.p1[2] - tri.p0[2];
-                const float e1x = tri.p2[0] - tri.p0[0], e1y = tri.p2[1] - tri.p0[1], e1z = tri.p2[2] - tri.p0[2];
-                const float e2x = tri.p2[0] - tri.p1[0], e2y = tri.p2[1] - tri.p1[1], e2z = tri.p2[2] - tri.p1[2];
-                const float l0 = std::sqrt(e0x * e0x + e0y * e0y + e0z * e0z);
-                const float l1 = std::sqrt(e1x * e1x + e1y * e1y + e1z * e1z);
-                const float l2 = std::sqrt(e2x * e2x + e2y * e2y + e2z * e2z);
-                const float maxEdge = std::max({l0, l1, l2});
-                const float cx = e0y * e1z - e0z * e1y;
-                const float cy = e0z * e1x - e0x * e1z;
-                const float cz = e0x * e1y - e0y * e1x;
-                const float triArea = std::max(0.5f * std::sqrt(cx * cx + cy * cy + cz * cz), 1e-6f);
-                const int steps = std::clamp(static_cast<int>(std::ceil(maxEdge * invVoxel * 2.0f)), 1, 64);
 
-                const CookVoxelMaterialInfo* matInfo =
-                    materialContext != nullptr ? materialContext->materialFor(tri.materialIndex) : nullptr;
-                const CookVoxelTextureImage* img =
-                    materialContext != nullptr ? materialContext->imageFor(matInfo) : nullptr;
-                const bool isDoubleSided = (matInfo != nullptr && matInfo->doubleSided);
-                const bool isAlphaMasked = (enforceAlphaCutoff && matInfo != nullptr && matInfo->alphaMasked && img != nullptr);
-                const float alphaCutoff = matInfo != nullptr ? matInfo->alphaCutoff : 0.5f;
+        // Step 1: Transform triangles to unit-voxel space & build conservative 26-connected CSR cell-tri table.
+        std::vector<CookRayTri> rayTris;
+        rayTris.reserve(triangles.size());
+        std::unordered_map<uint64_t, uint32_t> cellKeyToId;
+        cellKeyToId.reserve(std::min<size_t>(triangles.size() * 2u, 262144u));
+        std::vector<CandidateCell> candidateCells;
+        std::vector<std::pair<uint32_t, uint32_t>> cellTriPairs;
+        cellTriPairs.reserve(triangles.size() * 3u);
 
-                auto emitSample = [&](float w, float u, float v, float sampleWeight) {
-                    const float px = w * tri.p0[0] + u * tri.p1[0] + v * tri.p2[0];
-                    const float py = w * tri.p0[1] + u * tri.p1[1] + v * tri.p2[1];
-                    const float pz = w * tri.p0[2] + u * tri.p1[2] + v * tri.p2[2];
-                    const float tu = w * tri.uv0[0] + u * tri.uv1[0] + v * tri.uv2[0];
-                    const float tv = w * tri.uv0[1] + u * tri.uv1[1] + v * tri.uv2[1];
+        for (uint32_t ti = 0u; ti < static_cast<uint32_t>(triangles.size()); ++ti) {
+            const CookVoxelTriangle& tri = triangles[ti];
+            CookRayTri rt{};
+            rt.triIndex = ti;
+            const float v0[3] = {tri.p0[0] * invVoxel, tri.p0[1] * invVoxel, tri.p0[2] * invVoxel};
+            const float v1[3] = {tri.p1[0] * invVoxel, tri.p1[1] * invVoxel, tri.p1[2] * invVoxel};
+            const float v2[3] = {tri.p2[0] * invVoxel, tri.p2[1] * invVoxel, tri.p2[2] * invVoxel};
+            for (int a = 0; a < 3; ++a) {
+                rt.v0[a] = v0[a];
+                rt.e1[a] = v1[a] - v0[a];
+                rt.e2[a] = v2[a] - v0[a];
+                rt.minB[a] = std::min({v0[a], v1[a], v2[a]});
+                rt.maxB[a] = std::max({v0[a], v1[a], v2[a]});
+            }
+            const uint32_t rtIdx = static_cast<uint32_t>(rayTris.size());
+            rayTris.push_back(rt);
 
-                    float r0 = 0.0f, g0 = 0.0f, b0 = 0.0f, a0 = 1.0f;
-                    float rMip = 0.0f, gMip = 0.0f, bMip = 0.0f, aMip = 1.0f;
-                    const bool hasColor = (img != nullptr && matInfo != nullptr);
-                    if (hasColor) {
-                        CookVoxelMaterialContext::sampleTexture(
-                            *matInfo, *img, tu, tv, r0, g0, b0, a0, rMip, gMip, bMip, aMip);
-                        if (isAlphaMasked && a0 < alphaCutoff) {
-                            return;
+            const int32_t minX = static_cast<int32_t>(std::floor(rt.minB[0]));
+            const int32_t minY = static_cast<int32_t>(std::floor(rt.minB[1]));
+            const int32_t minZ = static_cast<int32_t>(std::floor(rt.minB[2]));
+            const int32_t maxX = std::max(minX, static_cast<int32_t>(std::floor(rt.maxB[0] - 1e-5f)));
+            const int32_t maxY = std::max(minY, static_cast<int32_t>(std::floor(rt.maxB[1] - 1e-5f)));
+            const int32_t maxZ = std::max(minZ, static_cast<int32_t>(std::floor(rt.maxB[2] - 1e-5f)));
+
+            auto addCellTri = [&](int32_t gx, int32_t gy, int32_t gz) {
+                const uint64_t key = packCookVoxelGridKey(gx, gy, gz);
+                auto [it, inserted] = cellKeyToId.emplace(key, static_cast<uint32_t>(candidateCells.size()));
+                if (inserted) {
+                    candidateCells.push_back({gx, gy, gz, key});
+                }
+                cellTriPairs.emplace_back(it->second, rtIdx);
+            };
+
+            if (minX == maxX && minY == maxY && minZ == maxZ) {
+                addCellTri(minX, minY, minZ);
+            } else {
+                for (int32_t gz = minZ; gz <= maxZ; ++gz) {
+                    for (int32_t gy = minY; gy <= maxY; ++gy) {
+                        for (int32_t gx = minX; gx <= maxX; ++gx) {
+                            if (cookTriOverlapsUnitBox(v0, v1, v2, gx, gy, gz)) {
+                                addCellTri(gx, gy, gz);
+                            }
                         }
-                    }
-
-                    const int32_t gx = static_cast<int32_t>(std::floor(px * invVoxel));
-                    const int32_t gy = static_cast<int32_t>(std::floor(py * invVoxel));
-                    const int32_t gz = static_cast<int32_t>(std::floor(pz * invVoxel));
-
-                    float nx = w * tri.n0[0] + u * tri.n1[0] + v * tri.n2[0];
-                    float ny = w * tri.n0[1] + u * tri.n1[1] + v * tri.n2[1];
-                    float nz = w * tri.n0[2] + u * tri.n1[2] + v * tri.n2[2];
-                    const float nLen = std::sqrt(nx * nx + ny * ny + nz * nz);
-                    if (nLen > 1e-6f) {
-                        const float invN = 1.0f / nLen;
-                        nx *= invN; ny *= invN; nz *= invN;
-                    }
-                    if (isDoubleSided) {
-                        // Flip downward/inward authored foliage normals into the outward crown hemisphere
-                        // before accumulation so double-sided canopies do not bake inverted -Y normals.
-                        const float rx = px - crownCenterX;
-                        const float ry = (py - crownCenterY) + crownUpBiasY;
-                        const float rz = pz - crownCenterZ;
-                        if (nx * rx + ny * ry + nz * rz < 0.0f) {
-                            nx = -nx; ny = -ny; nz = -nz;
-                        }
-                    }
-
-                    auto& acc = cells[{gx, gy, gz}];
-                    acc.nx += nx * sampleWeight;
-                    acc.ny += ny * sampleWeight;
-                    acc.nz += nz * sampleWeight;
-                    acc.weight += sampleWeight;
-                    acc.addMaterialSample(
-                        tri.materialIndex, sampleWeight, tu, tv,
-                        hasColor, r0, g0, b0, rMip, gMip, bMip, aMip);
-                };
-
-                if (steps == 1) {
-                    const float sampleWeight = triArea * 0.25f;
-                    for (int s = 0; s < 4; ++s) {
-                        emitSample(kSmallTriBary[s][0], kSmallTriBary[s][1], kSmallTriBary[s][2], sampleWeight);
-                    }
-                } else {
-                    const float invSteps = 1.0f / static_cast<float>(steps);
-                    const bool addMaskCenter = (isAlphaMasked && steps == 2);
-                    const int gridSamples = (steps + 1) * (steps + 2) / 2 + (addMaskCenter ? 1 : 0);
-                    const float sampleWeight = triArea / static_cast<float>(gridSamples);
-                    for (int iu = 0; iu <= steps; ++iu) {
-                        const float u = static_cast<float>(iu) * invSteps;
-                        for (int iv = 0; iv <= steps - iu; ++iv) {
-                            const float v = static_cast<float>(iv) * invSteps;
-                            const float w = 1.0f - u - v;
-                            emitSample(w, u, v, sampleWeight);
-                        }
-                    }
-                    if (addMaskCenter) {
-                        emitSample(1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f, sampleWeight);
                     }
                 }
             }
-            if (!cells.empty()) { break; }
         }
-        if (cells.size() <= 65535u) { break; }
+
+        if (candidateCells.empty()) { return false; }
+        // Fast pre-reject before tracing if even aggressive thinning cannot fit inside 16-bit vertOffset.
+        if (candidateCells.size() > 262144u) {
+            voxelSize *= 1.10f;
+            continue;
+        }
+
+        // Deterministic sort of candidate cells by (gx, gy, gz) -> bit-identical multi-threaded results.
+        const size_t numCandidates = candidateCells.size();
+        std::vector<uint32_t> order(numCandidates);
+        for (uint32_t i = 0u; i < static_cast<uint32_t>(numCandidates); ++i) { order[i] = i; }
+        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+            const CandidateCell& ca = candidateCells[a];
+            const CandidateCell& cb = candidateCells[b];
+            if (ca.gx != cb.gx) { return ca.gx < cb.gx; }
+            if (ca.gy != cb.gy) { return ca.gy < cb.gy; }
+            return ca.gz < cb.gz;
+        });
+        std::vector<uint32_t> oldToSorted(numCandidates, 0u);
+        std::vector<CandidateCell> sortedCells(numCandidates);
+        for (uint32_t i = 0u; i < static_cast<uint32_t>(numCandidates); ++i) {
+            sortedCells[i] = candidateCells[order[i]];
+            oldToSorted[order[i]] = i;
+        }
+
+        // Build CSR cell -> triangle indices table.
+        std::vector<uint32_t> cellTriOffsets(numCandidates + 1u, 0u);
+        for (const auto& [oldCell, rtIdx] : cellTriPairs) {
+            (void)rtIdx;
+            ++cellTriOffsets[oldToSorted[oldCell] + 1u];
+        }
+        for (size_t i = 0u; i < numCandidates; ++i) {
+            cellTriOffsets[i + 1u] += cellTriOffsets[i];
+        }
+        std::vector<uint32_t> cellTriIndices(cellTriPairs.size(), 0u);
+        {
+            std::vector<uint32_t> writeCursor = cellTriOffsets;
+            for (const auto& [oldCell, rtIdx] : cellTriPairs) {
+                const uint32_t sc = oldToSorted[oldCell];
+                cellTriIndices[writeCursor[sc]++] = rtIdx;
+            }
+        }
+
+        // Step 2: Parallel multi-ray stratified Sobol tracing inside each candidate voxel cell
+        // (UE6 Cluster.cpp::Voxelize multi-ray SGGX NDF + opacity sampling, alpha-masked pass-through).
+        bool fitBudget = false;
+        for (int alphaPass = 0; alphaPass < 2; ++alphaPass) {
+            const bool enforceAlphaCutoff = (alphaPass == 0);
+            std::vector<CellRecord> traced(numCandidates);
+
+            auto traceCellRange = [&](size_t beginCell, size_t endCell,
+                                      std::vector<uint32_t>& scratchTris,
+                                      std::vector<CookCellBvhNode>& scratchNodes) {
+                constexpr float kRayEps = 1e-4f;
+                for (size_t ci = beginCell; ci < endCell; ++ci) {
+                    const CandidateCell& cell = sortedCells[ci];
+                    const uint32_t triBegin = cellTriOffsets[ci];
+                    const uint32_t triEnd = cellTriOffsets[ci + 1u];
+                    const uint32_t triCount = triEnd - triBegin;
+                    if (triCount == 0u) { continue; }
+
+                    const bool useBvh = (triCount > 16u);
+                    if (useBvh) {
+                        scratchTris.assign(cellTriIndices.begin() + triBegin, cellTriIndices.begin() + triEnd);
+                        buildCookCellBvh(rayTris, scratchTris, scratchNodes);
+                    }
+
+                    const uint32_t varIdx = cookVoxelHash3(cell.gx, cell.gy, cell.gz) & (kCookVoxelRayVariations - 1u);
+                    const auto& rays = rayTable[varIdx];
+                    const float fx = static_cast<float>(cell.gx);
+                    const float fy = static_cast<float>(cell.gy);
+                    const float fz = static_cast<float>(cell.gz);
+
+                    CellRecord& rec = traced[ci];
+                    rec.gx = cell.gx;
+                    rec.gy = cell.gy;
+                    rec.gz = cell.gz;
+                    rec.key = cell.key;
+
+                    uint32_t hitCount = 0u;
+                    uint32_t rayCountBin[kCookVoxelDirBins]{};
+                    uint32_t hitCountBin[kCookVoxelDirBins]{};
+
+                    for (uint32_t r = 0u; r < kCookVoxelNumRays; ++r) {
+                        const CookUnitVoxelRay& ray = rays[r];
+                        ++rayCountBin[ray.dirBin];
+
+                        const float roX = fx + ray.ox;
+                        const float roY = fy + ray.oy;
+                        const float roZ = fz + ray.oz;
+                        const float rdX = ray.dx;
+                        const float rdY = ray.dy;
+                        const float rdZ = ray.dz;
+                        float bestT = ray.tMax + kRayEps;
+                        uint32_t bestTriIdx = UINT32_MAX;
+                        float bestU = 0.0f, bestV = 0.0f;
+
+                        auto testTriangle = [&](uint32_t rtIdx) {
+                            const CookRayTri& rt = rayTris[rtIdx];
+                            const float px = rdY * rt.e2[2] - rdZ * rt.e2[1];
+                            const float py = rdZ * rt.e2[0] - rdX * rt.e2[2];
+                            const float pz = rdX * rt.e2[1] - rdY * rt.e2[0];
+                            const float det = rt.e1[0] * px + rt.e1[1] * py + rt.e1[2] * pz;
+                            if (std::abs(det) <= 1e-8f) { return; }
+                            const float invDet = 1.0f / det;
+                            const float tx = roX - rt.v0[0];
+                            const float ty = roY - rt.v0[1];
+                            const float tz = roZ - rt.v0[2];
+                            const float u = (tx * px + ty * py + tz * pz) * invDet;
+                            if (u < -1e-5f || u > 1.0f + 1e-5f) { return; }
+                            const float qx = ty * rt.e1[2] - tz * rt.e1[1];
+                            const float qy = tz * rt.e1[0] - tx * rt.e1[2];
+                            const float qz = tx * rt.e1[1] - ty * rt.e1[0];
+                            const float v = (rdX * qx + rdY * qy + rdZ * qz) * invDet;
+                            if (v < -1e-5f || u + v > 1.0f + 1e-5f) { return; }
+                            const float t = (rt.e2[0] * qx + rt.e2[1] * qy + rt.e2[2] * qz) * invDet;
+                            if (t < -kRayEps || t > bestT) { return; }
+
+                            const uint32_t ti = rt.triIndex;
+                            const CookVoxelMaterialInfo* mi = triMatInfos[ti];
+                            const CookVoxelTextureImage* img = triImages[ti];
+                            const float cu = std::clamp(u, 0.0f, 1.0f);
+                            const float cv = std::clamp(v, 0.0f, 1.0f - cu);
+                            if (enforceAlphaCutoff && mi != nullptr && mi->alphaMasked && img != nullptr) {
+                                const CookVoxelTriangle& srcTri = triangles[ti];
+                                const float cw = 1.0f - cu - cv;
+                                const float tu = cw * srcTri.uv0[0] + cu * srcTri.uv1[0] + cv * srcTri.uv2[0];
+                                const float tv = cw * srcTri.uv0[1] + cu * srcTri.uv1[1] + cv * srcTri.uv2[1];
+                                if (CookVoxelMaterialContext::sampleAlphaFast(*mi, *img, tu, tv) < mi->alphaCutoff) {
+                                    return;
+                                }
+                            }
+                            bestT = t;
+                            bestTriIdx = ti;
+                            bestU = cu;
+                            bestV = cv;
+                        };
+
+                        if (!useBvh) {
+                            for (uint32_t k = triBegin; k < triEnd; ++k) {
+                                testTriangle(cellTriIndices[k]);
+                            }
+                        } else {
+                            std::array<uint32_t, 64> bvhStack{};
+                            uint32_t bsp = 0u;
+                            bvhStack[bsp++] = 0u;
+                            while (bsp > 0u) {
+                                const CookCellBvhNode& node = scratchNodes[bvhStack[--bsp]];
+                                const float tx0 = (node.minX - roX) * ray.invDx;
+                                const float tx1 = (node.maxX - roX) * ray.invDx;
+                                const float ty0 = (node.minY - roY) * ray.invDy;
+                                const float ty1 = (node.maxY - roY) * ray.invDy;
+                                const float tz0 = (node.minZ - roZ) * ray.invDz;
+                                const float tz1 = (node.maxZ - roZ) * ray.invDz;
+                                const float tEnter = std::max({std::min(tx0, tx1), std::min(ty0, ty1), std::min(tz0, tz1)});
+                                const float tExit = std::min({std::max(tx0, tx1), std::max(ty0, ty1), std::max(tz0, tz1)});
+                                if (tExit < -kRayEps || tEnter > bestT || tEnter > tExit + 1e-5f) { continue; }
+                                if (node.count > 0u) {
+                                    for (uint32_t k = 0u; k < node.count; ++k) {
+                                        testTriangle(scratchTris[node.firstOrLeft + k]);
+                                    }
+                                } else if (bsp + 2u <= bvhStack.size()) {
+                                    bvhStack[bsp++] = node.firstOrLeft;
+                                    bvhStack[bsp++] = node.firstOrLeft + 1u;
+                                }
+                            }
+                        }
+
+                        if (bestTriIdx != UINT32_MAX) {
+                            ++hitCount;
+                            ++hitCountBin[ray.dirBin];
+
+                            const CookVoxelTriangle& srcTri = triangles[bestTriIdx];
+                            const float cw = 1.0f - bestU - bestV;
+                            const float tu = cw * srcTri.uv0[0] + bestU * srcTri.uv1[0] + bestV * srcTri.uv2[0];
+                            const float tv = cw * srcTri.uv0[1] + bestU * srcTri.uv1[1] + bestV * srcTri.uv2[1];
+                            float nx = cw * srcTri.n0[0] + bestU * srcTri.n1[0] + bestV * srcTri.n2[0];
+                            float ny = cw * srcTri.n0[1] + bestU * srcTri.n1[1] + bestV * srcTri.n2[1];
+                            float nz = cw * srcTri.n0[2] + bestU * srcTri.n1[2] + bestV * srcTri.n2[2];
+                            const float nLen = std::sqrt(nx * nx + ny * ny + nz * nz);
+                            if (nLen > 1e-6f) {
+                                const float invN = 1.0f / nLen;
+                                nx *= invN; ny *= invN; nz *= invN;
+                            } else {
+                                nx = 0.0f; ny = 1.0f; nz = 0.0f;
+                            }
+                            rec.ndf.addNormal(nx, ny, nz);
+
+                            const CookVoxelMaterialInfo* mi = triMatInfos[bestTriIdx];
+                            const CookVoxelTextureImage* img = triImages[bestTriIdx];
+                            const bool isDoubleSided = (mi != nullptr && mi->doubleSided);
+                            if (isDoubleSided) {
+                                // Flip downward/inward authored foliage normals into the outward crown hemisphere
+                                // before accumulation so double-sided canopies do not bake inverted -Y normals.
+                                const float hitPx = (roX + rdX * std::max(bestT, 0.0f)) * voxelSize;
+                                const float hitPy = (roY + rdY * std::max(bestT, 0.0f)) * voxelSize;
+                                const float hitPz = (roZ + rdZ * std::max(bestT, 0.0f)) * voxelSize;
+                                const float rx = hitPx - crownCenterX;
+                                const float ry = (hitPy - crownCenterY) + crownUpBiasY;
+                                const float rz = hitPz - crownCenterZ;
+                                if (nx * rx + ny * ry + nz * rz < 0.0f) {
+                                    nx = -nx; ny = -ny; nz = -nz;
+                                }
+                            }
+
+                            float r0 = 0.0f, g0 = 0.0f, b0 = 0.0f, a0 = 1.0f;
+                            float rMip = 0.0f, gMip = 0.0f, bMip = 0.0f, aMip = 1.0f;
+                            const bool hasColor = (img != nullptr && mi != nullptr);
+                            if (hasColor) {
+                                CookVoxelMaterialContext::sampleTexture(
+                                    *mi, *img, tu, tv, r0, g0, b0, a0, rMip, gMip, bMip, aMip);
+                            }
+
+                            rec.acc.nx += nx;
+                            rec.acc.ny += ny;
+                            rec.acc.nz += nz;
+                            rec.acc.weight += 1.0f;
+                            rec.acc.addMaterialSample(
+                                srcTri.materialIndex, 1.0f, tu, tv,
+                                hasColor, r0, g0, b0, rMip, gMip, bMip, aMip);
+                        }
+                    }
+
+                    if (hitCount > 0u) {
+                        rec.alive = true;
+                        rec.ndf.scale(1.0f / static_cast<float>(kCookVoxelNumRays));
+                        const float rayCov = static_cast<float>(hitCount) / static_cast<float>(kCookVoxelNumRays);
+                        // Rotation-invariant directional peak coverage across 7 octahedral axes prevents
+                        // single-layer broadleaf cards from over-thinning while keeping grazing tips &
+                        // isotropic 3D conifer needles at exact UE6 multi-ray coverage.
+                        float maxDirCov = 0.0f;
+                        for (uint32_t bIdx = 0u; bIdx < kCookVoxelDirBins; ++bIdx) {
+                            if (rayCountBin[bIdx] >= 4u) {
+                                maxDirCov = std::max(
+                                    maxDirCov,
+                                    static_cast<float>(hitCountBin[bIdx]) / static_cast<float>(rayCountBin[bIdx]));
+                            }
+                        }
+                        rec.coverage = std::clamp(std::max(rayCov, 0.60f * maxDirCov), 0.0f, 1.0f);
+                    }
+                }
+            };
+
+            const uint32_t hwThreads = std::max(1u, std::thread::hardware_concurrency());
+            const uint32_t workerCount = numCandidates >= 2048u ? std::min<uint32_t>(hwThreads, 16u) : 1u;
+            if (workerCount <= 1u) {
+                std::vector<uint32_t> scratchTris;
+                std::vector<CookCellBvhNode> scratchNodes;
+                traceCellRange(0u, numCandidates, scratchTris, scratchNodes);
+            } else {
+                std::atomic<size_t> nextCell{0u};
+                constexpr size_t kChunkSize = 128u;
+                std::vector<std::thread> workers;
+                workers.reserve(workerCount);
+                for (uint32_t w = 0u; w < workerCount; ++w) {
+                    workers.emplace_back([&]() {
+                        std::vector<uint32_t> scratchTris;
+                        std::vector<CookCellBvhNode> scratchNodes;
+                        for (;;) {
+                            const size_t begin = nextCell.fetch_add(kChunkSize, std::memory_order_relaxed);
+                            if (begin >= numCandidates) { break; }
+                            const size_t end = std::min(begin + kChunkSize, numCandidates);
+                            traceCellRange(begin, end, scratchTris, scratchNodes);
+                        }
+                    });
+                }
+                for (std::thread& t : workers) { t.join(); }
+            }
+
+            // Compact hit cells in-place (preserving deterministic sorted (gx, gy, gz) order and
+            // halving temporary peak memory on dense 152^3 trees) and resolve dominant materials.
+            size_t writeIdx = 0u;
+            for (size_t i = 0u; i < traced.size(); ++i) {
+                if (!traced[i].alive) { continue; }
+                if (writeIdx != i) { traced[writeIdx] = std::move(traced[i]); }
+                ++writeIdx;
+            }
+            traced.resize(writeIdx);
+            cellRecords = std::move(traced);
+
+            std::unordered_map<uint64_t, size_t> cellIndexMap;
+            cellIndexMap.reserve(cellRecords.size());
+            size_t foliageCellCount = 0u;
+            double targetFoliageCoverageSum = 0.0;
+
+            for (size_t idx = 0u; idx < cellRecords.size(); ++idx) {
+                CellRecord& rec = cellRecords[idx];
+                float winTotalW = -1.0f;
+                for (uint32_t m = 0u; m < rec.acc.matCount; ++m) {
+                    if (rec.acc.buckets[m].weight > winTotalW) {
+                        winTotalW = rec.acc.buckets[m].weight;
+                        rec.winSlot = m;
+                    }
+                }
+                if (rec.winSlot < rec.acc.matCount) {
+                    rec.winMat = rec.acc.buckets[rec.winSlot].matId;
+                    rec.winMatInfo = materialContext != nullptr ? materialContext->materialFor(rec.winMat) : nullptr;
+                    rec.winDoubleSided = (rec.winMatInfo != nullptr && rec.winMatInfo->doubleSided);
+                    rec.winAlphaMasked = (rec.winMatInfo != nullptr && rec.winMatInfo->alphaMasked);
+                }
+                if (rec.winDoubleSided) {
+                    ++foliageCellCount;
+                    targetFoliageCoverageSum += static_cast<double>(rec.coverage);
+                } else {
+                    // Preserve 1-voxel-thick solid bark trunks & opaque surfaces without punching holes.
+                    rec.coverage = 1.0f;
+                }
+                cellIndexMap.emplace(rec.key, idx);
+            }
+
+            if (cellRecords.empty()) { continue; }
+
+            // Step 3: UE6 Cluster.cpp::Voxelize SGGX::ProjectedArea coverage-conserving thinning
+            // down to crisp binary opaque voxels (eliminating outer silhouette puffiness while
+            // conserving directional canopy density and promoting survivors to covU8 = 255).
+            size_t deadFoliage = 0u;
+            if (foliageCellCount >= 256u) {
+                struct HeapEntry {
+                    float cov = 0.0f;
+                    size_t idx = 0u;
+                    bool operator>(const HeapEntry& rhs) const {
+                        if (cov != rhs.cov) { return cov > rhs.cov; }
+                        return idx > rhs.idx;
+                    }
+                };
+                std::priority_queue<HeapEntry, std::vector<HeapEntry>, std::greater<HeapEntry>> minHeap;
+                for (size_t i = 0u; i < cellRecords.size(); ++i) {
+                    if (cellRecords[i].winDoubleSided && cellRecords[i].coverage > 0.0f) {
+                        minHeap.push({cellRecords[i].coverage, i});
+                    }
+                }
+                const size_t targetSurvivingFoliage = static_cast<size_t>(std::ceil(targetFoliageCoverageSum));
+                size_t survivingFoliage = foliageCellCount;
+
+                struct NeighborOffset {
+                    int32_t dx, dy, dz;
+                    float nx, ny, nz;
+                    float invDist;
+                };
+                static const std::array<NeighborOffset, 26> kNeighborOffsets = [] {
+                    std::array<NeighborOffset, 26> arr{};
+                    uint32_t k = 0u;
+                    for (int32_t dz = -1; dz <= 1; ++dz) {
+                        for (int32_t dy = -1; dy <= 1; ++dy) {
+                            for (int32_t dx = -1; dx <= 1; ++dx) {
+                                if (dx == 0 && dy == 0 && dz == 0) { continue; }
+                                const float invD = 1.0f / std::sqrt(static_cast<float>(dx * dx + dy * dy + dz * dz));
+                                arr[k++] = {
+                                    dx, dy, dz,
+                                    static_cast<float>(dx) * invD,
+                                    static_cast<float>(dy) * invD,
+                                    static_cast<float>(dz) * invD,
+                                    invD,
+                                };
+                            }
+                        }
+                    }
+                    return arr;
+                }();
+
+                std::array<std::pair<size_t, float>, 26> neighbors{};
+                while (survivingFoliage > targetSurvivingFoliage && !minHeap.empty()) {
+                    const HeapEntry top = minHeap.top();
+                    minHeap.pop();
+                    CellRecord& self = cellRecords[top.idx];
+                    if (!self.alive) { continue; }
+                    if (std::abs(top.cov - self.coverage) > 1e-6f) {
+                        minHeap.push({self.coverage, top.idx});
+                        continue;
+                    }
+
+                    uint32_t neighborCount = 0u;
+                    float totalWeight = 0.0f;
+                    for (const NeighborOffset& no : kNeighborOffsets) {
+                        auto it = cellIndexMap.find(packCookVoxelGridKey(self.gx + no.dx, self.gy + no.dy, self.gz + no.dz));
+                        if (it == cellIndexMap.end()) { continue; }
+                        const CellRecord& nb = cellRecords[it->second];
+                        if (!nb.alive || !nb.winDoubleSided) { continue; }
+                        const float w = self.ndf.projectedArea(no.nx, no.ny, no.nz);
+                        if (w > 1e-6f) {
+                            neighbors[neighborCount++] = {it->second, w};
+                            totalWeight += w;
+                        }
+                    }
+                    if (neighborCount == 0u || totalWeight <= 1e-6f) {
+                        // Fallback to isotropic 1/dist if SGGX projected area vanished on degenerate normals.
+                        neighborCount = 0u;
+                        totalWeight = 0.0f;
+                        for (const NeighborOffset& no : kNeighborOffsets) {
+                            auto it = cellIndexMap.find(packCookVoxelGridKey(self.gx + no.dx, self.gy + no.dy, self.gz + no.dz));
+                            if (it == cellIndexMap.end()) { continue; }
+                            const CellRecord& nb = cellRecords[it->second];
+                            if (!nb.alive || !nb.winDoubleSided) { continue; }
+                            neighbors[neighborCount++] = {it->second, no.invDist};
+                            totalWeight += no.invDist;
+                        }
+                    }
+                    if (neighborCount == 0u || totalWeight <= 1e-6f) {
+                        // Keep dense isolated twig tips; discard faint floating grazing speckles.
+                        if (self.coverage >= 0.45f) { continue; }
+                        self.alive = false;
+                        --survivingFoliage;
+                        ++deadFoliage;
+                        continue;
+                    }
+
+                    self.alive = false;
+                    --survivingFoliage;
+                    ++deadFoliage;
+                    const float invTotalW = 1.0f / totalWeight;
+                    for (uint32_t n = 0u; n < neighborCount; ++n) {
+                        CellRecord& nb = cellRecords[neighbors[n].first];
+                        const float wFrac = neighbors[n].second * invTotalW;
+                        const float srcCov = self.coverage * wFrac;
+                        const float dstCov = nb.coverage;
+                        // UE6 Cluster.cpp:2093-2117 over/under blend for SGGX NDF + over-composition coverage.
+                        const float srcBlend = 1.0f - 0.5f * dstCov;
+                        const float dstBlend = 1.0f - 0.5f * srcCov;
+                        nb.ndf.blendIn(self.ndf, srcBlend * wFrac, dstBlend);
+                        nb.coverage = std::min(1.0f, srcCov + dstCov - srcCov * dstCov);
+                    }
+                }
+            }
+
+            survivingTotal = cellRecords.size() - deadFoliage;
+            if (survivingTotal > 0u) {
+                fitBudget = (survivingTotal <= 65535u);
+                break;
+            }
+        }
+        if (fitBudget) { break; }
         voxelSize *= 1.10f;
     }
-    if (cells.empty() || cells.size() > 65535u) { return false; }
+    if (survivingTotal == 0u || survivingTotal > 65535u) { return false; }
 
     struct BrickBuild {
         uint64_t mask = 0ull;
@@ -2994,127 +3783,13 @@ bool voxelizeTrianglesTo4x4x4Bricks(
     int32_t minGy = minGx, minGz = minGx;
     int32_t maxGx = std::numeric_limits<int32_t>::min();
     int32_t maxGy = maxGx, maxGz = maxGx;
-    const float voxelAreaRef = std::max(voxelSize * voxelSize, 1e-6f);
-
-    // Pre-resolve dominant material & physical Beer-Lambert coverage per cell so we can run
-    // UE6 CoverageHeap-style volume-conserving sparse pruning on alpha-masked foliage canopies.
-    // Grazing low-coverage outer shell voxels transfer their coverage to 26-neighbors and are
-    // removed so voxel silhouettes match true leaf volume instead of puffing/bloating at switch.
-    struct CellRecord {
-        GridKey key;
-        const VoxelAccum* acc = nullptr;
-        uint32_t winSlot = kMaxMaterials;
-        uint32_t winMat = kMeshletStreamVoxelInvalidIndex;
-        const CookVoxelMaterialInfo* winMatInfo = nullptr;
-        bool winDoubleSided = false;
-        bool winAlphaMasked = false;
-        bool alive = true;
-        float coverage = 1.0f;
-    };
-    std::vector<CellRecord> cellRecords;
-    cellRecords.reserve(cells.size());
-    std::map<GridKey, size_t> cellIndexMap;
-    size_t foliageCellCount = 0u;
-    double targetFoliageCoverageSum = 0.0;
-
-    for (const auto& [key, acc] : cells) {
-        CellRecord rec{};
-        rec.key = key;
-        rec.acc = &acc;
-        float winTotalW = -1.0f;
-        for (uint32_t m = 0u; m < acc.matCount; ++m) {
-            if (acc.buckets[m].weight > winTotalW) {
-                winTotalW = acc.buckets[m].weight;
-                rec.winSlot = m;
-            }
-        }
-        if (rec.winSlot < acc.matCount) {
-            rec.winMat = acc.buckets[rec.winSlot].matId;
-            rec.winMatInfo = materialContext != nullptr ? materialContext->materialFor(rec.winMat) : nullptr;
-            rec.winDoubleSided = (rec.winMatInfo != nullptr && rec.winMatInfo->doubleSided);
-            rec.winAlphaMasked = (rec.winMatInfo != nullptr && rec.winMatInfo->alphaMasked);
-        }
-        if (rec.winDoubleSided) {
-            const float areaRatio = acc.weight / voxelAreaRef;
-            // Random-orientation leaf projection Beer-Lambert opacity before neighbor transfer.
-            rec.coverage = std::clamp(1.0f - std::exp(-1.85f * areaRatio), 0.02f, 1.0f);
-            ++foliageCellCount;
-            targetFoliageCoverageSum += static_cast<double>(rec.coverage);
-        }
-        const size_t idx = cellRecords.size();
-        cellRecords.push_back(rec);
-        cellIndexMap.emplace(key, idx);
-    }
-
-    // Run UE6 CoverageHeap-style pruning for all volumetric double-sided foliage canopies
-    // (both 3D-geometry OPAQUE needles/leaves and MASK leaf cards), skipping tiny synthetic test meshes.
-    if (foliageCellCount >= 256u) {
-        struct HeapEntry {
-            float cov = 0.0f;
-            size_t idx = 0u;
-            bool operator>(const HeapEntry& rhs) const {
-                if (cov != rhs.cov) { return cov > rhs.cov; }
-                return idx > rhs.idx;
-            }
-        };
-        std::priority_queue<HeapEntry, std::vector<HeapEntry>, std::greater<HeapEntry>> minHeap;
-        for (size_t i = 0u; i < cellRecords.size(); ++i) {
-            if (cellRecords[i].winDoubleSided && cellRecords[i].coverage < 0.72f) {
-                minHeap.push({cellRecords[i].coverage, i});
-            }
-        }
-        const size_t targetSurvivingFoliage = static_cast<size_t>(std::ceil(targetFoliageCoverageSum));
-        size_t survivingFoliage = foliageCellCount;
-        std::array<std::pair<size_t, float>, 26> neighbors{};
-
-        while (survivingFoliage > targetSurvivingFoliage && !minHeap.empty()) {
-            const HeapEntry top = minHeap.top();
-            minHeap.pop();
-            CellRecord& self = cellRecords[top.idx];
-            if (!self.alive) { continue; }
-            if (std::abs(top.cov - self.coverage) > 1e-6f) {
-                if (self.coverage < 0.72f) { minHeap.push({self.coverage, top.idx}); }
-                continue;
-            }
-            if (self.coverage >= 0.72f) { break; }
-
-            const auto [gx, gy, gz] = self.key;
-            uint32_t neighborCount = 0u;
-            float totalWeight = 0.0f;
-            for (int32_t dz = -1; dz <= 1; ++dz) {
-                for (int32_t dy = -1; dy <= 1; ++dy) {
-                    for (int32_t dx = -1; dx <= 1; ++dx) {
-                        if (dx == 0 && dy == 0 && dz == 0) { continue; }
-                        auto it = cellIndexMap.find({gx + dx, gy + dy, gz + dz});
-                        if (it == cellIndexMap.end()) { continue; }
-                        const CellRecord& nb = cellRecords[it->second];
-                        if (!nb.alive || !nb.winDoubleSided) { continue; }
-                        const float invDist = 1.0f / std::sqrt(static_cast<float>(dx * dx + dy * dy + dz * dz));
-                        neighbors[neighborCount++] = {it->second, invDist};
-                        totalWeight += invDist;
-                    }
-                }
-            }
-            // Keep isolated fine twigs so sparse outer tips never vanish into empty space.
-            if (neighborCount == 0u || totalWeight <= 1e-6f) { continue; }
-
-            self.alive = false;
-            --survivingFoliage;
-            const float invTotalW = 1.0f / totalWeight;
-            for (uint32_t n = 0u; n < neighborCount; ++n) {
-                CellRecord& nb = cellRecords[neighbors[n].first];
-                const float srcCov = self.coverage * (neighbors[n].second * invTotalW);
-                const float dstCov = nb.coverage;
-                // UE6 Cluster.cpp over-composition conservation: dst' = src + dst - src * dst.
-                nb.coverage = std::min(1.0f, srcCov + dstCov - srcCov * dstCov);
-            }
-        }
-    }
 
     for (const CellRecord& rec : cellRecords) {
         if (!rec.alive) { continue; }
-        const VoxelAccum& acc = *rec.acc;
-        const auto [gx, gy, gz] = rec.key;
+        const VoxelAccum& acc = rec.acc;
+        const int32_t gx = rec.gx;
+        const int32_t gy = rec.gy;
+        const int32_t gz = rec.gz;
         minGx = std::min(minGx, gx); maxGx = std::max(maxGx, gx);
         minGy = std::min(minGy, gy); maxGy = std::max(maxGy, gy);
         minGz = std::min(minGz, gz); maxGz = std::max(maxGz, gz);
@@ -3215,16 +3890,12 @@ bool voxelizeTrianglesTo4x4x4Bricks(
             fnz = fnz * geoW + rz * radialWeight;
         }
 
-        float coverage = 1.0f;
-        uint32_t attrMetaFlags = 0u;
-        if (winDoubleSided) {
-            // Conserved post-pruning coverage: sparse outer twigs stay porous [0.25..0.60]
-            // while dense cores snap to 1.0 (hitting the DDA fast-path with zero interior holes).
-            coverage = std::clamp(rec.coverage, 0.25f, 1.0f);
-            if (coverage >= 0.95f) { coverage = 1.0f; }
-            attrMetaFlags |= kMeshletStreamVoxelAttrFlagDoubleSided;
-        }
-        const uint32_t coverageU16 = static_cast<uint32_t>(std::lround(coverage * 65535.0f));
+        // UE6 binary-opaque promotion (Cluster.cpp bVoxelOpacity=false): multi-ray SGGX::ProjectedArea
+        // thinning already conserved directional projected silhouette area in the 64-bit BrickMask, so
+        // every surviving voxel promotes to full opaque covU16=65535 (covU8=255), unlocking the zero-IGN
+        // zero-coverage-fetch opaque DDA fast path across VBuffer & VSM while keeping double-sided flag.
+        const uint32_t attrMetaFlags = winDoubleSided ? kMeshletStreamVoxelAttrFlagDoubleSided : 0u;
+        const uint32_t coverageU16 = 65535u;
         const uint32_t coherenceU8 = static_cast<uint32_t>(std::lround(coherence * 255.0f));
 
         MeshletStreamVoxelAttribute attr{};

@@ -145,6 +145,78 @@ public float2 streamVoxelIntersectBox(float3 ro, float3 invDir, float3 bMin, flo
     return float2(max(tEnter, 0.0), tExit);
 }
 
+// Fast pure-opaque 4x4x4 Occupancy Brick DDA (UE6 ProcessBrickPixel zero-fetch first-hit path).
+// Used when an entire brick/wave is guaranteed opaque (covU8 == 255, no softEdge):
+// zero PrefixSum64, zero coverageBuffer/attributesBuffer loads, zero IGN, zero softEdge ALU.
+public bool streamVoxelTraceBrickDDAFastOpaqueBounds(
+    float3 rayOrigin,
+    float3 rayDir,
+    uint2 reverseBrickBits,
+    uint3 occMin,
+    uint3 occMax,
+    float bias,
+    out uint outVoxelIndex,
+    out float outHitT)
+{
+    outVoxelIndex = 0u;
+    outHitT = 0.0;
+
+    const float eps = 1e-7;
+    float3 safeDir = asfloat(asuint(max(abs(rayDir), float3(eps, eps, eps))) | (asuint(rayDir) & 0x80000000u));
+    float3 invDir = 1.0 / safeDir;
+
+    float2 hitInterval = streamVoxelIntersectBox(rayOrigin, invDir, float3(occMin), float3(occMax));
+    if (hitInterval.x >= hitInterval.y) {
+        return false;
+    }
+
+    float tCurr = hitInterval.x + bias;
+    float tEnd = hitInterval.y - bias;
+    if (tCurr >= tEnd) {
+        tCurr = 0.5 * (hitInterval.x + hitInterval.y);
+        tEnd = hitInterval.y - max((hitInterval.y - hitInterval.x) * 1e-5, 1e-6);
+    }
+
+    float3 pos = rayOrigin + safeDir * tCurr;
+    int3 initVoxel = clamp(int3(floor(pos)), int3(occMin), int3(occMax) - int3(1, 1, 1));
+    bool3 isPos = safeDir >= 0.0;
+    int3 indexStep = select(isPos, int3(1, 4, 16), int3(-1, -4, -16));
+    uint voxelIdx = uint(initVoxel.x + initVoxel.y * 4 + initVoxel.z * 16);
+
+    float3 nextBound = float3(initVoxel) + select(isPos, float3(1.0, 1.0, 1.0), float3(0.0, 0.0, 0.0));
+    float3 tNext = (nextBound - rayOrigin) * invDir;
+    float3 tDelta = abs(invDir);
+
+    for (uint iter = 0u; iter < 10u; ++iter) {
+        uint word = voxelIdx < 32u ? reverseBrickBits.y : reverseBrickBits.x;
+        if (int(word << (voxelIdx & 31u)) < 0) {
+            float tNextMin = min(tNext.x, min(tNext.y, tNext.z));
+            outVoxelIndex = voxelIdx;
+            outHitT = lerp(tCurr, min(tNextMin, hitInterval.y), 0.15);
+            return true;
+        }
+
+        float tYZ = min(tNext.y, tNext.z);
+        float tStep = min(tNext.x, tYZ);
+        tCurr = tStep;
+        if (tCurr >= tEnd) {
+            break;
+        }
+        bool bX = tNext.x <= tYZ;
+        bool bY = !bX && (tNext.y <= tNext.z);
+        bool bZ = !bX && !bY;
+
+        voxelIdx = uint(int(voxelIdx) + (bX ? indexStep.x : (bY ? indexStep.y : indexStep.z)));
+        if (voxelIdx >= 64u) {
+            break;
+        }
+        tNext.x += bX ? tDelta.x : 0.0;
+        tNext.y += bY ? tDelta.y : 0.0;
+        tNext.z += bZ ? tDelta.z : 0.0;
+    }
+    return false;
+}
+
 // Branchless 4x4x4 64-bit Occupancy Brick DDA (UE6 Voxel.ush::StepDDA + NaniteRasterizer.usf::ProcessBrickPixel).
 // Tight occupied bounds [occMin, occMax] reject empty outer brick slabs immediately,
 // compact u8 coverageBufferHandle cuts coverage working set 16x (16.5 MB -> 1.0 MB),
@@ -216,6 +288,12 @@ public bool streamVoxelTraceBrickDDACoverageBounds(
                         if (coverageBufferHandle != 0xffffffffu) {
                             let coverage = resolveUniform(ResourceHandle<StructuredBuffer<uint>>(coverageBufferHandle));
                             uint covU8 = (coverage[attrIdx >> 2u] >> ((attrIdx & 3u) << 3u)) & 0xffu;
+                            if (covU8 == 255u && !useSoftEdge) {
+                                float tNextMin = min(tNext.x, min(tNext.y, tNext.z));
+                                outVoxelIndex = voxelIdx;
+                                outHitT = lerp(tCurr, min(tNextMin, hitInterval.y), 0.15);
+                                return true;
+                            }
                             if (covU8 < 255u) {
                                 acceptProb = float(covU8) * (1.0 / 255.0);
                             }

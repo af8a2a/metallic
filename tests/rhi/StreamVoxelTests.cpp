@@ -1,5 +1,6 @@
 #include "RHITest.h"
 #include "SharedPreviewDevice.h"
+#include "stb/stb_image_write.h"
 
 #include "Runtime/Environment/WorldEnvironment.h"
 #include "Runtime/Render/Core/StreamAssemblyParameters.h"
@@ -2008,6 +2009,398 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(StreamVoxelLumenHWRTReflectionAndGITest);
+
+// ============================================================================
+// Test 8: Offline Multi-Ray Opaque Voxel Baking + SGGX Thinning + Partial-Cov Compat
+// ============================================================================
+class StreamVoxelMultiRayOpaqueThinningAndPartialCompatTest final : public RHITest
+{
+public:
+    StreamVoxelMultiRayOpaqueThinningAndPartialCompatTest()
+    {
+        name = "stream_voxel_multiray_opaque_thinning_and_partial_compat";
+        type = RHITestType::Rendering;
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        using namespace render;
+        using Json = nlohmann::json;
+        constexpr uint32_t kWidth = 256u;
+        constexpr uint32_t kHeight = 256u;
+        constexpr uint32_t kTrees = 4u;
+        constexpr uint32_t kPartsPerTree = 6u;
+
+        const auto testDir = context.outputDirectory / "stream_voxel_multiray_opaque";
+        std::error_code dirErr;
+        std::filesystem::remove_all(testDir, dirErr);
+        std::filesystem::create_directories(testDir, dirErr);
+        if (dirErr) { return RHITestResult::fail("Cannot create test dir: " + dirErr.message()); }
+
+        // 1. Write 32x32 RGBA leaf mask PNG: opaque green interior disk (r <= 0.34), transparent black margin.
+        constexpr int kTexDim = 32;
+        std::vector<uint8_t> leafRgba(static_cast<size_t>(kTexDim) * kTexDim * 4u, 0u);
+        for (int y = 0; y < kTexDim; ++y) {
+            const float fy = (static_cast<float>(y) + 0.5f) / static_cast<float>(kTexDim) - 0.5f;
+            for (int x = 0; x < kTexDim; ++x) {
+                const float fx = (static_cast<float>(x) + 0.5f) / static_cast<float>(kTexDim) - 0.5f;
+                const size_t idx = (static_cast<size_t>(y) * kTexDim + static_cast<size_t>(x)) * 4u;
+                if (fx * fx + fy * fy <= 0.34f * 0.34f) {
+                    leafRgba[idx + 0u] = 36u;
+                    leafRgba[idx + 1u] = 210u;
+                    leafRgba[idx + 2u] = 56u;
+                    leafRgba[idx + 3u] = 255u;
+                }
+            }
+        }
+        const auto leafTexPath = testDir / "leaf_mask.png";
+        if (stbi_write_png(leafTexPath.string().c_str(), kTexDim, kTexDim, 4, leafRgba.data(), kTexDim * 4) == 0) {
+            return RHITestResult::fail("Failed to write leaf_mask.png fixture");
+        }
+
+        // 2. Build Mesh 0 (solid bark box trunk) and Mesh 1 (dense 12-card crossed alpha-masked foliage bough).
+        const std::array<float, 24> trunkPos{
+            -0.12f, 0.0f, -0.12f,  0.12f, 0.0f, -0.12f,  0.12f, 0.9f, -0.12f, -0.12f, 0.9f, -0.12f,
+            -0.12f, 0.0f,  0.12f,  0.12f, 0.0f,  0.12f,  0.12f, 0.9f,  0.12f, -0.12f, 0.9f,  0.12f,
+        };
+        const std::array<float, 24> trunkNrm{
+            -0.707f, 0.0f, -0.707f,  0.707f, 0.0f, -0.707f,  0.707f, 0.0f, -0.707f, -0.707f, 0.0f, -0.707f,
+            -0.707f, 0.0f,  0.707f,  0.707f, 0.0f,  0.707f,  0.707f, 0.0f,  0.707f, -0.707f, 0.0f,  0.707f,
+        };
+        const std::array<float, 16> trunkUv{
+            0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f,
+            0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f,
+        };
+        const std::array<uint32_t, 24> trunkIdx{
+            0u, 2u, 1u, 0u, 3u, 2u,
+            4u, 5u, 6u, 4u, 6u, 7u,
+            1u, 6u, 5u, 1u, 2u, 6u,
+            0u, 4u, 7u, 0u, 7u, 3u,
+        };
+
+        std::vector<float> boughPos;
+        std::vector<float> boughNrm;
+        std::vector<float> boughUv;
+        std::vector<uint32_t> boughIdx;
+        constexpr uint32_t kCardCount = 12u;
+        for (uint32_t c = 0u; c < kCardCount; ++c) {
+            const float yaw = static_cast<float>(c) * (3.14159265f / static_cast<float>(kCardCount));
+            const float pitch = ((c % 3u) == 0u) ? 0.35f : (((c % 3u) == 1u) ? -0.35f : 0.0f);
+            const float cy = std::cos(yaw), sy = std::sin(yaw);
+            const float cp = std::cos(pitch), sp = std::sin(pitch);
+            const float ox = (static_cast<float>(c % 4u) - 1.5f) * 0.16f;
+            const float oy = 0.35f + static_cast<float>(c / 4u) * 0.22f;
+            const float oz = (static_cast<float>((c + 1u) % 3u) - 1.0f) * 0.16f;
+            const float rx[3]{cy, 0.0f, -sy};
+            const float uy[3]{sy * sp, cp, cy * sp};
+            const float nz[3]{sy * cp, -sp, cy * cp};
+            const float halfS = 0.42f;
+            const uint32_t baseV = static_cast<uint32_t>(boughPos.size() / 3u);
+            const float corners[4][2]{{-halfS, -halfS}, {halfS, -halfS}, {halfS, halfS}, {-halfS, halfS}};
+            const float uvs[4][2]{{0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}};
+            for (int k = 0; k < 4; ++k) {
+                boughPos.push_back(ox + rx[0] * corners[k][0] + uy[0] * corners[k][1]);
+                boughPos.push_back(oy + rx[1] * corners[k][0] + uy[1] * corners[k][1]);
+                boughPos.push_back(oz + rx[2] * corners[k][0] + uy[2] * corners[k][1]);
+                boughNrm.push_back(nz[0]);
+                boughNrm.push_back(nz[1]);
+                boughNrm.push_back(nz[2]);
+                boughUv.push_back(uvs[k][0]);
+                boughUv.push_back(uvs[k][1]);
+            }
+            boughIdx.insert(boughIdx.end(), {baseV + 0u, baseV + 1u, baseV + 2u, baseV + 0u, baseV + 2u, baseV + 3u});
+        }
+        float bMin[3]{1e9f, 1e9f, 1e9f};
+        float bMax[3]{-1e9f, -1e9f, -1e9f};
+        for (size_t i = 0u; i < boughPos.size(); i += 3u) {
+            for (int a = 0; a < 3; ++a) {
+                bMin[a] = std::min(bMin[a], boughPos[i + a]);
+                bMax[a] = std::max(bMax[a], boughPos[i + a]);
+            }
+        }
+
+        const auto binPath = testDir / "MultiRayFoliage.bin";
+        std::vector<uint8_t> bin;
+        auto appendBytes = [&](const void* ptr, size_t n) -> std::pair<uint32_t, uint32_t> {
+            while (bin.size() % 4u != 0u) { bin.push_back(0u); }
+            const uint32_t off = static_cast<uint32_t>(bin.size());
+            bin.resize(bin.size() + n);
+            std::memcpy(bin.data() + off, ptr, n);
+            return {off, static_cast<uint32_t>(n)};
+        };
+        const auto tPos = appendBytes(trunkPos.data(), sizeof(trunkPos));
+        const auto tNrm = appendBytes(trunkNrm.data(), sizeof(trunkNrm));
+        const auto tUv  = appendBytes(trunkUv.data(), sizeof(trunkUv));
+        const auto tIdx = appendBytes(trunkIdx.data(), sizeof(trunkIdx));
+        const auto fPos = appendBytes(boughPos.data(), boughPos.size() * sizeof(float));
+        const auto fNrm = appendBytes(boughNrm.data(), boughNrm.size() * sizeof(float));
+        const auto fUv  = appendBytes(boughUv.data(), boughUv.size() * sizeof(float));
+        const auto fIdx = appendBytes(boughIdx.data(), boughIdx.size() * sizeof(uint32_t));
+        {
+            std::ofstream bout(binPath, std::ios::binary | std::ios::trunc);
+            bout.write(reinterpret_cast<const char*>(bin.data()), static_cast<std::streamsize>(bin.size()));
+        }
+
+        Json nodes = Json::array();
+        Json roots = Json::array();
+        for (uint32_t t = 0u; t < kTrees; ++t) {
+            const uint32_t rootNodeIdx = static_cast<uint32_t>(nodes.size());
+            roots.push_back(rootNodeIdx);
+            Json children = Json::array();
+            for (uint32_t p = 0u; p < kPartsPerTree; ++p) {
+                children.push_back(rootNodeIdx + 1u + p);
+            }
+            const float tx = (static_cast<float>(t) - 1.5f) * 1.85f;
+            nodes.push_back({
+                {"name", "MultiRayTree_" + std::to_string(t)},
+                {"mesh", 0},
+                {"translation", {tx, 0.0, 0.0}},
+                {"children", children},
+            });
+            for (uint32_t p = 0u; p < kPartsPerTree; ++p) {
+                const float angle = (static_cast<float>(p) / static_cast<float>(kPartsPerTree)) * 6.2831853f;
+                nodes.push_back({
+                    {"name", "Bough_" + std::to_string(t) + "_" + std::to_string(p)},
+                    {"mesh", 1},
+                    {"translation", {std::cos(angle) * 0.42f, 0.65f + static_cast<float>(p % 3u) * 0.25f, std::sin(angle) * 0.42f}},
+                });
+            }
+        }
+        roots.push_back(static_cast<uint32_t>(nodes.size()));
+        nodes.push_back({{"name", "Cam"}, {"camera", 0}, {"translation", {0.0, 1.3, 6.8}}});
+
+        const auto gltfPath = testDir / "MultiRayFoliage.gltf";
+        const Json gltf = {
+            {"asset", {{"version", "2.0"}, {"generator", "Metallic Multi-Ray Opaque Voxel Test"}}},
+            {"buffers", Json::array({{{"uri", binPath.filename().string()}, {"byteLength", bin.size()}}})},
+            {"images", Json::array({{{"uri", leafTexPath.filename().string()}}})},
+            {"textures", Json::array({{{"source", 0}}})},
+            {"bufferViews", Json::array({
+                {{"buffer", 0}, {"byteOffset", tPos.first}, {"byteLength", tPos.second}, {"target", 34962}},
+                {{"buffer", 0}, {"byteOffset", tNrm.first}, {"byteLength", tNrm.second}, {"target", 34962}},
+                {{"buffer", 0}, {"byteOffset", tUv.first},  {"byteLength", tUv.second},  {"target", 34962}},
+                {{"buffer", 0}, {"byteOffset", tIdx.first}, {"byteLength", tIdx.second}, {"target", 34963}},
+                {{"buffer", 0}, {"byteOffset", fPos.first}, {"byteLength", fPos.second}, {"target", 34962}},
+                {{"buffer", 0}, {"byteOffset", fNrm.first}, {"byteLength", fNrm.second}, {"target", 34962}},
+                {{"buffer", 0}, {"byteOffset", fUv.first},  {"byteLength", fUv.second},  {"target", 34962}},
+                {{"buffer", 0}, {"byteOffset", fIdx.first}, {"byteLength", fIdx.second}, {"target", 34963}},
+            })},
+            {"accessors", Json::array({
+                {{"bufferView", 0}, {"componentType", 5126}, {"count", 8}, {"type", "VEC3"}, {"min", {-0.12, 0.0, -0.12}}, {"max", {0.12, 0.9, 0.12}}},
+                {{"bufferView", 1}, {"componentType", 5126}, {"count", 8}, {"type", "VEC3"}},
+                {{"bufferView", 2}, {"componentType", 5126}, {"count", 8}, {"type", "VEC2"}},
+                {{"bufferView", 3}, {"componentType", 5125}, {"count", trunkIdx.size()}, {"type", "SCALAR"}},
+                {{"bufferView", 4}, {"componentType", 5126}, {"count", boughPos.size() / 3u}, {"type", "VEC3"}, {"min", {bMin[0], bMin[1], bMin[2]}}, {"max", {bMax[0], bMax[1], bMax[2]}}},
+                {{"bufferView", 5}, {"componentType", 5126}, {"count", boughNrm.size() / 3u}, {"type", "VEC3"}},
+                {{"bufferView", 6}, {"componentType", 5126}, {"count", boughUv.size() / 2u}, {"type", "VEC2"}},
+                {{"bufferView", 7}, {"componentType", 5125}, {"count", boughIdx.size()}, {"type", "SCALAR"}},
+            })},
+            {"materials", Json::array({
+                {{"name", "Bark"}, {"doubleSided", false}, {"pbrMetallicRoughness", {{"baseColorFactor", {0.58, 0.30, 0.14, 1.0}}, {"metallicFactor", 0.0}, {"roughnessFactor", 0.82}}}},
+                {{"name", "LeafCard"}, {"doubleSided", true}, {"alphaMode", "MASK"}, {"alphaCutoff", 0.5},
+                 {"pbrMetallicRoughness", {{"baseColorFactor", {1.0, 1.0, 1.0, 1.0}}, {"baseColorTexture", {{"index", 0}}}, {"metallicFactor", 0.0}, {"roughnessFactor", 0.55}}}},
+            })},
+            {"meshes", Json::array({
+                {{"name", "Trunk"}, {"primitives", Json::array({{{"attributes", {{"POSITION", 0}, {"NORMAL", 1}, {"TEXCOORD_0", 2}}}, {"indices", 3}, {"material", 0}}})}},
+                {{"name", "Bough"}, {"primitives", Json::array({{{"attributes", {{"POSITION", 4}, {"NORMAL", 5}, {"TEXCOORD_0", 6}}}, {"indices", 7}, {"material", 1}}})}},
+            })},
+            {"cameras", Json::array({{{"name", "Cam"}, {"type", "perspective"}, {"perspective", {{"yfov", 0.7853981633974483}, {"znear", 0.05}, {"zfar", 100.0}}}}})},
+            {"nodes", nodes},
+            {"scenes", Json::array({{{"nodes", roots}}})},
+            {"scene", 0},
+        };
+        {
+            std::ofstream out(gltfPath, std::ios::trunc);
+            out << gltf.dump(2) << '\n';
+        }
+
+        // 3. Offline cook: triggers multi-ray alpha-masked tracing + SGGX::ProjectedArea thinning + opaque promotion.
+        const auto streamPath = scene::meshletStreamAssetPathFor(gltfPath);
+        std::string cookReason;
+        scene::MeshletStreamAssetOfflineBuildDesc cookDesc{
+            .sourcePath = gltfPath,
+            .outputPath = streamPath,
+            .assemblyOptions = {
+                .autoExtract = true,
+                .minAssemblyInstances = 2,
+                .minPartsPerAssembly = 2,
+            },
+            .voxelOptions = {
+                .autoBakeForAssemblies = true,
+                .autoBakeAssemblyParts = false,
+                .targetResolution = 28,
+                .ultraFarTargetResolution = 0,
+                .defaultCoarseSwitchError = 0.002f,
+            },
+        };
+        if (!scene::buildMeshletStreamAssetOffline(cookDesc, cookReason)) {
+            return RHITestResult::fail("Offline multi-ray opaque voxel cook failed: " + cookReason);
+        }
+
+        scene::MeshletStreamAsset cooked;
+        if (!cooked.open(streamPath, cookReason)) {
+            return RHITestResult::fail("Failed to open cooked multi-ray voxel asset: " + cookReason);
+        }
+        if (!cooked.hasAssemblies() || !cooked.hasVoxels() || cooked.voxelClusterCount() != 1u) {
+            return RHITestResult::fail("Expected 1 cooked multi-ray voxel cluster");
+        }
+        const auto attrs = cooked.voxelAttributes();
+        const auto& vc = cooked.voxelClusters()[0];
+        if (vc.brickCount < 16u || attrs.size() < 80u) {
+            return RHITestResult::fail("Multi-ray opaque thinning produced unexpected counts: bricks=" +
+                std::to_string(vc.brickCount) + " attrs=" + std::to_string(attrs.size()));
+        }
+        if ((vc.flags & scene::kMeshletStreamVoxelClusterFlagHasUvDensity) == 0u) {
+            return RHITestResult::fail("Multi-ray opaque voxel cluster missing uvDensity flag");
+        }
+        size_t nonOpaqueAttrs = 0u;
+        size_t doubleSidedAttrs = 0u;
+        for (const auto& a : attrs) {
+            if ((a.packedMeta & 0xffffu) != 65535u) { ++nonOpaqueAttrs; }
+            if ((a.packedMeta & scene::kMeshletStreamVoxelAttrFlagDoubleSided) != 0u) { ++doubleSidedAttrs; }
+        }
+        if (nonOpaqueAttrs != 0u || doubleSidedAttrs < 40u) {
+            return RHITestResult::fail("Expected 100% binary-opaque cooked voxels (covU16=65535) with double-sided flag: nonOpaque=" +
+                std::to_string(nonOpaqueAttrs) + " ds=" + std::to_string(doubleSidedAttrs));
+        }
+        const uint32_t cookedBricks = vc.brickCount;
+        const size_t cookedAttrCount = attrs.size();
+        cooked.close();
+
+        // 4. Render cooked 100%-opaque voxels (verifying opq fast path + green foliage shading).
+        scene::SceneDocument document;
+        if (!document.load(gltfPath) || !document.documentWarning().empty()) {
+            return RHITestResult::fail("SceneDocument load failed: " + document.documentWarning());
+        }
+        const RenderGraphProperties camera{
+            {"eye", {0.0, 1.3, 6.8}},
+            {"center", {0.0, 1.1, 0.0}},
+            {"up", {0.0, 1.0, 0.0}},
+            {"fovDegrees", 45.0},
+            {"projection", "perspective"},
+            {"znear", 0.05},
+            {"zfar", 100.0},
+        };
+        RenderGraph graph;
+        graph.setViewProperties({
+            {"camera", camera},
+            {"renderResolution", {{"width", kWidth}, {"height", kHeight}, {"adaptive", false}}},
+            {"temporalJitter", false},
+        });
+        if (!graph.addNode("VisibilityBufferPass", "VBuffer", {
+                {"path", gltfPath.generic_string()}, {"camera", camera},
+                {"visualization", "none"}, {"autoLod", false}, {"lodLevel", 0},
+                {"enableClusterRtx", false}, {"enableClas", false}}) ||
+            !graph.addNode("VisibilityBufferDeferredPass", "Deferred", {
+                {"path", gltfPath.generic_string()}, {"bsdf", "openpbr"},
+                {"outputLinear", true}, {"samples", 1}, {"materialBinning", true},
+                {"debugDisableShadows", true}, {"debugView", "final"}}) ||
+            !graph.addEdge("VBuffer.visibility", "Deferred.visibility") ||
+            !graph.addEdge("VBuffer.depth", "Deferred.depth") ||
+            !graph.addEdge("VBuffer.rasterInfo", "Deferred.rasterInfo") ||
+            !graph.addEdge("VBuffer.domain", "Deferred.domain") ||
+            !graph.markOutput("Deferred.color")) {
+            return RHITestResult::fail("Failed to construct multi-ray opaque voxel render graph");
+        }
+
+        RenderGraphPreviewRenderer preview;
+        preview.bindRuntimeScene(&document);
+        scene::LightingSettings lighting;
+        lighting.autoExposure.enabled = false;
+        lighting.exposureEV100 = 0.0f;
+        environment::WorldEnvironment world;
+        world.sun.enabled = true;
+        world.sun.direction = {0.25f, -0.55f, -0.80f};
+        world.sun.color = {1.0f, 1.0f, 1.0f};
+        world.sun.illuminance = 3.8f;
+        preview.setEnvironment({.enabled = false});
+        (void)preview.setLighting(lighting);
+        (void)preview.setWorldEnvironment(world);
+        if (!metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false, false)) {
+            return RHITestResult::fail("Failed to initialize preview renderer");
+        }
+        if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+            if (hasError(r, Error::Unsupported)) { return RHITestResult::skip(preview.lastLog()); }
+            return RHITestResult::fail("Multi-ray opaque voxel render failed: " + preview.lastLog());
+        }
+        const std::vector<uint32_t> opaquePixels = preview.pixels();
+
+        auto* streamer = preview.subsystemHost()->get<StreamerSubsystem>();
+        auto streamRuntime = streamer ? streamer->activeStreamForScene(&document) : nullptr;
+        if (!streamRuntime || streamRuntime->voxelStatsBuffer() == nullptr) {
+            return RHITestResult::fail("Missing StreamVoxel runtime stats buffer");
+        }
+        StreamVoxelRasterStats opaqueStats{};
+        if (auto r = readbackPodBuffer(*preview.device(), *streamRuntime->voxelStatsBuffer(), opaqueStats); !r) {
+            return RHITestResult::fail("Failed to read opaque voxel stats");
+        }
+        size_t greenFoliagePx = 0u;
+        for (uint32_t px : opaquePixels) {
+            const uint32_t r = px & 255u;
+            const uint32_t g = (px >> 8u) & 255u;
+            const uint32_t b = (px >> 16u) & 255u;
+            if (g > r + 15u && g > b + 10u) { ++greenFoliagePx; }
+        }
+        if (opaqueStats.ddaHits < 200u || opaqueStats.overflowBricks != 0u || greenFoliagePx < 150u) {
+            return RHITestResult::fail("Multi-ray opaque voxel render stats unexpected: ddaHits=" +
+                std::to_string(opaqueStats.ddaHits) + " overflow=" + std::to_string(opaqueStats.overflowBricks) +
+                " greenPx=" + std::to_string(greenFoliagePx));
+        }
+
+        // 5. Verify backward compatibility of explicit partial-coverage (covU16 < 65000 -> porous bit set) bricks.
+        std::vector<StreamVoxelBrick> partialBricks;
+        std::vector<StreamVoxelAttribute> partialAttrs;
+        const StreamVoxelCluster partialCluster = buildStreamVoxelClusterFromSamples(
+            makeVoxelTreeSamples(), 0.08f, 1u, partialBricks, partialAttrs);
+        for (StreamVoxelAttribute& a : partialAttrs) {
+            a.packedMeta = (a.packedMeta & ~0xffffu) | 32768u;
+        }
+        std::vector<StreamVoxelCluster> partialClusters{partialCluster};
+        std::string log;
+        StreamVoxelRuntime partialRuntime;
+        if (auto r = partialRuntime.setDefinitions(*preview.device(), partialClusters, partialBricks, partialAttrs, log); !r) {
+            return RHITestResult::fail("Partial-coverage StreamVoxelRuntime::setDefinitions failed: " + log);
+        }
+        if (auto r = partialRuntime.initializeInstances(*preview.device(), 1u, log); !r) {
+            return RHITestResult::fail("Partial-coverage initializeInstances failed: " + log);
+        }
+        partialRuntime.beginFrame(true);
+        const float w0[4]{1.0f, 0.0f, 0.0f, 0.0f};
+        const float w1[4]{0.0f, 1.0f, 0.0f, 0.0f};
+        const float w2[4]{0.0f, 0.0f, 1.0f, 0.0f};
+        const float w3[4]{0.0f, 0.0f, 1.5f, 1.0f};
+        if (auto r = partialRuntime.setInstance(0u, 0u, METALLIC_STREAM_VOXEL_INVALID_INDEX, w0, w1, w2, w3, true); !r) {
+            return RHITestResult::fail("Partial-coverage setInstance failed");
+        }
+        if (auto r = partialRuntime.upload(log); !r) {
+            return RHITestResult::fail("Partial-coverage upload failed: " + log);
+        }
+        streamer->setSceneStreamVoxelView(&document, partialRuntime.bindingView());
+        if (const auto r = preview.render(graph, kWidth, kHeight, "Deferred.color", true); !r) {
+            streamer->clearSceneStreamVoxelView(&document);
+            return RHITestResult::fail("Partial-coverage backward-compat render failed: " + preview.lastLog());
+        }
+        StreamVoxelRasterStats partialStats{};
+        const auto readRes = readbackPodBuffer(*preview.device(), *streamRuntime->voxelStatsBuffer(), partialStats);
+        streamer->clearSceneStreamVoxelView(&document);
+        if (!readRes) {
+            return RHITestResult::fail("Failed to read partial-coverage voxel stats");
+        }
+        if (partialStats.ddaHits < 150u || partialStats.overflowBricks != 0u) {
+            return RHITestResult::fail("Partial-coverage backward-compat render unexpected: ddaHits=" +
+                std::to_string(partialStats.ddaHits) + " overflow=" + std::to_string(partialStats.overflowBricks));
+        }
+
+        return RHITestResult::pass(
+            "Multi-ray opaque voxel baking + SGGX thinning + partial-cov compat verified: "
+            "cookedBricks=" + std::to_string(cookedBricks) +
+            " cookedAttrs=" + std::to_string(cookedAttrCount) + " (100% covU16=65535, ds=" +
+            std::to_string(doubleSidedAttrs) + ") opaqueHits=" + std::to_string(opaqueStats.ddaHits) +
+            " greenPx=" + std::to_string(greenFoliagePx) +
+            " partialHits=" + std::to_string(partialStats.ddaHits));
+    }
+};
+METALLIC_REGISTER_RHI_TEST(StreamVoxelMultiRayOpaqueThinningAndPartialCompatTest);
 
 } // namespace
 } // namespace metallic::tests

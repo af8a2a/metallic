@@ -1,4 +1,5 @@
 #include "Runtime/Render/StreamAssembly.h"
+#include "Runtime/Render/Core/StaticTextureUpload.h"
 #include "Runtime/Scene/MeshletStreamAsset.h"
 
 #include <algorithm>
@@ -80,53 +81,128 @@ Result<> StreamAssemblyRuntime::setDefinitions(
         return makeError(Error::InvalidArgument);
     }
 
-    const uint64_t asmBytes = static_cast<uint64_t>(assemblies.size()) * sizeof(StreamAssemblyDescriptor);
-    auto asmBuf = device.createBuffer({
-        .size = asmBytes,
-        .structureStride = sizeof(StreamAssemblyDescriptor),
-        .usage = BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress,
-        .memoryLocation = MemoryLocation::HostUpload,
-    });
-    if (!asmBuf) {
-        log = "StreamAssemblyRuntime: failed to allocate assemblies buffer";
-        return makeError(asmBuf.error());
-    }
-    if (auto r = writeAssemblyHostBuffer(**asmBuf, assemblies.data(), asmBytes, log); !r) { return r; }
+    struct StaticUploadChunk {
+        const void* data = nullptr;
+        uint64_t bytes = 0u;
+        uint32_t stride = 0u;
+        const char* label = "";
+        uint64_t stagingOffset = 0u;
+        std::unique_ptr<Buffer> dst;
+    };
+    auto alignUp256 = [](uint64_t value) -> uint64_t {
+        return (value + 255ull) & ~255ull;
+    };
 
-    const uint64_t partBytes = static_cast<uint64_t>(parts.size()) * sizeof(StreamAssemblyPartPlacement);
-    auto partBuf = device.createBuffer({
-        .size = partBytes,
-        .structureStride = sizeof(StreamAssemblyPartPlacement),
-        .usage = BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress,
-        .memoryLocation = MemoryLocation::HostUpload,
-    });
-    if (!partBuf) {
-        log = "StreamAssemblyRuntime: failed to allocate parts buffer";
-        return makeError(partBuf.error());
+    Queue* uploadQueue = device.getQueue(QueueType::Graphics);
+    Queue* computeQueue = device.getQueue(QueueType::Compute);
+    if (uploadQueue == nullptr) { uploadQueue = computeQueue; }
+    if (uploadQueue == nullptr) {
+        log = "StreamAssemblyRuntime: device has no graphics or compute queue for static upload";
+        return makeError(Error::Unsupported);
     }
-    if (auto r = writeAssemblyHostBuffer(**partBuf, parts.data(), partBytes, log); !r) { return r; }
 
-    std::unique_ptr<Buffer> infBuf;
+    std::vector<StaticUploadChunk> chunks;
+    chunks.reserve(3u);
+    chunks.push_back({
+        assemblies.data(),
+        static_cast<uint64_t>(assemblies.size()) * sizeof(StreamAssemblyDescriptor),
+        sizeof(StreamAssemblyDescriptor),
+        "assemblies buffer",
+    });
+    chunks.push_back({
+        parts.data(),
+        static_cast<uint64_t>(parts.size()) * sizeof(StreamAssemblyPartPlacement),
+        sizeof(StreamAssemblyPartPlacement),
+        "parts buffer",
+    });
     if (!boneInfluences.empty()) {
-        const uint64_t infBytes = static_cast<uint64_t>(boneInfluences.size()) * sizeof(StreamAssemblyBoneInfluence);
+        chunks.push_back({
+            boneInfluences.data(),
+            static_cast<uint64_t>(boneInfluences.size()) * sizeof(StreamAssemblyBoneInfluence),
+            sizeof(StreamAssemblyBoneInfluence),
+            "bone influences buffer",
+        });
+    }
+
+    uint64_t totalStagingBytes = 0u;
+    for (StaticUploadChunk& chunk : chunks) {
+        chunk.stagingOffset = alignUp256(totalStagingBytes);
+        totalStagingBytes = chunk.stagingOffset + chunk.bytes;
+    }
+    auto staging = device.createBuffer({
+        .size = std::max<uint64_t>(totalStagingBytes, 16u),
+        .usage = BufferUsageBits::TransferSource,
+        .memoryLocation = MemoryLocation::HostUpload,
+        .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
+    });
+    if (!staging) {
+        log = "StreamAssemblyRuntime: failed to allocate static staging buffer";
+        return makeError(staging.error());
+    }
+    void* mapped = (*staging)->map();
+    if (mapped == nullptr) {
+        log = "StreamAssemblyRuntime: failed to map static staging buffer";
+        return makeError(Error::Failure);
+    }
+    auto* dstBytes = static_cast<uint8_t*>(mapped);
+    for (const StaticUploadChunk& chunk : chunks) {
+        std::memcpy(dstBytes + chunk.stagingOffset, chunk.data, static_cast<size_t>(chunk.bytes));
+    }
+    (*staging)->flush({.offset = 0u, .size = totalStagingBytes});
+    (*staging)->unmap();
+
+    for (StaticUploadChunk& chunk : chunks) {
         auto created = device.createBuffer({
-            .size = infBytes,
-            .structureStride = sizeof(StreamAssemblyBoneInfluence),
-            .usage = BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress,
-            .memoryLocation = MemoryLocation::HostUpload,
+            .size = chunk.bytes,
+            .structureStride = chunk.stride,
+            .usage = BufferUsageBits::Storage | BufferUsageBits::ShaderDeviceAddress | BufferUsageBits::TransferDestination,
+            .memoryLocation = MemoryLocation::Device,
+            .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
         });
         if (!created) {
-            log = "StreamAssemblyRuntime: failed to allocate bone influences buffer";
+            log = std::string("StreamAssemblyRuntime: failed to allocate device ") + chunk.label;
             return makeError(created.error());
         }
-        if (auto r = writeAssemblyHostBuffer(**created, boneInfluences.data(), infBytes, log); !r) { return r; }
-        infBuf = std::move(*created);
+        chunk.dst = std::move(*created);
+    }
+
+    auto pool = device.createCommandPool(*uploadQueue);
+    if (!pool) {
+        log = "StreamAssemblyRuntime: failed to create static upload command pool";
+        return makeError(pool.error());
+    }
+    auto commands = (*pool)->createCommandBuffer();
+    if (!commands) {
+        log = "StreamAssemblyRuntime: failed to create static upload command buffer";
+        return makeError(commands.error());
+    }
+    if (auto r = (*commands)->begin(); !r) { return r; }
+    std::vector<BufferBarrierDesc> barriers;
+    barriers.reserve(chunks.size());
+    for (const StaticUploadChunk& chunk : chunks) {
+        auto srcSlice = (*staging)->slice({chunk.stagingOffset, chunk.bytes});
+        if (!srcSlice) { return makeError(srcSlice.error()); }
+        auto dstSlice = chunk.dst->slice({0u, chunk.bytes});
+        if (!dstSlice) { return makeError(dstSlice.error()); }
+        if (auto r = (*commands)->copyBuffer(*srcSlice, *dstSlice); !r) { return r; }
+        barriers.push_back(BufferBarrierDesc{
+            .buffer = chunk.dst.get(),
+            .before = {PipelineStageBits::Transfer, AccessBits::TransferWrite},
+            .after = {PipelineStageBits::AllCommands, AccessBits::ShaderRead},
+            .range = {.offset = 0u, .size = chunk.bytes},
+        });
+    }
+    if (auto r = (*commands)->synchronize(BarrierDesc{.buffers = barriers}); !r) { return r; }
+    if (auto r = (*commands)->end(); !r) { return r; }
+    if (auto r = submitStaticComputeUpload(device, *uploadQueue, **commands, computeQueue); !r) {
+        log = "StreamAssemblyRuntime: failed to submit static device upload";
+        return r;
     }
 
     device_ = &device;
-    assembliesBuffer_ = std::move(*asmBuf);
-    partsBuffer_ = std::move(*partBuf);
-    boneInfluencesBuffer_ = std::move(infBuf);
+    assembliesBuffer_ = std::move(chunks[0].dst);
+    partsBuffer_ = std::move(chunks[1].dst);
+    boneInfluencesBuffer_ = chunks.size() > 2u ? std::move(chunks[2].dst) : nullptr;
     cpuAssemblies_.assign(assemblies.begin(), assemblies.end());
     cpuParts_.assign(parts.begin(), parts.end());
     assemblyCount_ = static_cast<uint32_t>(assemblies.size());

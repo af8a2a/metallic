@@ -95,9 +95,10 @@ Result<> StreamAssemblyExpander::initialize(Device& device, std::shared_ptr<Reso
     p.occludedAssemblies = std::move(*occBuf);
     p.expandedCapacity = 32768u;
     // Layout: [0..3] indirect dispatch header, [4..4+cap-1] compacted expanded indices,
-    // [4+cap..4+2*cap-1] persistent per-instance LOD hysteresis state (whole/ultra/part bits).
+    // [4+cap..4+3*cap-1] persistent per-instance 64-bit LOD hysteresis state (2 uints/instance:
+    // word 0 = whole/ultra/parts 0..29, word 1 = parts 30..61).
     auto expBuf = device.createBuffer({
-        .size = uint64_t(p.expandedCapacity * 2u + 4u) * sizeof(uint32_t),
+        .size = uint64_t(p.expandedCapacity * 3u + 4u) * sizeof(uint32_t),
         .structureStride = sizeof(uint32_t),
         .usage = BufferUsageBits::Storage | BufferUsageBits::Indirect,
         .memoryLocation = MemoryLocation::Device,

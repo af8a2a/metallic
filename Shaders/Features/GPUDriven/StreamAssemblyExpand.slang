@@ -15,20 +15,26 @@ static const uint kAssemblyGroupFlagDoubleSided    = 1u << 11u;
 static const uint kAssemblyGroupFlagAlphaMasked    = 1u << 12u;
 static const uint kAssemblyGroupFlagAlphaBlend     = 1u << 13u;
 static const uint kExpandedCoarseBaseFallbackBit   = 0x80000000u;
-// Persistent per-instance LOD hysteresis state stored in expandedAssemblies[4 + expandedAssemblyCapacity + instIdx].
-// bit 0: whole-tree coarse voxel latched; bit 1: ultra-far voxel latched; bits 2..31: per-part fine voxel bitmask.
+// Persistent per-instance 64-bit LOD hysteresis state stored as 2 uints/instance at
+// expandedAssemblies[4 + expandedAssemblyCapacity + instIdx * 2 + {0, 1}]:
+// word 0: bit 0 = whole-tree coarse voxel latched; bit 1 = ultra-far voxel latched; bits 2..31 = parts 0..29.
+// word 1: bits 0..31 = parts 30..61 (62-part hysteresis cap).
 static const uint kAssemblyHystBitWholeCoarse      = 1u << 0u;
 static const uint kAssemblyHystBitUltraFar         = 1u << 1u;
 static const uint kAssemblyHystPartShift           = 2u;
-static const uint kAssemblyHystAllPartsMask        = 0x3fffffffu;
+static const uint kAssemblyHystAllPartsLoMask      = 0x3fffffffu;
+static const uint kAssemblyHystLowParts            = 30u;
+static const uint kAssemblyHystMaxParts            = 62u;
 
 groupshared uint gAssemblyVisible;
 groupshared uint gUseCoarseProxy;
 groupshared uint gMaterialBufferHandle;
 groupshared uint gPartHzbActive;
 groupshared GPUDrivenStreamAssetRasterBindings gRasterBindings;
-groupshared uint gPrevPartVoxelMask;
-groupshared uint gNewPartVoxelMask;
+groupshared uint gPrevPartVoxelMaskLo;
+groupshared uint gPrevPartVoxelMaskHi;
+groupshared uint gNewPartVoxelMaskLo;
+groupshared uint gNewPartVoxelMaskHi;
 groupshared uint gBaseTransformSlot;
 groupshared uint gBaseMatFlags;
 groupshared uint gBaseEmitted;
@@ -894,7 +900,7 @@ void streamAssemblyCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Gr
                 frustumVisible = true;
                 if (hasHystSlot) {
                     let expBufRead = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(gPush.expandedAssembliesBuffer));
-                    prevHyst = expBufRead[4u + gPush.expandedAssemblyCapacity + instIdx];
+                    prevHyst = expBufRead[4u + gPush.expandedAssemblyCapacity + instIdx * 2u];
                 }
                 hasVoxelCoarseProxy =
                     (desc.flags & kStreamAssemblyFlagVoxelCoarseProxy) != 0u &&
@@ -1021,16 +1027,18 @@ void streamAssemblyCullCompactMain(uint3 groupID : SV_GroupID, uint lane : SV_Gr
     }
 
     // Update persistent whole-tree / ultra-far hysteresis state for visible instances.
-    // Latching all part bits while in whole-tree voxel mode ensures zooming back in steps
+    // Latching all 62 part bits while in whole-tree voxel mode ensures zooming back in steps
     // smoothly WholeVox -> PartFineVox -> Triangles instead of flashing triangles prematurely.
     if (isVisible && hasHystSlot) {
         let expBufHyst = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(gPush.expandedAssembliesBuffer));
+        uint hystAddr = 4u + gPush.expandedAssemblyCapacity + instIdx * 2u;
         uint nextHyst = prevHyst & ~(kAssemblyHystBitWholeCoarse | kAssemblyHystBitUltraFar);
         if (useCoarse) {
-            nextHyst |= kAssemblyHystBitWholeCoarse | (kAssemblyHystAllPartsMask << kAssemblyHystPartShift);
+            nextHyst |= kAssemblyHystBitWholeCoarse | (kAssemblyHystAllPartsLoMask << kAssemblyHystPartShift);
             if (choseUltraFar) { nextHyst |= kAssemblyHystBitUltraFar; }
+            expBufHyst[hystAddr + 1u] = 0xffffffffu;
         }
-        expBufHyst[4u + gPush.expandedAssemblyCapacity + instIdx] = nextHyst;
+        expBufHyst[hystAddr] = nextHyst;
     }
 
     // Compact only assemblies that require 64-lane base/part expansion (or non-voxel coarse base fallback).
@@ -1096,7 +1104,9 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
             uint clearLimit = min(gPush.assemblyInstanceCount, gPush.expandedAssemblyCapacity);
             if (idx < clearLimit) {
                 let expBuf = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(gPush.expandedAssembliesBuffer));
-                expBuf[4u + gPush.expandedAssemblyCapacity + idx] = 0u;
+                uint hystAddr = 4u + gPush.expandedAssemblyCapacity + idx * 2u;
+                expBuf[hystAddr] = 0u;
+                expBuf[hystAddr + 1u] = 0u;
             }
         }
         return;
@@ -1381,18 +1391,26 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
     bool hasPartHyst = !isLateRecovery && gPush.expandedAssembliesBuffer != 0xffffffffu &&
         instIdx < gPush.expandedAssemblyCapacity;
     if (lane == 0u) {
-        uint prevWord = 0u;
+        uint prevWord0 = 0u;
+        uint prevWord1 = 0u;
         if (hasPartHyst) {
             let expBufRead = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(gPush.expandedAssembliesBuffer));
-            prevWord = expBufRead[4u + gPush.expandedAssemblyCapacity + instIdx];
+            uint hystAddr = 4u + gPush.expandedAssemblyCapacity + instIdx * 2u;
+            prevWord0 = expBufRead[hystAddr];
+            prevWord1 = expBufRead[hystAddr + 1u];
         }
-        gPrevPartVoxelMask = (prevWord >> kAssemblyHystPartShift) & kAssemblyHystAllPartsMask;
-        gNewPartVoxelMask = gPrevPartVoxelMask;
+        gPrevPartVoxelMaskLo = (prevWord0 >> kAssemblyHystPartShift) & kAssemblyHystAllPartsLoMask;
+        gPrevPartVoxelMaskHi = prevWord1;
+        gNewPartVoxelMaskLo = gPrevPartVoxelMaskLo;
+        gNewPartVoxelMaskHi = gPrevPartVoxelMaskHi;
     }
     GroupMemoryBarrierWithGroupSync();
-    uint prevPartVoxelMask = gPrevPartVoxelMask;
-    uint lanePartSetBits = 0u;
-    uint lanePartClrBits = 0u;
+    uint prevPartVoxelMaskLo = gPrevPartVoxelMaskLo;
+    uint prevPartVoxelMaskHi = gPrevPartVoxelMaskHi;
+    uint lanePartSetBitsLo = 0u;
+    uint lanePartClrBitsLo = 0u;
+    uint lanePartSetBitsHi = 0u;
+    uint lanePartClrBitsHi = 0u;
 
     // Process parts in workgroup-uniform 64-part chunks:
     // - Small parts (< 16 groups) emit directly on their lane;
@@ -1447,13 +1465,20 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
                     float partProjPx = projectAssemblyErrorPixels(
                         partWorldCenter, partWorldRadius, partVoxelSize * partScale, camCache);
                     float baseLodErr = max(params.lodPixelError, 0.25);
-                    bool wasPartVoxel = (localPart < 30u) && (((prevPartVoxelMask >> localPart) & 1u) != 0u);
+                    bool wasPartVoxel = (localPart < kAssemblyHystLowParts)
+                        ? (((prevPartVoxelMaskLo >> localPart) & 1u) != 0u)
+                        : ((localPart < kAssemblyHystMaxParts) &&
+                           (((prevPartVoxelMaskHi >> (localPart - kAssemblyHystLowParts)) & 1u) != 0u));
                     float partBaseThresh = wasPartVoxel
                         ? min(baseLodErr * 1.22, 1.40)
                         : min(baseLodErr, 1.15);
                     float partThreshold = partBaseThresh * assemblyStaggerScale(instIdx * 131u + localPart);
                     if (partProjPx <= partThreshold) {
-                        if (localPart < 30u) { lanePartSetBits |= (1u << localPart); }
+                        if (localPart < kAssemblyHystLowParts) {
+                            lanePartSetBitsLo |= (1u << localPart);
+                        } else if (localPart < kAssemblyHystMaxParts) {
+                            lanePartSetBitsHi |= (1u << (localPart - kAssemblyHystLowParts));
+                        }
                         bool partHzbCulled = false;
                         if (gPartHzbActive != 0u) {
                             float3 partPrevCenter;
@@ -1496,8 +1521,10 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
                                 handledAsPartVoxel = true;
                             }
                         }
-                    } else if (localPart < 30u) {
-                        lanePartClrBits |= (1u << localPart);
+                    } else if (localPart < kAssemblyHystLowParts) {
+                        lanePartClrBitsLo |= (1u << localPart);
+                    } else if (localPart < kAssemblyHystMaxParts) {
+                        lanePartClrBitsHi |= (1u << (localPart - kAssemblyHystLowParts));
                     }
                 }
 
@@ -1554,21 +1581,30 @@ void streamAssemblyExpandMain(uint3 groupID : SV_GroupID, uint lane : SV_GroupIn
         }
     }
 
-    // Persist updated per-part fine-voxel hysteresis bits across the 64-lane workgroup.
+    // Persist updated 62-part fine-voxel hysteresis bits across the 64-lane workgroup.
     if (hasPartHyst) {
-        uint waveSet = WaveActiveBitOr(lanePartSetBits);
-        uint waveClr = WaveActiveBitOr(lanePartClrBits);
+        uint waveSetLo = WaveActiveBitOr(lanePartSetBitsLo);
+        uint waveClrLo = WaveActiveBitOr(lanePartClrBitsLo);
+        uint waveSetHi = WaveActiveBitOr(lanePartSetBitsHi);
+        uint waveClrHi = WaveActiveBitOr(lanePartClrBitsHi);
         if (WaveIsFirstLane()) {
-            if (waveSet != 0u) { InterlockedOr(gNewPartVoxelMask, waveSet); }
-            if (waveClr != 0u) { InterlockedAnd(gNewPartVoxelMask, ~waveClr); }
+            if (waveSetLo != 0u) { InterlockedOr(gNewPartVoxelMaskLo, waveSetLo); }
+            if (waveClrLo != 0u) { InterlockedAnd(gNewPartVoxelMaskLo, ~waveClrLo); }
+            if (waveSetHi != 0u) { InterlockedOr(gNewPartVoxelMaskHi, waveSetHi); }
+            if (waveClrHi != 0u) { InterlockedAnd(gNewPartVoxelMaskHi, ~waveClrHi); }
         }
         GroupMemoryBarrierWithGroupSync();
-        if (lane == 0u && gNewPartVoxelMask != prevPartVoxelMask) {
+        if (lane == 0u && (gNewPartVoxelMaskLo != prevPartVoxelMaskLo || gNewPartVoxelMaskHi != prevPartVoxelMaskHi)) {
             let expBufWrite = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(gPush.expandedAssembliesBuffer));
-            uint baseFlags = expBufWrite[4u + gPush.expandedAssemblyCapacity + instIdx] &
-                (kAssemblyHystBitWholeCoarse | kAssemblyHystBitUltraFar);
-            expBufWrite[4u + gPush.expandedAssemblyCapacity + instIdx] =
-                baseFlags | ((gNewPartVoxelMask & kAssemblyHystAllPartsMask) << kAssemblyHystPartShift);
+            uint hystAddr = 4u + gPush.expandedAssemblyCapacity + instIdx * 2u;
+            if (gNewPartVoxelMaskLo != prevPartVoxelMaskLo) {
+                uint baseFlags = expBufWrite[hystAddr] & (kAssemblyHystBitWholeCoarse | kAssemblyHystBitUltraFar);
+                expBufWrite[hystAddr] =
+                    baseFlags | ((gNewPartVoxelMaskLo & kAssemblyHystAllPartsLoMask) << kAssemblyHystPartShift);
+            }
+            if (gNewPartVoxelMaskHi != prevPartVoxelMaskHi) {
+                expBufWrite[hystAddr + 1u] = gNewPartVoxelMaskHi;
+            }
         }
     }
 
