@@ -42,6 +42,16 @@ uint32_t hybridScratchPageCount(uint32_t physicalPages, uint32_t pageSize)
     return std::min(physicalPages, kScratchTexels / (pageSize * pageSize));
 }
 
+uint32_t vsmVoxelSwScratchPageCount(uint32_t physicalPages, uint32_t pageSize)
+{
+    // Vulkan guarantees >= 128 MiB storage buffer range, accommodating up to 2048
+    // 128x128 uint32 physical pages so 4K VSM budgets (1024-1536+) stay on the
+    // Dual-Wave32 compute SW voxel DDA rasterizer instead of falling back to HW.
+    constexpr uint32_t kVoxelSwScratchBytes = 128u << 20;
+    constexpr uint32_t kVoxelSwScratchTexels = kVoxelSwScratchBytes / sizeof(uint32_t);
+    return std::min(physicalPages, kVoxelSwScratchTexels / (pageSize * pageSize));
+}
+
 float dot(const Vector& a, const Vector& b)
 {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -64,6 +74,14 @@ bool validProjectionSettings(const VirtualShadowMapSettings& settings)
         settings.clipmapCount != 0 && settings.clipmapCount <= 12 &&
         std::isfinite(settings.firstClipmapExtent) && settings.firstClipmapExtent > 0 &&
         std::isfinite(settings.shadowBias) && settings.shadowBias >= 0 &&
+        std::isfinite(settings.normalBias) && settings.normalBias >= 0 && settings.normalBias <= 8 &&
+        std::isfinite(settings.contactShadowLength) && settings.contactShadowLength >= 0 && settings.contactShadowLength <= 1 &&
+        std::isfinite(settings.pcssMaxRadiusTexels) && settings.pcssMaxRadiusTexels >= 0 && settings.pcssMaxRadiusTexels <= 16 &&
+        std::isfinite(settings.pcssMinRadiusTexels) && settings.pcssMinRadiusTexels >= 0 && settings.pcssMinRadiusTexels <= 8 &&
+        std::isfinite(settings.pcssRadiusScale) && settings.pcssRadiusScale >= 0 && settings.pcssRadiusScale <= 16 &&
+        std::isfinite(settings.pcssBlockerConeBias) && settings.pcssBlockerConeBias >= 0 && settings.pcssBlockerConeBias <= 4 &&
+        settings.pcssBlockerSamples >= 4 && settings.pcssBlockerSamples <= 16 &&
+        settings.pcssFilterSamples >= 4 && settings.pcssFilterSamples <= 16 &&
         std::isfinite(settings.resolutionLodBias) && settings.resolutionLodBias >= 0 &&
         std::isfinite(settings.shadowLODErrorTexels) && settings.shadowLODErrorTexels >= 0 &&
         std::isfinite(settings.shadowLODWorldErrorTexels) && settings.shadowLODWorldErrorTexels >= 0 &&

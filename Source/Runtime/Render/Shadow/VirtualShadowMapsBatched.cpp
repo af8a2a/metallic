@@ -371,7 +371,7 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
     }
     auto* jobs = static_cast<ShadowPush*>(recording->jobs->map());
     if (!jobs) { return makeError(Error::Failure); }
-    for (size_t index = 0; index < states.size(); ++index) { jobs[index] = states[index]->push; }
+    for (size_t index = 0; index < states.size(); ++index) { jobs[index] = makeMarkShadowPush(states[index]->push); }
     if (settings.unifiedMark && settings.pointLightFaceSelection) {
         for (size_t first = 0; first + 6 <= faces.size(); ++first) {
             if (jobs[first].projectionFace != 0u || jobs[first].lightType != uint32_t(VirtualShadowMapLightType::PointFace)) { continue; }
@@ -637,7 +637,7 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
                     if (state->push.lightType == 2u) { hasPointLights = true; }
                     if (state->push.filterMode == 2u) {
                         localFilterMode = 2;
-                    } else if (state->push.filterMode == 1u && localFilterMode == 0) {
+                    } else if ((state->push.filterMode == 1u || state->push.filterMode == 3u) && localFilterMode == 0) {
                         localFilterMode = 1;
                     }
                 }
@@ -673,7 +673,7 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
                 // then immediately dispatch dedicated directional vsmMarkMain with zero barrier
                 // between them so both overlap concurrently on disjoint per-face page buffers.
                 if (anyLocalMark) {
-                    if (auto r = pool.recordViewMark(commands, *registry, states.front()->push, push.jobs, faces, settings,
+                    if (auto r = pool.recordViewMark(commands, *registry, makeMarkShadowPush(states.front()->push), push.jobs, faces, settings,
                         markGrid, view, localFilterMode, false, hasPointLights, log, profiler); !r) { return std::unexpected(r.error()); }
                 }
                 const uint32_t groupsX = (uint32_t(view.current.viewport[1]) + 7u) / 8u;
@@ -681,13 +681,14 @@ Result<std::vector<VirtualShadowMapResult>> VirtualShadowMaps::recordShared(Virt
                 for (size_t i = 0; i < states.size(); ++i) {
                     const auto& state = states[i];
                     if (faces[i].sourceSlot >= 2u || state->push.clipmapCount == 0u || state->push.enabled == 0u) { continue; }
-                    if (auto r = commands.bindExecution(state->programs->compute[1]->execution(), &state->push, sizeof(ShadowPush)); !r) {
+                    const ShadowPush markPush = makeMarkShadowPush(state->push);
+                    if (auto r = commands.bindExecution(state->programs->compute[1]->execution(), &markPush, sizeof(ShadowPush)); !r) {
                         return std::unexpected(r.error());
                     }
                     if (auto r = commands.dispatch(groupsX, groupsY); !r) { return std::unexpected(r.error()); }
                 }
             } else {
-                if (auto r = pool.recordViewMark(commands, *registry, states.front()->push, push.jobs, faces, settings,
+                if (auto r = pool.recordViewMark(commands, *registry, makeMarkShadowPush(states.front()->push), push.jobs, faces, settings,
                     markGrid, view, localFilterMode, anyCelestialOrDirectional, hasPointLights, log, profiler); !r) { return std::unexpected(r.error()); }
             }
             if (auto r = publishSubset(false, false, true, settings.collectGPUWork, layered); !r) { return std::unexpected(r.error()); }

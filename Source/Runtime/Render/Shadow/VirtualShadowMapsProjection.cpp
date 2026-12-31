@@ -275,10 +275,11 @@ Result<> VirtualShadowMaps::projectOnePassPrepared(CommandBuffer& commands,
                 else if (dirFilterMode != int(p.filterMode)) { dirFilterMode = -1; }
             } else {
                 if (p.filterMode != 0u) { anyLocalFiltered = true; }
-                if (localFilterMode == -2) { localFilterMode = int(p.filterMode); }
-                else if (localFilterMode != int(p.filterMode)) {
-                    // Preserve PCF-without-SMRT (mode 1) when mixing Hard and PCF locals.
-                    if ((localFilterMode == 0 || localFilterMode == 1) && (p.filterMode == 0u || p.filterMode == 1u)) {
+                const int effectiveLocalMode = p.filterMode == 3u ? 1 : int(p.filterMode);
+                if (localFilterMode == -2) { localFilterMode = effectiveLocalMode; }
+                else if (localFilterMode != effectiveLocalMode) {
+                    // Preserve PCF-without-SMRT (mode 1) when mixing Hard and PCF/PCSS locals.
+                    if ((localFilterMode == 0 || localFilterMode == 1) && (effectiveLocalMode == 0 || effectiveLocalMode == 1)) {
                         localFilterMode = 1;
                     } else {
                         localFilterMode = -1;

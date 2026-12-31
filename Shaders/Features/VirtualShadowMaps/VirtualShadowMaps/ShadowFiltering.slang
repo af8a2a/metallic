@@ -30,7 +30,7 @@ float vsmRayDepth(float depth, ShadowProjection projection, uint2 virtualTexel, 
 #ifndef VSM_ONE_PASS_LOCAL_FILTER_MODE
 #define VSM_ONE_PASS_LOCAL_FILTER_MODE -1
 #endif
-#if VSM_PROJECTION_FILTER_MODE != 2 && VSM_ONE_PASS_DIR_FILTER_MODE != 2
+#if (VSM_PROJECTION_FILTER_MODE != 2 && VSM_PROJECTION_FILTER_MODE != 3) && (VSM_ONE_PASS_DIR_FILTER_MODE != 2 && VSM_ONE_PASS_DIR_FILTER_MODE != 3)
 float vsmFilterDirectionalPCF(float3 position, float3 normal, float3 toLight, float ndotl,
     uint receiverLevel, bool allowClipmaps, bool ownReceiverMapping,
     float3 centerProjected, uint2 receiverVirtualTexel, uint receiverPhysicalPage,
@@ -48,6 +48,8 @@ float vsmFilterDirectionalPCF(float3 position, float3 normal, float3 toLight, fl
     float invDenom = abs(ndotl) > 1e-5 ? (rowZLen / ndotl) : 0.0;
     float2 normalSlope = float2(dot(normal, right), dot(normal, up)) * invDenom;
     float biasZ = proj0.metric.z;
+    float normalBiasTexels = vsmNormalBiasTexels(push);
+    float2 normalXY = normalBiasTexels > 0.0 ? float2(dot(normal, right), dot(normal, up)) : float2(0.0);
 
     float receiverResolution = float(push.virtualPagesPerAxis * push.pageSize);
     float receiverHalfRes = 0.5 * receiverResolution;
@@ -68,10 +70,16 @@ float vsmFilterDirectionalPCF(float3 position, float3 normal, float3 toLight, fl
         float levelScale = sameAsReceiver ? 1.0 : (receiverProj.metric.y / max(sampleProj.metric.y, 1e-9));
         float scaledRadius = push.pcfRadius * levelScale;
         float absScaledRadius = abs(scaledRadius);
+        float2 biasedCenterProjectedXY = centerProjected.xy;
+        float effectiveBiasZ = biasZ;
+        if (normalBiasTexels > 0.0) {
+            biasedCenterProjectedXY += normalXY * (normalBiasTexels * receiverInvRes);
+            effectiveBiasZ += vsmDirectionalNormalBiasDepthZ(ndotl, normalBiasTexels, sampleProj.metric.y, rowZLen);
+        }
         bool clearOfFinerLevel = sameAsReceiver ||
-            any(abs(centerProjected.xy) > (0.5 + (1.0 / float(max(push.virtualPagesPerAxis, 1u))) + absScaledRadius * receiverInvRes));
+            any(abs(biasedCenterProjectedXY) > (0.5 + (1.0 / float(max(push.virtualPagesPerAxis, 1u))) + absScaledRadius * receiverInvRes));
         if (clearOfFinerLevel) {
-            float2 centerTexelF = fma(centerProjected.xy, float2(receiverHalfRes), float2(receiverHalfRes));
+            float2 centerTexelF = fma(biasedCenterProjectedXY, float2(receiverHalfRes), float2(receiverHalfRes));
             float2 lowTexelF = centerTexelF - absScaledRadius;
             float2 highTexelF = centerTexelF + absScaledRadius;
             float zHalfSpan = (abs(normalSlope.x) + abs(normalSlope.y)) * (absRadius * receiverProj.metric.y);
@@ -82,11 +90,13 @@ float vsmFilterDirectionalPCF(float3 position, float3 normal, float3 toLight, fl
 #if VSM_PROJECTION_PAGE_SHIFT >= 0
                 uint2 minPage = minTexel >> VSM_PROJECTION_PAGE_SHIFT;
                 uint2 maxPage = maxTexel >> VSM_PROJECTION_PAGE_SHIFT;
+                uint2 ownPage = receiverVirtualTexel >> VSM_PROJECTION_PAGE_SHIFT;
 #else
                 uint2 minPage = minTexel / push.pageSize;
                 uint2 maxPage = maxTexel / push.pageSize;
+                uint2 ownPage = receiverVirtualTexel / push.pageSize;
 #endif
-                if (all(minPage == maxPage)) {
+                if (all(minPage == maxPage) && all(minPage == ownPage)) {
                     VSMAtlas atlas = resolveUniform(ResourceHandle<VSMAtlas>(push.atlas));
                     // Scalarize physical page base & layer into SGPRs when all lanes share one page.
                     uint firstPhys = WaveReadLaneFirst(receiverPhysicalPage);
@@ -105,7 +115,7 @@ float vsmFilterDirectionalPCF(float3 position, float3 normal, float3 toLight, fl
                     float2 centerSampleNDC = fma(float2(receiverVirtualTexel), float2(receiverInvRes),
                         float2(0.5 * receiverInvRes - 1.0));
                     float centerCompareZ = centerProjected.z -
-                        dot(sampleScaledSlope, centerSampleNDC - centerProjected.xy) + biasZ;
+                        dot(sampleScaledSlope, centerSampleNDC - biasedCenterProjectedXY) + effectiveBiasZ;
 
                     float sum = 0.0;
                     [unroll]
@@ -128,14 +138,9 @@ float vsmFilterDirectionalPCF(float3 position, float3 normal, float3 toLight, fl
                 } else if (maxPage.x - minPage.x <= 1u && maxPage.y - minPage.y <= 1u) {
                     // Page-boundary fast path: resolve the 2 (edge) or 4 (corner) adjacent
                     // pages directly on sampleProj once instead of running 9 clipmap searches.
-#if VSM_PROJECTION_PAGE_SHIFT >= 0
-                    uint2 ownPage = receiverVirtualTexel >> VSM_PROJECTION_PAGE_SHIFT;
-#else
-                    uint2 ownPage = receiverVirtualTexel / push.pageSize;
-#endif
                     StructuredBuffer<uint4> pages = resolveUniform(ResourceHandle<StructuredBuffer<uint4>>(push.pages));
-                    uint2 pageOriginGrid[2][2];
-                    uint atlasLayerGrid[2][2];
+                    uint2 pageOriginGrid[2][2] = { { uint2(0u), uint2(0u) }, { uint2(0u), uint2(0u) } };
+                    uint atlasLayerGrid[2][2] = { { 0u, 0u }, { 0u, 0u } };
                     bool allMapped = true;
                     [unroll]
                     for (uint gy = 0u; gy <= 1u; ++gy) {
@@ -179,7 +184,7 @@ float vsmFilterDirectionalPCF(float3 position, float3 normal, float3 toLight, fl
                         float2 centerSampleNDC = fma(float2(receiverVirtualTexel), float2(receiverInvRes),
                             float2(0.5 * receiverInvRes - 1.0));
                         float centerCompareZ = centerProjected.z -
-                            dot(sampleScaledSlope, centerSampleNDC - centerProjected.xy) + biasZ;
+                            dot(sampleScaledSlope, centerSampleNDC - biasedCenterProjectedXY) + effectiveBiasZ;
                         float sum = 0.0;
                         [unroll]
                         for (int y = -1; y <= 1; ++y) {
@@ -223,11 +228,13 @@ float vsmFilterDirectionalPCF(float3 position, float3 normal, float3 toLight, fl
     float3 upStep = up * scale;
     float2 normalStep = float2(dot(normal, rightStep), dot(normal, upStep));
     float3 toLightInvDenom = abs(ndotl) > 1e-5 ? (toLight / ndotl) : float3(0.0);
+    float3 basePos = normalBiasTexels > 0.0 ?
+        (position + (right * normalXY.x + up * normalXY.y) * (normalBiasTexels * receiverProj.metric.y)) : position;
     float sum = 0.0;
     for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {
             float3 offset = rightStep * float(x) + upStep * float(y);
-            float3 tap = position + (offset - toLightInvDenom * (normalStep.x * float(x) + normalStep.y * float(y)));
+            float3 tap = basePos + (offset - toLightInvDenom * (normalStep.x * float(x) + normalStep.y * float(y)));
 #if VSM_LOCAL_SMRT_STATE_REUSE && !VSM_DIRECTIONAL_PROJECTION
             VSMLocalSMRTLookupState unusedState = {};
             ShadowLookup sample = vsmFilterLookupFace(tap, push, receiverLevel, face, allowClipmaps, filterCounts, false, unusedState);
@@ -239,13 +246,417 @@ float vsmFilterDirectionalPCF(float3 position, float3 normal, float3 toLight, fl
             } else {
                 ShadowProjection sampleProj = vsmLookupProjection(sample);
                 float invRes = 2.0 / float(sampleProj.page.y * push.pageSize);
+                float tapBiasZ = biasZ;
+                if (normalBiasTexels > 0.0) {
+                    tapBiasZ += vsmDirectionalNormalBiasDepthZ(ndotl, normalBiasTexels, sampleProj.metric.y, rowZLen);
+                }
                 float compare = vsmDirectionalComparisonDepth(sample.projected, sample.virtualTexel,
-                    sampleProj.metric.x, invRes, normalSlope, biasZ);
+                    sampleProj.metric.x, invRes, normalSlope, tapBiasZ);
                 sum += compare >= sample.storedDepth ? 1.0 : 0.0;
             }
         }
     }
     return sum / 9.0;
+}
+#endif
+
+#if (VSM_PROJECTION_FILTER_MODE == 3 || VSM_PROJECTION_FILTER_MODE < 0) && (VSM_ONE_PASS_DIR_FILTER_MODE == 3 || VSM_ONE_PASS_DIR_FILTER_MODE == -1)
+// Slow out-of-line PCSS fallback for rare clipmap-edge / unmapped-neighbor pixels.
+// Kept [noinline] so Path A/B waves keep minimal VGPR footprint and high occupancy.
+[noinline]
+float vsmFilterDirectionalPCSSSlow(float3 position, float3 normal, float3 toLight, float3 right, float3 up,
+    float ndotl, float rowZLen, float biasZ, float normalBiasTexels,
+    float2 normalSlope, float texelSizeS, float tanSun, float searchRadiusTexels,
+    float effectiveMaxRadiusTexels, float minRadiusTexels, float blockerConeBias,
+    uint blockerSamples, uint filterSamples, float rotAngle,
+    uint receiverLevel, bool allowClipmaps, ShadowPush push, inout uint3 filterCounts)
+{
+    ShadowFace face = vsmFilterFace(push, 0u);
+    float searchRadiusWorld = searchRadiusTexels * texelSizeS;
+    float2 normalXY = normalBiasTexels > 0.0 ? float2(dot(normal, right), dot(normal, up)) : float2(0.0);
+    float3 basePos = normalBiasTexels > 0.0 ?
+        (position + (right * normalXY.x + up * normalXY.y) * (normalBiasTexels * texelSizeS)) : position;
+    float invNdotl = ndotl > 1e-4 ? (1.0 / max(ndotl, 0.25)) : 0.0;
+    float invBlockerN = 1.0 / float(blockerSamples);
+    float2 dir;
+    sincos(rotAngle, dir.y, dir.x);
+    const float kCosG = -0.737368878;
+    const float kSinG = 0.675490294;
+
+    uint blockerCount = 0u;
+    float blockerDistSum = 0.0;
+    bool nearHit = false;
+    float coneScaleWorld = blockerConeBias * searchRadiusWorld;
+
+    for (uint i = 0u; i < blockerSamples; ++i) {
+        float r = sqrt((float(i) + 0.5) * invBlockerN);
+        float2 disk = dir * r;
+        dir = float2(fma(dir.x, kCosG, -dir.y * kSinG), fma(dir.x, kSinG, dir.y * kCosG));
+        float3 offset = (right * disk.x + up * disk.y) * searchRadiusWorld;
+        float3 tap = basePos + offset - toLight * (dot(normal, offset) * invNdotl);
+#if VSM_LOCAL_SMRT_STATE_REUSE && !VSM_DIRECTIONAL_PROJECTION
+        VSMLocalSMRTLookupState unusedState = {};
+        ShadowLookup sample = vsmFilterLookupFace(tap, push, receiverLevel, face, allowClipmaps, filterCounts, false, unusedState);
+#else
+        ShadowLookup sample = vsmFilterLookupFace(tap, push, receiverLevel, face, allowClipmaps, filterCounts);
+#endif
+        if (sample.valid && sample.storedDepth > 0.0) {
+            ShadowProjection sp = vsmLookupProjection(sample);
+            float invRes = 2.0 / float(sp.page.y * push.pageSize);
+            float tapBiasZ = biasZ + (normalBiasTexels > 0.0 ?
+                vsmDirectionalNormalBiasDepthZ(ndotl, normalBiasTexels, sp.metric.y, rowZLen) : 0.0);
+            float compare = vsmDirectionalComparisonDepth(sample.projected, sample.virtualTexel,
+                sp.metric.x, invRes, normalSlope, tapBiasZ);
+            if (sample.storedDepth > compare) {
+                nearHit = true;
+                float coneZ = coneScaleWorld * rowZLen * r;
+                if (sample.storedDepth > compare + coneZ) {
+                    blockerDistSum += max(sample.storedDepth - compare, 0.0) / max(rowZLen, 1e-12);
+                    ++blockerCount;
+                }
+            }
+        }
+    }
+
+    if (blockerCount == 0u && !nearHit) { return 1.0; }
+    if (blockerCount == blockerSamples) { return 0.0; }
+
+    float penumbraTexels = minRadiusTexels;
+    if (blockerCount > 0u) {
+        float avgDist = blockerDistSum / float(blockerCount);
+        float rawTexels = (avgDist * tanSun) / max(texelSizeS, 1e-6);
+        penumbraTexels = clamp(vsmTaperPCSSRadius(rawTexels, effectiveMaxRadiusTexels), minRadiusTexels, searchRadiusTexels);
+    }
+    float penumbraWorld = penumbraTexels * texelSizeS;
+    float invFilterN = 1.0 / float(filterSamples);
+    sincos(rotAngle + 1.04719755, dir.y, dir.x);
+    float visSum = 0.0;
+
+    for (uint i = 0u; i < filterSamples; ++i) {
+        float r = sqrt((float(i) + 0.5) * invFilterN);
+        float2 disk = dir * r;
+        dir = float2(fma(dir.x, kCosG, -dir.y * kSinG), fma(dir.x, kSinG, dir.y * kCosG));
+        float3 offset = (right * disk.x + up * disk.y) * penumbraWorld;
+        float3 tap = basePos + offset - toLight * (dot(normal, offset) * invNdotl);
+#if VSM_LOCAL_SMRT_STATE_REUSE && !VSM_DIRECTIONAL_PROJECTION
+        VSMLocalSMRTLookupState unusedState = {};
+        ShadowLookup sample = vsmFilterLookupFace(tap, push, receiverLevel, face, allowClipmaps, filterCounts, false, unusedState);
+#else
+        ShadowLookup sample = vsmFilterLookupFace(tap, push, receiverLevel, face, allowClipmaps, filterCounts);
+#endif
+        if (!sample.valid || sample.storedDepth == 0.0) {
+            visSum += 1.0;
+        } else {
+            ShadowProjection sp = vsmLookupProjection(sample);
+            float invRes = 2.0 / float(sp.page.y * push.pageSize);
+            float tapBiasZ = biasZ + (normalBiasTexels > 0.0 ?
+                vsmDirectionalNormalBiasDepthZ(ndotl, normalBiasTexels, sp.metric.y, rowZLen) : 0.0);
+            float compare = vsmDirectionalComparisonDepth(sample.projected, sample.virtualTexel,
+                sp.metric.x, invRes, normalSlope, tapBiasZ);
+            visSum += compare >= sample.storedDepth ? 1.0 : 0.0;
+        }
+    }
+    return visSum * invFilterN;
+}
+
+// Lean UE6-inspired directional PCSS:
+// - Zero cached 112 B ShadowProjection structs live across the search/filter loops.
+// - Smooth LevelTexelScale + quadratic radius taper across clipmap boundaries.
+// - Rotated Vogel disk blocker search with BlockerConeBias + wave all-lit / all-umbra early-outs.
+// - Single-page SGPR scalarized fast path & packed 2x2 page-boundary fast path.
+float vsmFilterDirectionalPCSS(float3 position, float3 normal, float3 toLight, float ndotl,
+    uint receiverLevel, uint2 pixel, bool allowClipmaps, bool ownReceiverMapping,
+    float3 centerProjected, uint2 receiverVirtualTexel, uint receiverPhysicalPage,
+    StructuredBuffer<ShadowProjection> projections, ShadowPush push, inout uint3 filterCounts,
+    bool useGroupCache, uint selectedLevel = 0xffffffffu, bool ownFirstLevelMapping = false)
+{
+    // Extract uniform directional light basis from projections[0] (SGPRs) and drop the struct.
+    float rowZLen;
+    float biasZ;
+    float3 right;
+    float3 up;
+    {
+        ShadowProjection proj0 = vsmGetCachedProjection(projections, 0u, useGroupCache);
+        rowZLen = dot(proj0.rowZ.xyz, toLight);
+        biasZ = proj0.metric.z;
+        right = proj0.rowX.xyz * proj0.metric.x;
+        up = proj0.rowY.xyz * proj0.metric.x;
+    }
+
+    // Extract minimal scalars from the already-resolved sampleLevel projection and drop it.
+    uint sampleLevel = min(selectedLevel, push.clipmapCount);
+    float extentS;
+    float texelSizeS;
+    uint samplePageBase;
+    uint sampleAxis;
+    {
+        ShadowProjection sampleProj = vsmGetCachedProjection(projections, sampleLevel, useGroupCache);
+        extentS = sampleProj.metric.x;
+        texelSizeS = sampleProj.metric.y;
+        samplePageBase = sampleProj.page.x;
+        sampleAxis = sampleProj.page.y;
+    }
+
+    float sampleRes = float(sampleAxis * push.pageSize);
+    float sampleHalfRes = 0.5 * sampleRes;
+    float sampleInvRes = 2.0 / sampleRes;
+
+    // Clamped receiver-plane slope: exact on terrain up to 75.5 deg, prevents grazing explosion.
+    float2 normalXY = float2(dot(normal, right), dot(normal, up));
+    float2 normalSlope = ndotl > 1e-4 ? (normalXY * (rowZLen / max(ndotl, 0.25))) : float2(0.0);
+    float2 texelSlope = -(normalSlope * extentS) * sampleInvRes;
+
+    float normalBiasTexels = vsmNormalBiasTexels(push);
+    float2 centerTexelF = fma(centerProjected.xy, float2(sampleHalfRes), float2(sampleHalfRes));
+    float totalBiasZ = biasZ;
+    if (normalBiasTexels > 0.0) {
+        centerTexelF += normalXY * normalBiasTexels;
+        totalBiasZ += vsmDirectionalNormalBiasDepthZ(ndotl, normalBiasTexels, texelSizeS, rowZLen);
+    }
+    float centerCompareBase = centerProjected.z + totalBiasZ + dot(texelSlope, float2(0.5, 0.5));
+
+    // PCSS parameters packed in ShadowPush for filterMode == 3:
+    // pcfRadius=maxRadiusTexels, rayLength=radiusScale, rayLengthScale=blockerConeBias,
+    // maxRayAngle=minRadiusTexels, rayCount=blockerSamples, samplesPerRay=filterSamples.
+    float maxRadiusTexels = max(push.pcfRadius, 0.0);
+    float radiusScale = max(push.rayLength, 0.0);
+    float blockerConeBias = max(push.rayLengthScale, 0.0);
+    float minRadiusTexels = max(push.maxRayAngle, 0.0);
+    uint blockerSamples = clamp(push.rayCount, 4u, 16u);
+    uint filterSamples = clamp(push.samplesPerRay, 4u, 16u);
+    float tanSun = tan(push.angularRadius) * radiusScale;
+
+    // UE6 smooth LevelTexelScale: blends max texel radius 1x->2x across each fine clipmap
+    // so world-space max penumbra is continuous across every L -> L+1 clipmap boundary.
+    float levelTexelScale = 1.0;
+    if (sampleLevel < push.clipmapCount) {
+        float radialFrac = saturate(max(abs(centerProjected.x), abs(centerProjected.y)) * 2.0 - 1.0);
+        levelTexelScale = exp2(radialFrac);
+    }
+    float effectiveMaxRadiusTexels = maxRadiusTexels * levelTexelScale;
+    float rawMaxSearchTexels = (50.0 * tanSun) / max(texelSizeS, 1e-6);
+    float searchRadiusTexels = max(vsmTaperPCSSRadius(rawMaxSearchTexels, effectiveMaxRadiusTexels), minRadiusTexels);
+    if (sampleLevel == push.clipmapCount) {
+        // Coarse page is a single 1x1 page (pageSize texels); cap search radius cleanly inside it.
+        searchRadiusTexels = min(searchRadiusTexels, max(maxRadiusTexels, minRadiusTexels));
+    }
+
+    float rotAngle = vsmInterleavedGradientNoise(pixel, push.samplePhase) * 6.28318530718;
+
+    bool isCoarse = sampleLevel >= push.clipmapCount;
+    bool canUseDirectPages = receiverPhysicalPage != 0xffffffffu &&
+        (isCoarse || ownReceiverMapping || ownFirstLevelMapping || selectedLevel < push.clipmapCount);
+    if (canUseDirectPages) {
+        float2 lowTexelF = centerTexelF - searchRadiusTexels;
+        float2 highTexelF = centerTexelF + searchRadiusTexels;
+        bool inClipmapBounds = isCoarse ||
+            (all(lowTexelF >= 0.5) && all(highTexelF < sampleRes - 0.5) &&
+             centerProjected.z >= 0.0 && centerProjected.z <= 1.0);
+        if (inClipmapBounds) {
+            float maxCoordF = sampleRes - 1.0;
+            uint2 minTexel = uint2(floor(clamp(lowTexelF, 0.0, maxCoordF)));
+            uint2 maxTexel = uint2(floor(clamp(highTexelF, 0.0, maxCoordF)));
+#if VSM_PROJECTION_PAGE_SHIFT >= 0
+            uint2 minPage = minTexel >> VSM_PROJECTION_PAGE_SHIFT;
+            uint2 maxPage = maxTexel >> VSM_PROJECTION_PAGE_SHIFT;
+            uint2 ownPage = receiverVirtualTexel >> VSM_PROJECTION_PAGE_SHIFT;
+#else
+            uint2 minPage = minTexel / push.pageSize;
+            uint2 maxPage = maxTexel / push.pageSize;
+            uint2 ownPage = receiverVirtualTexel / push.pageSize;
+#endif
+            const float kCosG = -0.737368878;
+            const float kSinG = 0.675490294;
+            float invBlockerN = 1.0 / float(blockerSamples);
+            float coneScaleZ = blockerConeBias * (searchRadiusTexels * texelSizeS) * rowZLen;
+
+            // Path A: Entire search + filter disk resides inside one physical page (~90% of pixels).
+            if (isCoarse || (all(minPage == maxPage) && all(minPage == ownPage))) {
+                VSMAtlas atlas = resolveUniform(ResourceHandle<VSMAtlas>(push.atlas));
+                uint firstPhys = WaveReadLaneFirst(receiverPhysicalPage);
+                uint2 pageOrigin;
+                uint atlasLayer;
+                if (WaveActiveAllTrue(receiverPhysicalPage == firstPhys)) {
+                    uint2 physical = vsmPhysicalPageCoord(firstPhys, push.physicalPagesX);
+                    vsmAtlasPageBase(physical, push, pageOrigin, atlasLayer);
+                } else {
+                    uint2 physical = vsmPhysicalPageCoord(receiverPhysicalPage, push.physicalPagesX);
+                    vsmAtlasPageBase(physical, push, pageOrigin, atlasLayer);
+                }
+
+                float2 dir;
+                sincos(rotAngle, dir.y, dir.x);
+                uint blockerCount = 0u;
+                float blockerDepthSum = 0.0;
+                bool nearHit = false;
+
+                for (uint i = 0u; i < blockerSamples; ++i) {
+                    float r = sqrt((float(i) + 0.5) * invBlockerN);
+                    float2 disk = dir * r;
+                    dir = float2(fma(dir.x, kCosG, -dir.y * kSinG), fma(dir.x, kSinG, dir.y * kCosG));
+                    uint2 tapTexel = uint2(floor(clamp(fma(disk, float2(searchRadiusTexels), centerTexelF), 0.0, maxCoordF)));
+                    float storedDepth = vsmAtlasLoadPage(atlas, pageOrigin, atlasLayer, vsmPageLocalTexel(tapTexel, push.pageSize));
+                    float compareZ = fma(texelSlope.x, float(tapTexel.x) - centerTexelF.x,
+                        fma(texelSlope.y, float(tapTexel.y) - centerTexelF.y, centerCompareBase));
+                    if (storedDepth > 0.0 && storedDepth > compareZ) {
+                        nearHit = true;
+                        if (storedDepth > fma(coneScaleZ, r, compareZ)) {
+                            blockerDepthSum += storedDepth - compareZ;
+                            ++blockerCount;
+                        }
+                    }
+                }
+                filterCounts.x += blockerSamples;
+                vsmWorkAdd(push, kVSMWorkProjectionAtlasLoads, blockerSamples);
+
+                // Wave-uniform all-lit / all-umbra early-outs skip penumbra filtering on ~75-85% of waves.
+                if (WaveActiveAllTrue(blockerCount == 0u && !nearHit)) {
+                    return 1.0;
+                }
+                if (WaveActiveAllTrue(blockerCount == blockerSamples)) {
+                    return 0.0;
+                }
+
+                float penumbraTexels = minRadiusTexels;
+                if (blockerCount > 0u) {
+                    float blockerDistWorld = (blockerDepthSum / float(blockerCount)) / max(rowZLen, 1e-12);
+                    float rawPenumbraTexels = (blockerDistWorld * tanSun) / max(texelSizeS, 1e-6);
+                    penumbraTexels = clamp(vsmTaperPCSSRadius(rawPenumbraTexels, effectiveMaxRadiusTexels),
+                        minRadiusTexels, searchRadiusTexels);
+                }
+
+                float invFilterN = 1.0 / float(filterSamples);
+                sincos(rotAngle + 1.04719755, dir.y, dir.x);
+                float visSum = 0.0;
+                for (uint i = 0u; i < filterSamples; ++i) {
+                    float r = sqrt((float(i) + 0.5) * invFilterN);
+                    float2 disk = dir * r;
+                    dir = float2(fma(dir.x, kCosG, -dir.y * kSinG), fma(dir.x, kSinG, dir.y * kCosG));
+                    uint2 tapTexel = uint2(floor(clamp(fma(disk, float2(penumbraTexels), centerTexelF), 0.0, maxCoordF)));
+                    float storedDepth = vsmAtlasLoadPage(atlas, pageOrigin, atlasLayer, vsmPageLocalTexel(tapTexel, push.pageSize));
+                    float compareZ = fma(texelSlope.x, float(tapTexel.x) - centerTexelF.x,
+                        fma(texelSlope.y, float(tapTexel.y) - centerTexelF.y, centerCompareBase));
+                    visSum += (storedDepth == 0.0 || compareZ >= storedDepth) ? 1.0 : 0.0;
+                }
+                filterCounts.x += filterSamples;
+                vsmWorkAdd(push, kVSMWorkProjectionAtlasLoads, filterSamples);
+                return visSum * invFilterN;
+            }
+            // Path B: Disk straddles a 2x1 or 2x2 page boundary (~8-10% of pixels).
+            // Pack the 4 resolved pages into 4 uints (4 VGPRs) to keep occupancy high.
+            else if (maxPage.x - minPage.x <= 1u && maxPage.y - minPage.y <= 1u) {
+                StructuredBuffer<uint4> pages = resolveUniform(ResourceHandle<StructuredBuffer<uint4>>(push.pages));
+                uint packedPages[4] = { 0u, 0u, 0u, 0u };
+                bool allMapped = true;
+                [unroll]
+                for (uint gy = 0u; gy <= 1u; ++gy) {
+                    uint py = gy == 0u ? minPage.y : maxPage.y;
+                    if (gy == 1u && maxPage.y == minPage.y) {
+                        packedPages[2] = packedPages[0];
+                        packedPages[3] = packedPages[1];
+                        break;
+                    }
+                    [unroll]
+                    for (uint gx = 0u; gx <= 1u; ++gx) {
+                        uint px = gx == 0u ? minPage.x : maxPage.x;
+                        if (gx == 1u && maxPage.x == minPage.x) {
+                            packedPages[gy * 2u + 1u] = packedPages[gy * 2u];
+                            break;
+                        }
+                        uint phys = receiverPhysicalPage;
+                        if (px != ownPage.x || py != ownPage.y) {
+                            uint pageIdx = samplePageBase + py * sampleAxis + px;
+                            vsmWorkAdd(push, kVSMWorkProjectionPageTableLoads, 1u);
+                            uint4 entry = pages[pageIdx];
+                            if (entry.x == 0xffffffffu || (entry.y & 2u) == 0u || (entry.w & 1u) == 0u) {
+                                allMapped = false;
+                            } else {
+                                phys = entry.x;
+                            }
+                        }
+                        packedPages[gy * 2u + gx] = allMapped ?
+                            vsmPackAtlasPage(vsmPhysicalPageCoord(phys, push.physicalPagesX), push) : 0u;
+                    }
+                }
+                if (allMapped) {
+                    VSMAtlas atlas = resolveUniform(ResourceHandle<VSMAtlas>(push.atlas));
+                    float2 dir;
+                    sincos(rotAngle, dir.y, dir.x);
+                    uint blockerCount = 0u;
+                    float blockerDepthSum = 0.0;
+                    bool nearHit = false;
+
+                    for (uint i = 0u; i < blockerSamples; ++i) {
+                        float r = sqrt((float(i) + 0.5) * invBlockerN);
+                        float2 disk = dir * r;
+                        dir = float2(fma(dir.x, kCosG, -dir.y * kSinG), fma(dir.x, kSinG, dir.y * kCosG));
+                        uint2 tapTexel = uint2(floor(clamp(fma(disk, float2(searchRadiusTexels), centerTexelF), 0.0, maxCoordF)));
+#if VSM_PROJECTION_PAGE_SHIFT >= 0
+                        uint2 tp = tapTexel >> VSM_PROJECTION_PAGE_SHIFT;
+#else
+                        uint2 tp = tapTexel / push.pageSize;
+#endif
+                        uint gIdx = (tp.y != minPage.y ? 2u : 0u) + (tp.x != minPage.x ? 1u : 0u);
+                        float storedDepth = vsmLoadPackedAtlasPage(atlas, packedPages[gIdx], vsmPageLocalTexel(tapTexel, push.pageSize), push);
+                        float compareZ = fma(texelSlope.x, float(tapTexel.x) - centerTexelF.x,
+                            fma(texelSlope.y, float(tapTexel.y) - centerTexelF.y, centerCompareBase));
+                        if (storedDepth > 0.0 && storedDepth > compareZ) {
+                            nearHit = true;
+                            if (storedDepth > fma(coneScaleZ, r, compareZ)) {
+                                blockerDepthSum += storedDepth - compareZ;
+                                ++blockerCount;
+                            }
+                        }
+                    }
+                    filterCounts.x += blockerSamples;
+                    vsmWorkAdd(push, kVSMWorkProjectionAtlasLoads, blockerSamples);
+
+                    if (WaveActiveAllTrue(blockerCount == 0u && !nearHit)) {
+                        return 1.0;
+                    }
+                    if (WaveActiveAllTrue(blockerCount == blockerSamples)) {
+                        return 0.0;
+                    }
+
+                    float penumbraTexels = minRadiusTexels;
+                    if (blockerCount > 0u) {
+                        float blockerDistWorld = (blockerDepthSum / float(blockerCount)) / max(rowZLen, 1e-12);
+                        float rawPenumbraTexels = (blockerDistWorld * tanSun) / max(texelSizeS, 1e-6);
+                        penumbraTexels = clamp(vsmTaperPCSSRadius(rawPenumbraTexels, effectiveMaxRadiusTexels),
+                            minRadiusTexels, searchRadiusTexels);
+                    }
+
+                    float invFilterN = 1.0 / float(filterSamples);
+                    sincos(rotAngle + 1.04719755, dir.y, dir.x);
+                    float visSum = 0.0;
+                    for (uint i = 0u; i < filterSamples; ++i) {
+                        float r = sqrt((float(i) + 0.5) * invFilterN);
+                        float2 disk = dir * r;
+                        dir = float2(fma(dir.x, kCosG, -dir.y * kSinG), fma(dir.x, kSinG, dir.y * kCosG));
+                        uint2 tapTexel = uint2(floor(clamp(fma(disk, float2(penumbraTexels), centerTexelF), 0.0, maxCoordF)));
+#if VSM_PROJECTION_PAGE_SHIFT >= 0
+                        uint2 tp = tapTexel >> VSM_PROJECTION_PAGE_SHIFT;
+#else
+                        uint2 tp = tapTexel / push.pageSize;
+#endif
+                        uint gIdx = (tp.y != minPage.y ? 2u : 0u) + (tp.x != minPage.x ? 1u : 0u);
+                        float storedDepth = vsmLoadPackedAtlasPage(atlas, packedPages[gIdx], vsmPageLocalTexel(tapTexel, push.pageSize), push);
+                        float compareZ = fma(texelSlope.x, float(tapTexel.x) - centerTexelF.x,
+                            fma(texelSlope.y, float(tapTexel.y) - centerTexelF.y, centerCompareBase));
+                        visSum += (storedDepth == 0.0 || compareZ >= storedDepth) ? 1.0 : 0.0;
+                    }
+                    filterCounts.x += filterSamples;
+                    vsmWorkAdd(push, kVSMWorkProjectionAtlasLoads, filterSamples);
+                    return visSum * invFilterN;
+                }
+            }
+        }
+    }
+
+    // Path C: Out-of-line fallback for unmapped neighbor pages or clipmap boundaries.
+    return vsmFilterDirectionalPCSSSlow(position, normal, toLight, right, up, ndotl, rowZLen, biasZ, normalBiasTexels,
+        normalSlope, texelSizeS, tanSun, searchRadiusTexels, effectiveMaxRadiusTexels, minRadiusTexels,
+        blockerConeBias, blockerSamples, filterSamples, rotAngle, receiverLevel, allowClipmaps, push, filterCounts);
 }
 #endif
 
@@ -290,13 +701,25 @@ float vsmFilterVisibilityDirectional(float3 position, float3 normal, float3 toLi
     StructuredBuffer<ShadowProjection> projections, ShadowPush push, inout uint3 filterCounts, bool useGroupCache = false,
     uint selectedLevel = 0xffffffffu, bool ownFirstLevelMapping = false)
 {
-    ShadowProjection receiverProj = vsmGetCachedProjection(projections, receiverLevel, useGroupCache);
 #if VSM_PROJECTION_FILTER_MODE == 1 || VSM_ONE_PASS_DIR_FILTER_MODE == 1
+    ShadowProjection receiverProj = vsmGetCachedProjection(projections, receiverLevel, useGroupCache);
     return vsmFilterDirectionalPCF(position, normal, toLight, ndotl, receiverLevel,
         allowClipmaps, seedReceiverPage, centerProjected, receiverVirtualTexel, receiverPhysicalPage,
         projections, receiverProj, push, filterCounts, useGroupCache, selectedLevel, ownFirstLevelMapping);
+#elif VSM_PROJECTION_FILTER_MODE == 3 || VSM_ONE_PASS_DIR_FILTER_MODE == 3
+    return vsmFilterDirectionalPCSS(position, normal, toLight, ndotl, receiverLevel, pixel,
+        allowClipmaps, seedReceiverPage, centerProjected, receiverVirtualTexel, receiverPhysicalPage,
+        projections, push, filterCounts, useGroupCache, selectedLevel, ownFirstLevelMapping);
 #else
-#if VSM_PROJECTION_FILTER_MODE != 2 && VSM_ONE_PASS_DIR_FILTER_MODE != 2
+#if (VSM_PROJECTION_FILTER_MODE == 3 || VSM_PROJECTION_FILTER_MODE < 0) && (VSM_ONE_PASS_DIR_FILTER_MODE == 3 || VSM_ONE_PASS_DIR_FILTER_MODE == -1)
+    if (push.filterMode == 3u) {
+        return vsmFilterDirectionalPCSS(position, normal, toLight, ndotl, receiverLevel, pixel,
+            allowClipmaps, seedReceiverPage, centerProjected, receiverVirtualTexel, receiverPhysicalPage,
+            projections, push, filterCounts, useGroupCache, selectedLevel, ownFirstLevelMapping);
+    }
+#endif
+    ShadowProjection receiverProj = vsmGetCachedProjection(projections, receiverLevel, useGroupCache);
+#if (VSM_PROJECTION_FILTER_MODE != 2 && VSM_PROJECTION_FILTER_MODE != 3) && (VSM_ONE_PASS_DIR_FILTER_MODE != 2 && VSM_ONE_PASS_DIR_FILTER_MODE != 3)
     if (push.filterMode == 1u) {
         return vsmFilterDirectionalPCF(position, normal, toLight, ndotl, receiverLevel,
             allowClipmaps, seedReceiverPage, centerProjected, receiverVirtualTexel, receiverPhysicalPage,
@@ -317,13 +740,20 @@ float vsmFilterVisibilityDirectional(float3 position, float3 normal, float3 toLi
     float3 right = normalize(cross(abs(toLight.y) < 0.95 ? float3(0, 1, 0) : float3(1, 0, 0), toLight));
     float3 up = cross(toLight, right);
     float tanAngularRadius = tan(push.angularRadius);
+    float rowZLen = dot(projRowZ, toLight);
     float biasZ = proj0.metric.z;
+    float normalBiasTexels = vsmNormalBiasTexels(push);
+    if (normalBiasTexels > 0.0) {
+        float2 smrtNormalXY = float2(dot(normal, right), dot(normal, up));
+        position += (right * smrtNormalXY.x + up * smrtNormalXY.y) * (normalBiasTexels * receiverProj.metric.y);
+        biasZ += vsmDirectionalNormalBiasDepthZ(ndotl, normalBiasTexels, receiverProj.metric.y, rowZLen);
+    }
     float receiverRes = float(push.virtualPagesPerAxis * push.pageSize);
     float halfRes = 0.5 * receiverRes;
     float receiverInvResolution = 2.0 / receiverRes;
     float receiverMarginMax = 1.0 - (1.0 / receiverRes);
     float coarseInvResolution = 2.0 / float(push.pageSize);
-    float invDenom = abs(ndotl) > 1e-5 ? dot(projRowZ, toLight) / ndotl : 0.0;
+    float invDenom = abs(ndotl) > 1e-5 ? rowZLen / ndotl : 0.0;
     float2 normalSlope = float2(dot(normal, proj0.rowX.xyz * proj0.metric.x),
         dot(normal, proj0.rowY.xyz * proj0.metric.x)) * invDenom;
     StructuredBuffer<uint4> pages = resolveUniform(ResourceHandle<StructuredBuffer<uint4>>(push.pages));
@@ -560,7 +990,8 @@ float vsmFilterLocalSpotPCF(float3 position, float3 normal, uint receiverLevel,
     float planeD0 = dot(normal, position - origin);
 
     float axial0 = dot(proj0.rowW, float4(position, 1.0));
-    float scale = push.pcfRadius * (2.0 * max(axial0, nearPlane) * tangent / float(receiverRes));
+    float localPcfRadius = push.filterMode == 3u ? min(push.pcfRadius, 2.0) : push.pcfRadius;
+    float scale = localPcfRadius * (2.0 * max(axial0, nearPlane) * tangent / float(receiverRes));
     float3 toLight = normalize(origin - position);
     float denomL = dot(normal, toLight);
     float3 stepX = projRight * scale;
@@ -802,21 +1233,25 @@ float vsmFilterVisibility(float3 position, float3 normal, uint receiverLevel, ui
 {
     ShadowProjection receiverProj = vsmGetCachedProjection(projections, receiverLevel, useGroupCache);
 #if VSM_PROJECTION_FILTER_MODE != 2 && !(VSM_ONE_PASS_PROJECTION && VSM_ONE_PASS_LOCAL_FILTER_MODE == 2)
-    if (VSM_PROJECTION_FILTER_MODE == 1 || (VSM_ONE_PASS_PROJECTION && VSM_ONE_PASS_LOCAL_FILTER_MODE == 1) || push.filterMode == 1u) {
+    if (VSM_PROJECTION_FILTER_MODE == 1 || VSM_PROJECTION_FILTER_MODE == 3 ||
+        (VSM_ONE_PASS_PROJECTION && VSM_ONE_PASS_LOCAL_FILTER_MODE == 1) ||
+        push.filterMode == 1u || push.filterMode == 3u) {
+        ShadowPush localPush = push;
+        if (push.filterMode == 3u) { localPush.pcfRadius = min(push.pcfRadius, 2.0); }
         float sum = 0.0;
         for (int y = -1; y <= 1; ++y) {
             for (int x = -1; x <= 1; ++x) {
-                float3 tap = vsmPCFPosition(position, normal, receiverProj, push, int2(x, y));
-                ShadowLookup sample = vsmFilterLookup(tap, push, receiverLevel, filterCounts);
+                float3 tap = vsmPCFPosition(position, normal, receiverProj, localPush, int2(x, y));
+                ShadowLookup sample = vsmFilterLookup(tap, localPush, receiverLevel, filterCounts);
                 float compare = sample.valid ? vsmComparisonDepth(tap, normal, sample.projected,
-                    sample.virtualTexel, vsmLookupProjection(sample), push.pageSize) : 1.0;
+                    sample.virtualTexel, vsmLookupProjection(sample), localPush.pageSize) : 1.0;
                 sum += !sample.valid || sample.storedDepth == 0.0 || compare >= sample.storedDepth ? 1.0 : 0.0;
             }
         }
         return sum / 9.0;
     }
 #endif
-#if VSM_PROJECTION_FILTER_MODE == 1 || (VSM_ONE_PASS_PROJECTION && VSM_ONE_PASS_LOCAL_FILTER_MODE == 1)
+#if VSM_PROJECTION_FILTER_MODE == 1 || VSM_PROJECTION_FILTER_MODE == 3 || (VSM_ONE_PASS_PROJECTION && VSM_ONE_PASS_LOCAL_FILTER_MODE == 1)
     return 1.0;
 #else
     float visibility = 0.0;

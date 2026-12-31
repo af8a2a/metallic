@@ -239,8 +239,16 @@ public:
             runtimeIntSetting("directionalMovingResolutionLodBias", "Moving Directional LOD Bias (Levels)", 0, 0, 11),
             runtimeFloatSetting("rasterTimeBudgetMs", "GPU Shadow Raster Budget in ms (0 Off)", 0, 0, 100),
             runtimeFloatSetting("shadowBias", "Shadow Bias (m)", 0.002f, 0, 1),
-            runtimeEnumSetting("filter", "Shadow Filter", "hard", {{"Hard", "hard"}, {"PCF", "pcf"}, {"SMRT", "smrt"}}),
+            runtimeFloatSetting("normalBias", "Directional Normal Bias (texels)", 0.0f, 0, 8),
+            runtimeFloatSetting("contactShadowLength", "Screen Contact Shadow Length", 0.0f, 0, 1),
+            runtimeEnumSetting("filter", "Shadow Filter", "hard", {{"Hard", "hard"}, {"PCF", "pcf"}, {"PCSS", "pcss"}, {"SMRT", "smrt"}}),
             runtimeFloatSetting("pcfRadius", "PCF Radius (texels)", 1, 0, 8),
+            runtimeFloatSetting("pcssMaxRadiusTexels", "PCSS Max Radius (texels)", VirtualShadowMapSettings{}.pcssMaxRadiusTexels, 0, 16),
+            runtimeFloatSetting("pcssMinRadiusTexels", "PCSS Min Radius (texels)", VirtualShadowMapSettings{}.pcssMinRadiusTexels, 0, 8),
+            runtimeFloatSetting("pcssRadiusScale", "PCSS Penumbra Scale", VirtualShadowMapSettings{}.pcssRadiusScale, 0, 16),
+            runtimeFloatSetting("pcssBlockerConeBias", "PCSS Blocker Cone Bias", VirtualShadowMapSettings{}.pcssBlockerConeBias, 0, 4),
+            runtimeIntSetting("pcssBlockerSamples", "PCSS Blocker Samples", int(VirtualShadowMapSettings{}.pcssBlockerSamples), 4, 16),
+            runtimeIntSetting("pcssFilterSamples", "PCSS Filter Samples", int(VirtualShadowMapSettings{}.pcssFilterSamples), 4, 16),
             runtimeIntSetting("smrtRayCount", "SMRT Rays", 8, 1, 32),
             runtimeIntSetting("smrtSamplesPerRay", "SMRT Samples per Ray", 8, 1, 32),
             runtimeFloatSetting("smrtMaxRayLength", "SMRT Soft Search Distance (m)", 10, 0.001f, 10000),
@@ -388,11 +396,20 @@ public:
         settings.firstClipmapExtent = properties.value("firstClipmapExtent", settings.firstClipmapExtent);
         settings.continuousDirectionalBasis = properties.value("continuousDirectionalBasis", settings.continuousDirectionalBasis);
         settings.shadowBias = properties.value("shadowBias", settings.shadowBias);
+        settings.normalBias = properties.value("normalBias", settings.normalBias);
+        settings.contactShadowLength = properties.value("contactShadowLength", settings.contactShadowLength);
         const auto filter = properties.value("filter", std::string("hard"));
-        if (filter != "hard" && filter != "pcf" && filter != "smrt") { return makeError(Error::InvalidArgument); }
+        if (filter != "hard" && filter != "pcf" && filter != "pcss" && filter != "smrt") { return makeError(Error::InvalidArgument); }
         settings.filter = filter == "smrt" ? VirtualShadowMapFilter::SMRT :
+            filter == "pcss" ? VirtualShadowMapFilter::PCSS :
             filter == "pcf" ? VirtualShadowMapFilter::PCF : VirtualShadowMapFilter::Hard;
         settings.pcfRadius = properties.value("pcfRadius", settings.pcfRadius);
+        settings.pcssMaxRadiusTexels = properties.value("pcssMaxRadiusTexels", settings.pcssMaxRadiusTexels);
+        settings.pcssMinRadiusTexels = properties.value("pcssMinRadiusTexels", settings.pcssMinRadiusTexels);
+        settings.pcssRadiusScale = properties.value("pcssRadiusScale", settings.pcssRadiusScale);
+        settings.pcssBlockerConeBias = properties.value("pcssBlockerConeBias", settings.pcssBlockerConeBias);
+        settings.pcssBlockerSamples = properties.value("pcssBlockerSamples", settings.pcssBlockerSamples);
+        settings.pcssFilterSamples = properties.value("pcssFilterSamples", settings.pcssFilterSamples);
         settings.smrtRayCount = properties.value("smrtRayCount", settings.smrtRayCount);
         settings.smrtSamplesPerRay = properties.value("smrtSamplesPerRay", settings.smrtSamplesPerRay);
         settings.smrtMaxRayLength = properties.value("smrtMaxRayLength", settings.smrtMaxRayLength);

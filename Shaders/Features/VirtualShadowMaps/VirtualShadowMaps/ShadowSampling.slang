@@ -19,6 +19,50 @@ float vsmSampleRandom(uint2 pixel, uint dimension, uint phase)
     return phase == 0u ? spatial : frac(spatial + float(phase) * ((dimension & 1u) != 0u ? 0.569840291 : 0.754877666));
 }
 
+// Low-ALU Interleaved Gradient Noise for blue-noise spatial dithering (and
+// optional temporal rotation when phase != 0 under TAA/DLSS).
+[ForceInline]
+float vsmInterleavedGradientNoise(uint2 pixel, uint phase)
+{
+    float2 p = float2(pixel);
+    if (phase != 0u) {
+        p += float2(float(phase) * 5.588238, float(phase) * 5.588238);
+    }
+    return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
+}
+
+// UE6-style smooth quadratic penumbra taper: linear near zero, C1-clamped at maxRadius.
+[ForceInline]
+float vsmTaperPCSSRadius(float radius, float maxRadius)
+{
+    float clamped = min(radius, 2.0 * maxRadius);
+    return maxRadius > 0.0 ? clamped * (1.0 - clamped / (4.0 * maxRadius)) : radius;
+}
+
+// Packed quality controls carried in unused upper bits of ShadowPush.projectionFlags
+// (bits 4..15: normalBias in [0, 8] shadow texels; bits 16..31: contactShadowLength in [0, 1]).
+[ForceInline]
+float vsmNormalBiasTexels(ShadowPush push)
+{
+    uint encoded = (push.projectionFlags >> 4u) & 0xfffu;
+    return encoded != 0u ? float(encoded) * (8.0 / 4095.0) : 0.0;
+}
+
+[ForceInline]
+float vsmContactShadowLength(ShadowPush push)
+{
+    uint encoded = push.projectionFlags >> 16u;
+    return encoded != 0u ? float(encoded) * (1.0 / 65535.0) : 0.0;
+}
+
+// Clipmap-texel-scaled directional normal/slope depth bias in clip-Z space.
+[ForceInline]
+float vsmDirectionalNormalBiasDepthZ(float ndotl, float normalBiasTexels, float texelSize, float rowZLen)
+{
+    float sinTheta = sqrt(saturate(1.0 - ndotl * ndotl));
+    return normalBiasTexels * texelSize * (0.5 * max(ndotl, 0.0) + 0.5 * sinTheta + 0.25) * rowZLen;
+}
+
 float2 vsmDiskSample(uint ray, float invRayCount, float2 scramble)
 {
     // Scramble the stratified disk per receiver. A common disk point at one ray

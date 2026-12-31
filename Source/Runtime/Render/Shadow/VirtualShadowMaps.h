@@ -29,7 +29,7 @@ class StreamVoxelVSMRasterizer;
 class StreamPatchVSMRasterizer;
 
 enum class VirtualShadowMapLightType : uint32_t { Directional, Spot, PointFace };
-enum class VirtualShadowMapFilter : uint32_t { Hard, PCF, SMRT };
+enum class VirtualShadowMapFilter : uint32_t { Hard, PCF, SMRT, PCSS };
 
 struct ShadowPush
 {
@@ -129,8 +129,16 @@ struct VirtualShadowMapSettings
     float firstClipmapExtent = 4.0f; // Half-width in world meters, doubles per level.
     bool continuousDirectionalBasis = false;
     float shadowBias = 0.002f; // World meters toward the light.
+    float normalBias = 0.0f; // Clipmap-texel-scaled directional normal/slope bias (shadow texels, 0 disables).
+    float contactShadowLength = 0.0f; // 4-tap screen-space directional contact shadow length (fraction of vertical view height, 0 disables).
     VirtualShadowMapFilter filter = VirtualShadowMapFilter::Hard;
     float pcfRadius = 1.0f; // Radius in selected virtual texels.
+    float pcssMaxRadiusTexels = 6.0f; // Maximum directional PCSS penumbra/search radius in shadow texels.
+    float pcssMinRadiusTexels = 0.75f; // Minimum directional PCSS kernel radius floor in shadow texels.
+    float pcssRadiusScale = 1.0f; // Directional PCSS penumbra softness multiplier on tan(angularRadius).
+    float pcssBlockerConeBias = 0.15f; // UE6-style blocker search cone depth bias per meter of lateral offset.
+    uint32_t pcssBlockerSamples = 6; // Directional PCSS rotated Vogel blocker search taps (4..16).
+    uint32_t pcssFilterSamples = 8; // Directional PCSS rotated Vogel penumbra filter taps (4..16).
     uint32_t smrtRayCount = 8;
     uint32_t smrtSamplesPerRay = 8;
     float smrtMaxRayLength = 10.0f; // Soft search in meters; the first reverse sample retains farther blockers.
@@ -474,7 +482,7 @@ inline std::string formatVirtualShadowMapLODDiagnostics(uint32_t mask)
         append("shadowLODSmartBias=true has no effect while shadowLOD=false");
     }
     if (mask & kShadowLODDiagnosticSmartBiasNonHardFilter) {
-        append("shadowLODSmartBias=true applies only to Hard directional shadows and is inactive for PCF/SMRT");
+        append("shadowLODSmartBias=true applies only to Hard directional shadows and is inactive for PCF/SMRT/PCSS");
     }
     if (mask & kShadowLODDiagnosticSmartBiasLocalLights) {
         append("shadowLODSmartBias=true applies only to directional lights and is inactive on admitted local (spot/point) lights");

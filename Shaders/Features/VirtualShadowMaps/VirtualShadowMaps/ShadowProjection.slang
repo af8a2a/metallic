@@ -58,7 +58,7 @@ bool vsmLoadProjectionReceiverFromTile(uint2 pixel, ShadowPush push, out VSMProj
     VSMReceiverBasis basis = gVsmTileBasis;
     if (any(pixel >= uint2(basis.viewportSize))) { return false; }
     receiver.valid = vsmReceiverFromTile(pixel, basis, receiver.position, receiver.linearDepth);
-#if VSM_PROJECTION_FILTER_MODE == 0 || VSM_PROJECTION_FILTER_MODE == 1 || (VSM_ONE_PASS_PROJECTION && VSM_ONE_PASS_DIR_FILTER_MODE == -3 && (!VSM_ONE_PASS_LOCAL_FILTERED || VSM_ONE_PASS_LOCAL_FILTER_MODE == 1))
+#if VSM_PROJECTION_FILTER_MODE == 0 || VSM_PROJECTION_FILTER_MODE == 1 || VSM_PROJECTION_FILTER_MODE == 3 || (VSM_ONE_PASS_PROJECTION && (VSM_ONE_PASS_DIR_FILTER_MODE == -3 || VSM_ONE_PASS_DIR_FILTER_MODE == 0 || VSM_ONE_PASS_DIR_FILTER_MODE == 1 || VSM_ONE_PASS_DIR_FILTER_MODE == 3) && (!VSM_ONE_PASS_LOCAL_FILTERED || VSM_ONE_PASS_LOCAL_FILTER_MODE == 1))
     receiver.searchLength = 0.0;
 #else
     receiver.searchLength = vsmSearchLength(receiver.position, receiver.linearDepth, basis, push);
@@ -83,6 +83,101 @@ bool vsmSharedPointLayer(ShadowPush push)
 {
     return (push.projectionFlags & kVSMSharedPointLayer) != 0u && push.lightType == 2u;
 }
+
+#if !VSM_ONE_PASS_PROJECTION || VSM_ONE_PASS_DIR_FILTER_MODE != -3
+// Fast 4-tap screen-space directional contact shadow ray (UE6-inspired).
+// Traces toward the sun on lit pixels to close 1-15 cm shadow bias gaps at tree
+// trunks, rocks, and grass roots with tangent-plane self-shadow protection,
+// thickness-based halo rejection, grazing normal fade, and IGN dithering.
+float vsmDirectionalContactShadow(
+    uint2 pixel, float3 position, float linearDepth, float3 normal,
+    float3 toLight, float ndotl, float contactLength, ShadowPush push, Texture2D<float> depth)
+{
+#if VSM_PROJECTION_USES_DEPTH_TILE
+    VSMReceiverBasis basis = gVsmTileBasis;
+#else
+    ViewConstants view = resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(push.view))[0];
+    VSMReceiverBasis basis = vsmMakeReceiverBasis(view);
+#endif
+    float viewHeight = basis.isOrtho ? (basis.orthoHalfHeight * 2.0) : (2.0 * linearDepth * basis.tanHalfFov);
+    float rayLength = contactLength * viewHeight;
+    if (!basis.isOrtho) {
+        // Cap perspective world trace length so distant ridges never march multi-meter coarse steps.
+        rayLength = min(rayLength, 2.5);
+    }
+    if (rayLength <= 1e-4) { return 1.0; }
+
+    // Clip against camera near plane so backlit views looking toward the sun never invert projection.
+    float rayDirZ = dot(toLight, basis.forward);
+    float endZ = linearDepth + rayLength * rayDirZ;
+    float minSafeZ = basis.nearPlane * 1.05;
+    if (endZ < minSafeZ) {
+        rayLength = max(0.0, (linearDepth - minSafeZ) / max(-rayDirZ, 1e-5));
+        if (rayLength <= 1e-4) { return 1.0; }
+        endZ = linearDepth + rayLength * rayDirZ;
+    }
+
+    float2 pxStart = float2(pixel) + 0.5;
+    float3 endDelta = (position + toLight * rayLength) - basis.eye;
+    float endHalfHeight = basis.isOrtho ? basis.orthoHalfHeight : (endZ * basis.tanHalfFov);
+    float rcpAspect = 1.0 / max(dot(basis.right, basis.rightAspect), 1e-5);
+    float2 endNDC = float2(dot(endDelta, basis.right) * rcpAspect, dot(endDelta, basis.up)) / max(endHalfHeight, 1e-5);
+    float2 pxEnd = float2(endNDC.x * 0.5 + 0.5, 0.5 - endNDC.y * 0.5) * float2(basis.viewportSize) - basis.jitter;
+    float2 pxDelta = pxEnd - pxStart;
+
+    if (dot(pxDelta, pxDelta) < 0.25) { return 1.0; }
+
+    float emptyDepth = basis.reversed ? 0.0 : 1.0;
+#if VSM_PROJECTION_USES_DEPTH_TILE
+    float startRawDepth = gVsmTileDepth[vsmDepthTileCenterIndex(pixel)];
+#else
+    float startRawDepth = depth.Load(int3(pixel, 0));
+#endif
+    float rcpStartZ = 1.0 / max(linearDepth, 1e-5);
+    float rcpEndZ = 1.0 / max(endZ, 1e-5);
+
+    float minBias = max(0.002, rayLength * 0.035);
+    float maxThickness = clamp(rayLength * 2.0, 0.12, 1.0);
+
+    float ign = vsmInterleavedGradientNoise(pixel, push.samplePhase);
+    float maxOcclusion = 0.0;
+
+    [unroll]
+    for (uint step = 0u; step < 4u; ++step) {
+        float t = max((float(step) + 0.2 + 0.8 * ign) * 0.25, 0.125);
+        float2 samplePosF = fma(pxDelta, float2(t), pxStart);
+        int2 samplePx = int2(floor(samplePosF));
+        if (any(samplePx < 0) || any(samplePx >= basis.viewportSize)) { break; }
+        if (all(samplePx == int2(pixel))) { continue; }
+
+        float rawDepth = depth.Load(int3(samplePx, 0));
+        if (rawDepth == emptyDepth || rawDepth == startRawDepth) { continue; }
+
+        float sampleZ = vsmLinearDepth(rawDepth, basis);
+        float rayZ = basis.isOrtho ? lerp(linearDepth, endZ, t) : (1.0 / lerp(rcpStartZ, rcpEndZ, t));
+        float depthDiff = rayZ - sampleZ;
+
+        if (depthDiff > minBias && depthDiff < maxThickness) {
+            // Confirm the sampled surface lies strictly above the receiver tangent plane
+            // (clearing FP32 depth/normal quantization and pixel-center snapping on sloped terrain)
+            // to guarantee zero self-shadowing on flat/sloped/convex terrain or bark.
+            float3 sampleWorldPos = vsmReceiverPosition(samplePx, sampleZ, basis);
+            if (dot(normal, sampleWorldPos - position) > max(0.004, minBias)) {
+                float thicknessFade = 1.0 - smoothstep(maxThickness * 0.6, maxThickness, depthDiff);
+                float endFade = 1.0 - smoothstep(0.75, 1.0, t);
+                float edgeDist = float(min(min(samplePx.x, basis.viewportSize.x - 1 - samplePx.x),
+                                           min(samplePx.y, basis.viewportSize.y - 1 - samplePx.y)));
+                float edgeFade = saturate(edgeDist * 0.25);
+                maxOcclusion = max(maxOcclusion, thicknessFade * endFade * edgeFade);
+                if (maxOcclusion >= 0.99) { break; }
+            }
+        }
+    }
+
+    float grazingWeight = smoothstep(0.05, 0.25, ndotl);
+    return 1.0 - maxOcclusion * grazingWeight;
+}
+#endif
 
 // Compile-time specialized receiver projection core shared by single-face
 // vsmProjectMain and one-pass celestial/local jobs. Slang constant-folds
@@ -336,7 +431,11 @@ bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
             (VSM_PROJECTION_FILTER_MODE > 0 || push.filterMode != 0u);
         if (runFilter) {
             ShadowPush trace = push;
-            trace.rayLength = receiver.searchLength;
+#if VSM_PROJECTION_FILTER_MODE != 3 && !(VSM_ONE_PASS_PROJECTION && VSM_ONE_PASS_DIR_FILTER_MODE == 3 && (!VSM_ONE_PASS_LOCAL_FILTERED || VSM_ONE_PASS_LOCAL_FILTER_MODE == 1))
+            if (push.filterMode != 3u) {
+                trace.rayLength = receiver.searchLength;
+            }
+#endif
 #if VSM_DIRECTIONAL_PROJECTION
             visibility = vsmFilterVisibilityDirectional(position, normal, toLight, ndotl,
                 receiverLevel, id.xy, allowClipmaps, ownReceiverMapping,
@@ -352,7 +451,7 @@ bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
             } else
 #endif
 #if VSM_PROJECTION_FILTER_MODE != 2 && VSM_ONE_PASS_LOCAL_FILTER_MODE != 2
-            if (push.lightType == 1u && (VSM_ONE_PASS_LOCAL_FILTER_MODE == 1 || push.filterMode == 1u)) {
+            if (push.lightType == 1u && (VSM_ONE_PASS_LOCAL_FILTER_MODE == 1 || push.filterMode == 1u || push.filterMode == 3u)) {
                 visibility = vsmFilterLocalSpotPCF(position, normal, receiverLevel,
                     allowClipmaps, ownReceiverMapping, virtualTexel, physicalPage,
                     projections, trace, filterCounts, useGroupCache);
@@ -363,7 +462,7 @@ bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
             }
 #else
 #if VSM_PROJECTION_FILTER_MODE != 2
-            if (push.lightType == 1u && (VSM_PROJECTION_FILTER_MODE == 1 || push.filterMode == 1u)) {
+            if (push.lightType == 1u && (VSM_PROJECTION_FILTER_MODE == 1 || VSM_PROJECTION_FILTER_MODE == 3 || push.filterMode == 1u || push.filterMode == 3u)) {
                 visibility = vsmFilterLocalSpotPCF(position, normal, receiverLevel,
                     allowClipmaps, ownReceiverMapping, virtualTexel, physicalPage,
                     projections, trace, filterCounts, useGroupCache);
@@ -371,6 +470,15 @@ bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
 #endif
             {
                 visibility = vsmFilterVisibility(position, normal, receiverLevel, id.xy, projections, trace, filterCounts, useGroupCache);
+            }
+#endif
+#if !VSM_ONE_PASS_PROJECTION || VSM_ONE_PASS_DIR_FILTER_MODE != -3
+            if ((kDirectionalOnly || push.lightType == 0u) && visibility > 0.01 && ndotl > 0.05) {
+                float contactLen = vsmContactShadowLength(push);
+                if (contactLen > 0.0) {
+                    visibility *= vsmDirectionalContactShadow(id.xy, position, linearDepth, normal, toLight, ndotl,
+                        contactLen, push, depth);
+                }
             }
 #endif
             return true;
@@ -385,6 +493,7 @@ bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
         compareDepth = vsmPerspectiveReceiverDepth(position, normal, virtualTexel, projection, push.pageSize);
     } else {
         float3 axisDepth = normalize(projection.rowZ.xyz);
+        float rowZLen = length(projection.rowZ.xyz);
         float denominator = dot(normal, axisDepth);
         float correction = 0.0;
         if (abs(denominator) > 1e-5) {
@@ -392,9 +501,12 @@ bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
                 (2.0 / float(projection.page.y * push.pageSize)) - 1.0;
             float2 offset = (sampleNDC - projected.xy) * projection.metric.x;
             float3 deltaXYWorld = normalize(projection.rowX.xyz) * offset.x + normalize(projection.rowY.xyz) * offset.y;
-            correction = -dot(normal, deltaXYWorld) * length(projection.rowZ.xyz) / denominator;
+            correction = -dot(normal, deltaXYWorld) * rowZLen / denominator;
         }
-        compareDepth = projected.z + correction + projection.metric.z;
+        float normalBiasTexels = vsmNormalBiasTexels(push);
+        float extraNormalBiasZ = normalBiasTexels > 0.0 ?
+            vsmDirectionalNormalBiasDepthZ(denominator, normalBiasTexels, projection.metric.y, rowZLen) : 0.0;
+        compareDepth = projected.z + correction + projection.metric.z + extraNormalBiasZ;
     }
     uint2 physical = vsmPhysicalPageCoord(physicalPage, push.physicalPagesX);
     uint2 texel = vsmAtlasTexel(physical, vsmPageLocalTexel(virtualTexel, push.pageSize), push.pageSize);
@@ -435,6 +547,15 @@ bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
     // The producer's scene-Z/far margin keeps real casters above zero. A receiver
     // plane extrapolated past the scene must not turn empty depth into a blocker.
     visibility = storedDepth == 0.0 || compareDepth >= storedDepth ? 1.0 : 0.0;
+#if !VSM_ONE_PASS_PROJECTION || VSM_ONE_PASS_DIR_FILTER_MODE != -3
+    if ((kDirectionalOnly || (!kLocalHardOnly && push.lightType == 0u)) && visibility > 0.01 && ndotl > 0.05) {
+        float contactLen = vsmContactShadowLength(push);
+        if (contactLen > 0.0) {
+            visibility *= vsmDirectionalContactShadow(id.xy, position, linearDepth, normal, toLight, ndotl,
+                contactLen, push, depth);
+        }
+    }
+#endif
     return true;
 #else
     return true;

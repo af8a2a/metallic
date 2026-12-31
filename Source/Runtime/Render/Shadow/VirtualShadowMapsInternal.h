@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -34,6 +35,39 @@ constexpr uint32_t kVirtualShadowMapLODCompactChangedPerView = 256u;
 inline std::atomic<uint64_t> nextWorldShadowSnapshotToken{1};
 
 uint32_t hybridScratchPageCount(uint32_t physicalPages, uint32_t pageSize);
+uint32_t vsmVoxelSwScratchPageCount(uint32_t physicalPages, uint32_t pageSize);
+
+inline uint32_t packProjectionQualityFlags(float normalBias, float contactShadowLength)
+{
+    const uint32_t nb = normalBias > 0.0f
+        ? std::min(4095u, static_cast<uint32_t>(std::lround(std::clamp(normalBias, 0.0f, 8.0f) * (4095.0f / 8.0f))))
+        : 0u;
+    const uint32_t cs = contactShadowLength > 0.0f
+        ? std::min(65535u, static_cast<uint32_t>(std::lround(std::clamp(contactShadowLength, 0.0f, 1.0f) * 65535.0f)))
+        : 0u;
+    return (nb << 4u) | (cs << 16u);
+}
+
+inline ShadowPush makeMarkShadowPush(const ShadowPush& push)
+{
+    ShadowPush mark = push;
+    const float normalBiasTexels = (mark.lightType == uint32_t(VirtualShadowMapLightType::Directional) &&
+        ((mark.projectionFlags >> 4u) & 0xfffu) != 0u)
+        ? float((mark.projectionFlags >> 4u) & 0xfffu) * (8.0f / 4095.0f)
+        : 0.0f;
+    if (mark.filterMode == uint32_t(VirtualShadowMapFilter::PCSS)) {
+        mark.filterMode = uint32_t(VirtualShadowMapFilter::PCF);
+        if (mark.lightType == uint32_t(VirtualShadowMapLightType::Directional)) {
+            // Directional PCSS scales its max kernel up to 2x across outer clipmap bounds (LevelTexelScale).
+            mark.pcfRadius = std::min(mark.pcfRadius * 2.0f, 32.0f) + normalBiasTexels;
+        } else {
+            mark.pcfRadius = std::min(mark.pcfRadius, 2.0f);
+        }
+    } else if (mark.filterMode == uint32_t(VirtualShadowMapFilter::PCF) && normalBiasTexels > 0.0f) {
+        mark.pcfRadius += normalBiasTexels;
+    }
+    return mark;
+}
 
 constexpr uint32_t kVSMVoxelSwBin1x1Capacity = 524288u;
 constexpr uint32_t kVSMVoxelSwBinMultiCapacity = 524288u;

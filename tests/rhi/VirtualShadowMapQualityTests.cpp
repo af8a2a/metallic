@@ -5118,6 +5118,241 @@ public:
 };
 METALLIC_REGISTER_RHI_TEST(VirtualShadowMapPropagatedMappingMixedEquivalenceTest);
 
+class VirtualShadowMapPCSSContactAnd4KTest final : public RHITest {
+public:
+    VirtualShadowMapPCSSContactAnd4KTest()
+    {
+        type = RHITestType::Rendering;
+        name = "virtual_shadow_map_pcss_contact_4k";
+    }
+    RHITestResult run(RHITestContext& context) override
+    {
+        const auto directory = std::filesystem::absolute(context.outputDirectory) / "VirtualShadowMapPCSSContactAnd4K";
+        Json report{{"passed", false},
+            {"scope", "Directional PCSS contact hardening, 4-tap screen contact shadows, normalBias, and 4K virtualPagesPerAxis=32"},
+            {"frames", Json::array()}};
+        bench::ValidationRecorder validation;
+        const auto save = [&]() {
+            std::ofstream(directory / "VirtualShadowMapPCSSContactAnd4K.json") << report.dump(2) << '\n';
+        };
+        try {
+            std::filesystem::create_directories(directory);
+            registerQualityEvidence();
+            auto createdSharedDevice = acquireQualityPreviewDevice(context, validation);
+            require(createdSharedDevice, "Create shared PCSS/contact/4K VSM device");
+            auto sharedDevice = std::move(*createdSharedDevice);
+
+            // 1. Directional PCSS contact hardening at 4K virtual resolution (virtualPagesPerAxis=32, budget=1536):
+            //    a distant blocker (h=4m) must produce a substantially wider soft penumbra than a near blocker (h=0.25m).
+            //    Use a 45-deg sun so the cast shadow edge on y=0 shifts clear of the blocker's XZ footprint.
+            const auto farFixture = writeFixture(directory / "PCSSFar", false, 4.0, 0.8);
+            const auto nearFixture = writeFixture(directory / "PCSSNear", false, 0.25, 0.8);
+            uint32_t farSoftPixels = 0, nearSoftPixels = 0;
+            for (bool isFar : {true, false}) {
+                const auto& fixture = isFar ? farFixture : nearFixture;
+                const float blockerHeight = isFar ? 4.0f : 0.25f;
+                const float edgeX = 0.8f + blockerHeight;
+                const std::string tag = isFar ? "PCSS-Far4K" : "PCSS-Near4K";
+                validation.phase(tag);
+                scene::SceneDocument scene;
+                require(scene.load(fixture.source), tag + ": load fixture");
+                RenderView view;
+                RenderGraphPreviewRenderer preview;
+                configurePreview(preview, scene, view, context, validation, sharedDevice.get());
+                require(view.setCamera({.eye = {edgeX, 5.0f, 0.0f}, .center = {edgeX, 0.0f, 0.0f}, .up = {0.0f, 0.0f, -1.0f},
+                    .fovDegrees = 52.0f, .nearPlane = 0.1f, .farPlane = 100.0f, .orthoHeight = 1.0f, .orthographic = true}),
+                    tag + ": set overhead edge camera");
+                Source sun{"Directional", {0, 20, 0}, {1.0, -1.0, 0.0}, 0.018};
+                publishSource(scene, preview, sun);
+                evidence = std::make_shared<EvidenceState>();
+                auto graph = makeGraph(fixture, "pcss", false, 32);
+                setProperty(graph, "physicalPageBudget", 1536);
+                setProperty(graph, "firstClipmapExtent", 16.0);
+                setProperty(graph, "shadowBias", 0.012);
+                setProperty(graph, "normalBias", 0.75);
+                setProperty(graph, "contactShadowLength", 0.0);
+                setProperty(graph, "pcssMaxRadiusTexels", 8.0);
+                setProperty(graph, "pcssMinRadiusTexels", 0.75);
+                setProperty(graph, "pcssRadiusScale", 1.0);
+                setProperty(graph, "pcssBlockerConeBias", 0.15);
+                setProperty(graph, "pcssBlockerSamples", 6);
+                setProperty(graph, "pcssFilterSamples", 8);
+
+                const auto initial = compareFrame(preview, graph, directory, tag + "-Initial", report);
+                const auto stable = compareFrame(preview, graph, directory, tag + "-Stable", report);
+                requireReused(stable, tag + " stable");
+                require(initial.shadows == stable.shadows, tag + ": deterministic PCSS changed across stable cached frames");
+
+                const auto vis = visibility(initial, fixture, sun);
+                uint32_t soft = 0, lit = 0, umbra = 0;
+                for (uint32_t y = 0; y < kHeight; ++y) {
+                    for (uint32_t x = 0; x < kWidth; ++x) {
+                        const auto hit = cameraHit(initial.camera, x, y, fixture);
+                        if (!hit.valid || std::abs(hit.position[1]) > 0.01) { continue; }
+                        const double v = vis[size_t(y) * kWidth + x] / 255.0;
+                        if (v > 0.05 && v < 0.95) { ++soft; }
+                        else if (v >= 0.95) { ++lit; }
+                        else { ++umbra; }
+                    }
+                }
+                report[tag] = {{"softPixels", soft}, {"litPixels", lit}, {"umbraPixels", umbra}};
+                require(lit > 500 && umbra > 500, tag + ": missing full lit or umbra regions");
+                (isFar ? farSoftPixels : nearSoftPixels) = soft;
+            }
+            require(farSoftPixels > 200 && farSoftPixels > nearSoftPixels * 2,
+                "PCSS did not soften far-blocker penumbra relative to near contact (" +
+                std::to_string(farSoftPixels) + " vs " + std::to_string(nearSoftPixels) + ")");
+
+            // 2. 4-tap screen-space contact shadows close a deliberate high-bias peter-panning gap
+            //    at the base of a vertical wall/trunk sitting on the ground without darkening open sunlit ground.
+            Fixture postAuthored;
+            addFixtureQuad(postAuthored, {0, 0, 0}, {8, 0, 0}, {0, 0, -8});
+            // Vertical wall/trunk on floor: x in [-0.15, 0.15], y in [0, 1.2], z in [-0.8, 0.8].
+            addFixtureQuad(postAuthored, {0, 0.6, 0.8}, {0.15, 0, 0}, {0, 0.6, 0});
+            addFixtureQuad(postAuthored, {0, 0.6, -0.8}, {-0.15, 0, 0}, {0, 0.6, 0});
+            addFixtureQuad(postAuthored, {0.15, 0.6, 0}, {0, 0, -0.8}, {0, 0.6, 0});
+            addFixtureQuad(postAuthored, {-0.15, 0.6, 0}, {0, 0, 0.8}, {0, 0.6, 0});
+            addFixtureQuad(postAuthored, {0, 1.2, 0}, {0.15, 0, 0}, {0, 0, -0.8});
+            const auto postFixture = writeFixture(directory / "ContactPost", false, 0, 0, &postAuthored);
+            {
+                validation.phase("ContactShadowGapClose");
+                scene::SceneDocument scene;
+                require(scene.load(postFixture.source), "ContactPost: load fixture");
+                RenderView view;
+                RenderGraphPreviewRenderer preview;
+                configurePreview(preview, scene, view, context, validation, sharedDevice.get());
+                require(view.setCamera({.eye = {1.6f, 1.6f, 2.4f}, .center = {0.25f, 0.15f, 0.0f}, .up = {0.0f, 1.0f, 0.0f},
+                    .fovDegrees = 50.0f, .nearPlane = 0.1f, .farPlane = 100.0f}),
+                    "ContactPost: set perspective camera");
+                Source sun{"Directional", {0, 20, 0}, {0.75, -1.0, 0.0}, 0.00465};
+                publishSource(scene, preview, sun);
+                evidence = std::make_shared<EvidenceState>();
+                auto graph = makeGraph(postFixture, "pcss", false, 32);
+                setProperty(graph, "physicalPageBudget", 1536);
+                setProperty(graph, "firstClipmapExtent", 16.0);
+                // Use a deliberate high bias exceeding the 0.30m trunk's sun-side depth (~0.53-0.67m)
+                // to create a peter-panning gap that the 4-tap screen-space contact ray must close.
+                setProperty(graph, "shadowBias", 0.90);
+                setProperty(graph, "normalBias", 0.0);
+                setProperty(graph, "contactShadowLength", 0.0);
+
+                const auto withoutContact = compareFrame(preview, graph, directory, "ContactOff", report);
+                setProperty(graph, "contactShadowLength", 0.10);
+                const auto withContact = compareFrame(preview, graph, directory, "ContactOn", report);
+                const auto withContactStable = compareFrame(preview, graph, directory, "ContactOnStable", report);
+                requireReused(withContactStable, "ContactOn stable");
+                require(withContact.shadows == withContactStable.shadows, "ContactOn: unstable across cached frames");
+
+                const auto visOff = visibility(withoutContact, postFixture, sun);
+                const auto visOn = visibility(withContact, postFixture, sun);
+                double gapOffSum = 0, gapOnSum = 0, openOffSum = 0, openOnSum = 0;
+                uint32_t gapSamples = 0, openSamples = 0;
+                for (uint32_t y = 0; y < kHeight; ++y) {
+                    for (uint32_t x = 0; x < kWidth; ++x) {
+                        const auto hit = cameraHit(withContact.camera, x, y, postFixture);
+                        if (!hit.valid || std::abs(hit.position[1]) > 0.01) { continue; }
+                        const size_t px = size_t(y) * kWidth + x;
+                        if (hit.position[0] >= 0.17 && hit.position[0] <= 0.25 && std::abs(hit.position[2]) <= 0.60) {
+                            gapOffSum += visOff[px] / 255.0;
+                            gapOnSum += visOn[px] / 255.0;
+                            ++gapSamples;
+                        } else if (hit.position[0] >= 1.4 && hit.position[0] <= 2.4 && std::abs(hit.position[2]) <= 0.60) {
+                            openOffSum += visOff[px] / 255.0;
+                            openOnSum += visOn[px] / 255.0;
+                            ++openSamples;
+                        }
+                    }
+                }
+                require(gapSamples >= 30 && openSamples >= 50,
+                    "ContactPost: insufficient floor ROI coverage (gap=" + std::to_string(gapSamples) +
+                    ", open=" + std::to_string(openSamples) + ")");
+                const double gapOff = gapOffSum / gapSamples;
+                const double gapOn = gapOnSum / gapSamples;
+                const double openOff = openOffSum / openSamples;
+                const double openOn = openOnSum / openSamples;
+                report["contactShadow"] = {{"gapSamples", gapSamples}, {"openSamples", openSamples},
+                    {"gapMeanVisOff", gapOff}, {"gapMeanVisOn", gapOn},
+                    {"openMeanVisOff", openOff}, {"openMeanVisOn", openOn}};
+                require(gapOff > 0.70, "ContactPost: expected high-bias peter-panning gap when contactShadowLength=0");
+                require(gapOn < gapOff - 0.35, "ContactPost: contact shadow failed to close high-bias root gap");
+                require(openOff > 0.99 && openOn > 0.99, "ContactPost: contact shadow falsely darkened open sunlit floor");
+            }
+
+            // 3. Distance-scaled normalBias + low shadowBias (0.012m) + contact shadow + 4K VSM on 53-deg incidence sloped terrain.
+            Fixture slopeAuthored;
+            // 22-degree sloped ground (normal ~ (-0.375, 0.927, 0)) with an elevated canopy blocker above it.
+            addFixtureQuad(slopeAuthored, {0, 0, 0}, {7.4, 3.0, 0}, {0, 0, -8});
+            addFixtureQuad(slopeAuthored, {0, 3.0, 0}, {1.0, 0, 0}, {0, 0, 1.0});
+            const auto slopeFixture = writeFixture(directory / "Slope4K", false, 0, 0, &slopeAuthored);
+            {
+                validation.phase("SlopeLowBiasNormalBias4K");
+                scene::SceneDocument scene;
+                require(scene.load(slopeFixture.source), "Slope4K: load fixture");
+                RenderView view;
+                RenderGraphPreviewRenderer preview;
+                configurePreview(preview, scene, view, context, validation, sharedDevice.get());
+                require(view.setCamera({.eye = {0.0f, 5.5f, 7.5f}, .center = {-0.5f, 0.0f, 0.0f}, .up = {0.0f, 1.0f, 0.0f},
+                    .fovDegrees = 52.0f, .nearPlane = 0.1f, .farPlane = 100.0f}),
+                    "Slope4K: set perspective camera");
+                Source sun{"Directional", {0, 20, 0}, {-0.6, -1.0, 0.0}, 0.00465};
+                publishSource(scene, preview, sun);
+                evidence = std::make_shared<EvidenceState>();
+                auto graph = makeGraph(slopeFixture, "pcss", false, 32);
+                setProperty(graph, "physicalPageBudget", 1536);
+                setProperty(graph, "firstClipmapExtent", 16.0);
+                setProperty(graph, "shadowBias", 0.012);
+                setProperty(graph, "normalBias", 1.0);
+                setProperty(graph, "contactShadowLength", 0.025);
+
+                const auto initial = compareFrame(preview, graph, directory, "Slope4K-Initial", report);
+                const auto stable = compareFrame(preview, graph, directory, "Slope4K-Stable", report);
+                requireReused(stable, "Slope4K stable");
+                require(initial.shadows == stable.shadows, "Slope4K: unstable across cached frames");
+
+                const auto vis = visibility(initial, slopeFixture, sun);
+                double sunlitSum = 0, shadowSum = 0;
+                uint32_t sunlitCount = 0, shadowCount = 0;
+                for (uint32_t y = 0; y < kHeight; ++y) {
+                    for (uint32_t x = 0; x < kWidth; ++x) {
+                        const auto hit = cameraHit(initial.camera, x, y, slopeFixture);
+                        if (!hit.valid || hit.position[1] > 2.5) { continue; }
+                        const double v = vis[size_t(y) * kWidth + x] / 255.0;
+                        if (hit.position[0] >= 1.0 && hit.position[0] <= 3.5 && std::abs(hit.position[2]) <= 1.8) {
+                            sunlitSum += v; ++sunlitCount;
+                        } else if (hit.position[0] >= -3.1 && hit.position[0] <= -1.6 && std::abs(hit.position[2]) <= 0.6) {
+                            shadowSum += v; ++shadowCount;
+                        }
+                    }
+                }
+                require(sunlitCount >= 50 && shadowCount >= 20,
+                    "Slope4K: insufficient sunlit/shadowed slope coverage (sunlit=" + std::to_string(sunlitCount) +
+                    ", shadow=" + std::to_string(shadowCount) + ")");
+                const double sunlitMean = sunlitSum / sunlitCount;
+                const double shadowMean = shadowSum / shadowCount;
+                report["slope4K"] = {{"sunlitCount", sunlitCount}, {"shadowCount", shadowCount},
+                    {"sunlitMeanVis", sunlitMean}, {"shadowMeanVis", shadowMean}};
+                require(sunlitMean > 0.98, "Slope4K: self-shadowing acne on sunlit sloped terrain at low shadowBias");
+                require(shadowMean < 0.10, "Slope4K: missing blocker shadow on sloped terrain");
+            }
+
+            evidence.reset();
+            report["validation"] = validation.snapshot();
+            require(!validation.failed(), "PCSS/contact/4K VSM Vulkan validation error");
+            report["passed"] = true;
+            save();
+            return RHITestResult::pass(
+                "Directional PCSS contact hardening, 4-tap screen contact shadows, normalBias, and 4K virtualPagesPerAxis=32 verified");
+        } catch (const std::exception& error) {
+            evidence.reset();
+            report["error"] = error.what();
+            report["validation"] = validation.snapshot();
+            save();
+            return RHITestResult::fail(error.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(VirtualShadowMapPCSSContactAnd4KTest);
+
 METALLIC_REGISTER_RHI_TEST(VirtualShadowMapQualityTest);
 
 } // namespace vsm_quality_tests

@@ -406,7 +406,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
     total.work("materials", materials.size());
     if (!validProjectionSettings(settings) || settings.physicalPageCount == 0 || settings.physicalPageCount > (sharedPhysicalPool ? 262144u : 4096u) ||
         settings.maxWorkItems == 0 || settings.maxWorkItems > 4 * 1024 * 1024 ||
-        uint32_t(settings.filter) > uint32_t(VirtualShadowMapFilter::SMRT) ||
+        uint32_t(settings.filter) > uint32_t(VirtualShadowMapFilter::PCSS) ||
         !std::isfinite(settings.pcfRadius) || settings.pcfRadius < 0 || settings.pcfRadius > 8 ||
         settings.smrtRayCount == 0 || settings.smrtRayCount > 32 ||
         settings.smrtSamplesPerRay == 0 || settings.smrtSamplesPerRay > 64 ||
@@ -560,7 +560,8 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
     }
     state->externalOutput = output != nullptr;
     push.projectionFlags = (output && output->sharedPointLayer ? kVSMSharedPointLayer : 0u) |
-        (settings.collectProjectionStatistics ? 0u : kVSMProjectionSkipStatistics);
+        (settings.collectProjectionStatistics ? 0u : kVSMProjectionSkipStatistics) |
+        (directional ? packProjectionQualityFlags(settings.normalBias, settings.contactShadowLength) : 0u);
     push.triangleCount = casters.triangleCapacity;
     push.clipmapCount = settings.clipmapCount;
     push.virtualPagesPerAxis = settings.virtualPagesPerAxis;
@@ -588,15 +589,28 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         push.filterMode = uint32_t(VirtualShadowMapFilter::Hard);
     }
     push.pointFaces = UINT32_MAX;
-    push.pcfRadius = settings.pcfRadius;
-    push.rayLength = settings.smrtMaxRayLength;
-    push.rayLengthScale = settings.smrtRayLengthScale;
-    push.maxRayAngle = settings.smrtMaxRayAngle;
-    push.samplePhase = settings.smrtTemporalSampling && push.filterMode == 2u ? (view.frame[0] & 63u) + 1u : 0u;
+    if (settings.filter == VirtualShadowMapFilter::PCSS) {
+        push.pcfRadius = settings.pcssMaxRadiusTexels;
+        push.rayLength = settings.pcssRadiusScale;
+        push.rayLengthScale = settings.pcssBlockerConeBias;
+        push.maxRayAngle = settings.pcssMinRadiusTexels;
+        push.rayCount = settings.pcssBlockerSamples;
+        push.samplesPerRay = settings.pcssFilterSamples;
+    } else {
+        push.pcfRadius = settings.pcfRadius;
+        push.rayLength = settings.smrtMaxRayLength;
+        push.rayLengthScale = settings.smrtRayLengthScale;
+        push.maxRayAngle = settings.smrtMaxRayAngle;
+        push.rayCount = settings.smrtRayCount;
+        push.samplesPerRay = settings.smrtSamplesPerRay;
+    }
+    const bool temporalDither = (settings.smrtTemporalSampling && push.filterMode == 2u) ||
+        (directional && view.frame[2] != 0u &&
+         (push.filterMode == uint32_t(VirtualShadowMapFilter::PCSS) ||
+          (push.filterMode != 2u && settings.contactShadowLength > 0.0f)));
+    push.samplePhase = temporalDither ? (view.frame[0] & 63u) + 1u : 0u;
     push.sourceRadius = light.sourceRadius;
     push.angularRadius = light.angularRadius;
-    push.rayCount = settings.smrtRayCount;
-    push.samplesPerRay = settings.smrtSamplesPerRay;
     // A nonnegative float needs 31 bits. The low bit retains the footprint flag,
     // preserving the original push word for zero bias.
     push.receiverLOD = (std::bit_cast<uint32_t>(settings.resolutionLodBias) << 1u) | uint32_t(settings.receiverFootprint);
@@ -2144,7 +2158,11 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
         gpu.next("VSM mark");
         auto markGpu = gpuProfiler ? gpuProfiler->profileScope(commands, "VSM mark dispatch") : RenderGraphExecutionContext::ProfileScope{};
         if (!singlePage) {
-            if (auto r = dispatch(1, (width + 7) / 8, (height + 7) / 8); !r) { return std::unexpected(r.error()); }
+            const ShadowPush markPush = makeMarkShadowPush(push);
+            if (auto r = commands.bindExecution(state->programs->compute[1]->execution(), &markPush, sizeof(markPush)); !r) {
+                return std::unexpected(r.error());
+            }
+            if (auto r = commands.dispatch((width + 7) / 8, (height + 7) / 8); !r) { return std::unexpected(r.error()); }
         }
         markGpu.next("VSM mark publish");
         if (receiverMask) {
@@ -2194,7 +2212,7 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
     std::shared_ptr<StreamVoxelVSMRasterizer> voxelRasterizer;
     if (enabled && voxelCasters.valid()) {
         const uint32_t swScratchCapacity = std::min(kVSMVoxelSwMaxPhysicalPages,
-            hybridScratchPageCount(push.physicalPageCount, push.pageSize));
+            vsmVoxelSwScratchPageCount(push.physicalPageCount, push.pageSize));
         const bool canUseVoxelSwRaster = caps.computeSubgroupBallotArithmetic &&
             caps.computeSubgroupShuffle &&
             caps.subgroupSize == 32u &&
