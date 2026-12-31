@@ -38,11 +38,13 @@ static const TemporalAAUInt kTemporalAAFlagHasAlphaMask = 1u << 4u;
 struct TemporalAAParams {
     TemporalAASampledColor inputColor;
     TemporalAASampledColor historyColor;
+    TemporalAASampledColor historyMeta;
     TemporalAASampledMotion motionVectors;
     TemporalAASampledDepth depth;
     TemporalAASampledDepth alphaBlendMask;
     TemporalAAStorageColor outputColor;
     TemporalAAStorageColor outHistory;
+    TemporalAAStorageColor outHistoryMeta;
     TemporalAASampler linearSampler;
     TemporalAAUInt width;
     TemporalAAUInt height;
@@ -57,24 +59,27 @@ struct TemporalAAParams {
 };
 
 #ifdef __cplusplus
-inline constexpr uint64_t kTemporalAAABI = 0x54454d5041410001ull;
-static_assert(sizeof(TemporalAAParams) == 72 &&
+inline constexpr uint64_t kTemporalAAABI = 0x54454d5041410002ull;
+static_assert(sizeof(TemporalAAParams) == 80 &&
     offsetof(TemporalAAParams, inputColor) == 0 &&
     offsetof(TemporalAAParams, historyColor) == 4 &&
-    offsetof(TemporalAAParams, motionVectors) == 8 &&
-    offsetof(TemporalAAParams, depth) == 12 &&
-    offsetof(TemporalAAParams, alphaBlendMask) == 16 &&
-    offsetof(TemporalAAParams, outputColor) == 20 &&
-    offsetof(TemporalAAParams, outHistory) == 24 &&
-    offsetof(TemporalAAParams, linearSampler) == 28 &&
-    offsetof(TemporalAAParams, width) == 32 &&
-    offsetof(TemporalAAParams, height) == 36 &&
-    offsetof(TemporalAAParams, flags) == 40 &&
-    offsetof(TemporalAAParams, blendAlpha) == 44 &&
-    offsetof(TemporalAAParams, varianceGamma) == 48 &&
-    offsetof(TemporalAAParams, motionRejection) == 52 &&
-    offsetof(TemporalAAParams, prevToCurrExposureScale) == 56 &&
-    offsetof(TemporalAAParams, jitterX) == 60 &&
-    offsetof(TemporalAAParams, jitterY) == 64);
+    offsetof(TemporalAAParams, historyMeta) == 8 &&
+    offsetof(TemporalAAParams, motionVectors) == 12 &&
+    offsetof(TemporalAAParams, depth) == 16 &&
+    offsetof(TemporalAAParams, alphaBlendMask) == 20 &&
+    offsetof(TemporalAAParams, outputColor) == 24 &&
+    offsetof(TemporalAAParams, outHistory) == 28 &&
+    offsetof(TemporalAAParams, outHistoryMeta) == 32 &&
+    offsetof(TemporalAAParams, linearSampler) == 36 &&
+    offsetof(TemporalAAParams, width) == 40 &&
+    offsetof(TemporalAAParams, height) == 44 &&
+    offsetof(TemporalAAParams, flags) == 48 &&
+    offsetof(TemporalAAParams, blendAlpha) == 52 &&
+    offsetof(TemporalAAParams, varianceGamma) == 56 &&
+    offsetof(TemporalAAParams, motionRejection) == 60 &&
+    offsetof(TemporalAAParams, prevToCurrExposureScale) == 64 &&
+    offsetof(TemporalAAParams, jitterX) == 68 &&
+    offsetof(TemporalAAParams, jitterY) == 72 &&
+    offsetof(TemporalAAParams, padding0) == 76);
 #endif
 } // namespace metallic::render (C++) / Metallic (Slang)

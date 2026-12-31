@@ -598,9 +598,260 @@ public:
     }
 };
 
+class TemporalAAFoliageAntiFlickerTest final : public RHITest {
+public:
+    TemporalAAFoliageAntiFlickerTest()
+    {
+        type = RHITestType::Rendering;
+        name = "temporal_aa_subpixel_foliage_anti_flicker_convergence";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        if (!context.device.capabilities().bindlessDescriptorHeap) {
+            return RHITestResult::skip("Requires bindlessDescriptorHeap");
+        }
+        registerTemporalAATestPass();
+
+        RenderGraph graph;
+        graph.setName("TemporalAAFoliageAntiFlickerGraph");
+        graph.addNode("TemporalAASyntheticProducerPass", "Producer");
+        if (graph.addNode("TemporalAAPass", "TAA", {
+                {"enabled", true},
+                {"preExposedHdr", true},
+                {"blendAlpha", 0.12},
+                {"varianceGamma", 1.25},
+                {"motionRejection", 0.65},
+                {"resetSerial", 0},
+            }) == nullptr) {
+            return RHITestResult::fail("Failed to add TemporalAAPass node");
+        }
+        graph.addEdge("Producer.color", "TAA.inputColor");
+        graph.addEdge("Producer.motionVectors", "TAA.motionVectors");
+        graph.addEdge("Producer.depth", "TAA.depth");
+        graph.markOutput("TAA.color");
+
+        RenderGraphExecutor executor;
+        std::string log;
+        if (!executor.compile(context.device, graph, kTaaTestWidth, kTaaTestHeight, log)) {
+            return RHITestResult::fail("TemporalAAFoliageAntiFlicker compile failed: " + log);
+        }
+
+        SyntheticFrameData frame;
+        struct FrameGuard { ~FrameGuard() { gActiveSyntheticFrame = nullptr; } } guard;
+        gActiveSyntheticFrame = &frame;
+        const RenderGraphSubmitDesc submit{.graphicsQueue = &context.graphicsQueue};
+        const size_t centerIdx = size_t(16) * kTaaTestWidth + 16;
+
+        // Distant high-frequency foliage silhouette: alternating sub-pixel leaf (dark green,
+        // depth 0.990) vs sky gap (bright sky, depth 0.9995) over 20 frames.
+        const std::array<float, 4> leafColor{0.10f, 0.28f, 0.08f, 1.0f};
+        const std::array<float, 4> skyColor{0.82f, 0.94f, 1.10f, 1.0f};
+        constexpr float leafDepth = 0.990f;
+        constexpr float skyDepth = 0.9995f;
+        auto yccLuma = [](const std::array<float, 4>& c) {
+            return 0.25f * c[0] + 0.50f * c[1] + 0.25f * c[2];
+        };
+
+        std::vector<float> tailLumas;
+        tailLumas.reserve(8);
+        float maxTailDelta = 0.0f;
+        float prevLuma = 0.0f;
+        for (uint32_t f = 0; f < 20; ++f) {
+            fillUniformFrame(frame, skyColor, {0.0f, 0.0f}, skyDepth);
+            for (uint32_t y = 0; y < kTaaTestHeight; ++y) {
+                for (uint32_t x = 0; x < kTaaTestWidth; ++x) {
+                    const bool isLeaf = ((x + y + f) & 1u) == 0u;
+                    setPixel(frame, x, y, isLeaf ? leafColor : skyColor,
+                        {0.0f, 0.0f}, isLeaf ? leafDepth : skyDepth);
+                }
+            }
+            if (!executor.execute(submit) || !executor.waitForSubmittedWork(5'000'000'000ull)) {
+                (void)context.device.waitIdle();
+                return RHITestResult::fail("Foliage flicker frame failed at frame " + std::to_string(f));
+            }
+            auto pixels = readbackRgba16fOutput(context, executor, "TAA.color", kTaaTestWidth, kTaaTestHeight);
+            if (!pixels) { return RHITestResult::fail("Foliage flicker readback failed"); }
+            for (const auto& p : *pixels) {
+                if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) {
+                    return RHITestResult::fail("Foliage anti-flicker produced non-finite output");
+                }
+            }
+            const float luma = yccLuma((*pixels)[centerIdx]);
+            if (f >= 12) {
+                tailLumas.push_back(luma);
+                maxTailDelta = std::max(maxTailDelta, std::abs(luma - prevLuma));
+            }
+            prevLuma = luma;
+        }
+
+        float meanLuma = 0.0f;
+        for (float v : tailLumas) { meanLuma += v; }
+        meanLuma /= float(tailLumas.size());
+        float variance = 0.0f;
+        for (float v : tailLumas) {
+            const float d = v - meanLuma;
+            variance += d * d;
+        }
+        variance /= float(tailLumas.size());
+
+        // Raw peak-to-peak luma swing is ~0.76 (leaf 0.185 vs sky 0.950).
+        // Naive alpha=0.12 EMA oscillates by ~0.097/frame (variance ~0.0023).
+        // Metadata flicker suppression must hold max frame-to-frame delta well below 0.035
+        // and temporal variance well below 0.0004 while converging between leaf and sky.
+        if (maxTailDelta >= 0.035f || variance >= 0.0004f || meanLuma < 0.22f || meanLuma > 0.82f) {
+            return RHITestResult::fail(
+                "Distant foliage anti-flicker failed: meanLuma=" + std::to_string(meanLuma) +
+                ", maxTailDelta=" + std::to_string(maxTailDelta) +
+                ", variance=" + std::to_string(variance));
+        }
+
+        return RHITestResult::pass(
+            "Distant foliage anti-flicker converged cleanly (meanLuma=" + std::to_string(meanLuma) +
+            ", maxTailDelta=" + std::to_string(maxTailDelta) +
+            ", variance=" + std::to_string(variance) + ")");
+    }
+};
+
+class TemporalAADepthDisocclusionAndStaticStabilityTest final : public RHITest {
+public:
+    TemporalAADepthDisocclusionAndStaticStabilityTest()
+    {
+        type = RHITestType::Rendering;
+        name = "temporal_aa_depth_disocclusion_and_static_hdr_stability";
+    }
+
+    RHITestResult run(RHITestContext& context) override
+    {
+        if (!context.device.capabilities().bindlessDescriptorHeap) {
+            return RHITestResult::skip("Requires bindlessDescriptorHeap");
+        }
+        registerTemporalAATestPass();
+
+        RenderGraph graph;
+        graph.setName("TemporalAADisocclusionAndStaticGraph");
+        graph.addNode("TemporalAASyntheticProducerPass", "Producer");
+        const auto* taaNode = graph.addNode("TemporalAAPass", "TAA", {
+            {"enabled", true},
+            {"preExposedHdr", true},
+            {"blendAlpha", 0.09},
+            {"varianceGamma", 1.25},
+            {"motionRejection", 0.65},
+            {"resetSerial", 0},
+        });
+        if (taaNode == nullptr) {
+            return RHITestResult::fail("Failed to add TemporalAAPass node");
+        }
+        const uint32_t taaNodeId = taaNode->id;
+        graph.addEdge("Producer.color", "TAA.inputColor");
+        graph.addEdge("Producer.motionVectors", "TAA.motionVectors");
+        graph.addEdge("Producer.depth", "TAA.depth");
+        graph.markOutput("TAA.color");
+
+        RenderGraphExecutor executor;
+        std::string log;
+        if (!executor.compile(context.device, graph, kTaaTestWidth, kTaaTestHeight, log)) {
+            return RHITestResult::fail("TemporalAADisocclusionAndStatic compile failed: " + log);
+        }
+
+        SyntheticFrameData frame;
+        struct FrameGuard { ~FrameGuard() { gActiveSyntheticFrame = nullptr; } } guard;
+        gActiveSyntheticFrame = &frame;
+        const RenderGraphSubmitDesc submit{.graphicsQueue = &context.graphicsQueue};
+
+        // Part 1: Warm up a bright foreground occluder (depth 0.15) over a high-contrast
+        // textured dark background (depth 0.92) for 10 frames so history age matures, then
+        // remove the occluder with zero motion vector. Depth metadata must immediately
+        // reject the stale bright foreground without ghosting even on textured backgrounds.
+        const auto writeTexturedBackground = [&]() {
+            fillUniformFrame(frame, {0.04f, 0.12f, 0.04f, 1.0f}, {0.0f, 0.0f}, 0.92f);
+            for (uint32_t y = 0; y < kTaaTestHeight; ++y) {
+                for (uint32_t x = 0; x < kTaaTestWidth; ++x) {
+                    const bool brightPatch = ((x + y) & 1u) == 0u;
+                    const std::array<float, 4> c = brightPatch
+                        ? std::array<float, 4>{0.08f, 0.24f, 0.07f, 1.0f}
+                        : std::array<float, 4>{0.02f, 0.06f, 0.02f, 1.0f};
+                    setPixel(frame, x, y, c, {0.0f, 0.0f}, 0.92f);
+                }
+            }
+        };
+        for (uint32_t f = 0; f < 10; ++f) {
+            writeTexturedBackground();
+            for (uint32_t y = 10; y < 22; ++y) {
+                for (uint32_t x = 10; x < 22; ++x) {
+                    setPixel(frame, x, y, {1.60f, 0.10f, 0.10f, 1.0f}, {0.0f, 0.0f}, 0.15f);
+                }
+            }
+            if (!executor.execute(submit) || !executor.waitForSubmittedWork(5'000'000'000ull)) {
+                (void)context.device.waitIdle();
+                return RHITestResult::fail("Disocclusion warmup failed at frame " + std::to_string(f));
+            }
+        }
+        // Frame 10: occluder vacates region (10..21, 10..21), exposing textured dark background.
+        writeTexturedBackground();
+        if (!executor.execute(submit) || !executor.waitForSubmittedWork(5'000'000'000ull)) {
+            (void)context.device.waitIdle();
+            return RHITestResult::fail("Disocclusion reveal frame failed");
+        }
+        auto revealedPixels = readbackRgba16fOutput(context, executor, "TAA.color", kTaaTestWidth, kTaaTestHeight);
+        if (!revealedPixels) { return RHITestResult::fail("Disocclusion readback failed"); }
+        const auto& centerRev = (*revealedPixels)[size_t(16) * kTaaTestWidth + 16];
+        if (!std::isfinite(centerRev[0]) || !std::isfinite(centerRev[1]) || !std::isfinite(centerRev[2]) ||
+            centerRev[0] > 0.25f) {
+            return RHITestResult::fail(
+                "Depth disocclusion failed to reject stale red foreground on textured background: got R=" +
+                std::to_string(centerRev[0]) + ", G=" + std::to_string(centerRev[1]));
+        }
+
+        // Part 2: Reset and run 12 static HDR frames spanning deep shadow (0.001), midtone,
+        // pure zero, and bright solar highlight (48.0). Verify 0 NaN/Inf and stable radiance.
+        if (!graph.setNodeRuntimeProperty(taaNodeId, "resetSerial", 1) || !executor.syncRuntimeProperties(graph)) {
+            return RHITestResult::fail("Failed to reset history before static HDR check");
+        }
+        for (uint32_t f = 0; f < 12; ++f) {
+            fillUniformFrame(frame, {0.35f, 0.45f, 0.25f, 1.0f}, {0.0f, 0.0f}, 0.60f);
+            for (uint32_t y = 4; y < 12; ++y) {
+                for (uint32_t x = 4; x < 12; ++x) {
+                    setPixel(frame, x, y, {48.0f, 40.0f, 32.0f, 1.0f}, {0.0f, 0.0f}, 0.9999f);
+                }
+            }
+            for (uint32_t y = 20; y < 28; ++y) {
+                for (uint32_t x = 20; x < 28; ++x) {
+                    setPixel(frame, x, y, {0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f}, 0.05f);
+                }
+            }
+            if (!executor.execute(submit) || !executor.waitForSubmittedWork(5'000'000'000ull)) {
+                (void)context.device.waitIdle();
+                return RHITestResult::fail("Static HDR stability frame failed at frame " + std::to_string(f));
+            }
+        }
+        auto staticPixels = readbackRgba16fOutput(context, executor, "TAA.color", kTaaTestWidth, kTaaTestHeight);
+        if (!staticPixels) { return RHITestResult::fail("Static HDR readback failed"); }
+        for (const auto& p : *staticPixels) {
+            if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]) ||
+                p[0] < 0.0f || p[1] < 0.0f || p[2] < 0.0f) {
+                return RHITestResult::fail("Static HDR history produced non-finite or negative pixel");
+            }
+        }
+        const auto& midPx = (*staticPixels)[size_t(16) * kTaaTestWidth + 16];
+        const auto& sunPx = (*staticPixels)[size_t(8) * kTaaTestWidth + 8];
+        if (std::abs(midPx[1] - 0.45f) > 0.02f || sunPx[0] < 40.0f || sunPx[0] > 56.0f) {
+            return RHITestResult::fail("Static HDR radiance drifted: midG=" +
+                std::to_string(midPx[1]) + ", sunR=" + std::to_string(sunPx[0]));
+        }
+
+        return RHITestResult::pass(
+            "Depth disocclusion snapped cleanly on textured background (revR=" + std::to_string(centerRev[0]) +
+            ") and 12 static HDR frames produced 0 NaN/Inf (midG=" + std::to_string(midPx[1]) +
+            ", sunR=" + std::to_string(sunPx[0]) + ")");
+    }
+};
+
 METALLIC_REGISTER_RHI_TEST(TemporalAAConvergenceMotionResetTest);
 METALLIC_REGISTER_RHI_TEST(TemporalAADisabledZeroCopyTest);
 METALLIC_REGISTER_RHI_TEST(DLSSSRTemporalAAFallbackContractTest);
+METALLIC_REGISTER_RHI_TEST(TemporalAAFoliageAntiFlickerTest);
+METALLIC_REGISTER_RHI_TEST(TemporalAADepthDisocclusionAndStaticStabilityTest);
 
 } // namespace
 } // namespace metallic::tests

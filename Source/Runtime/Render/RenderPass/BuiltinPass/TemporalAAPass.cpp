@@ -137,9 +137,31 @@ Result<> TemporalAAResolver::execute(
         return r;
     }
 
+    // Compact 4-byte/px ping-pong metadata history (<16 MiB at 1080p for 2 slots):
+    //   R = log-disparity depth, G = signed luma gradient, B = flicker energy, A = sample age.
+    const std::string metaHistoryKey = std::string(desc.historyKey) + ".meta";
+    const TextureDesc metaHistoryDesc{
+        .type = TextureType::Texture2D,
+        .usage = TextureUsageBits::Sampled | TextureUsageBits::Storage,
+        .format = Format::RGBA8Unorm,
+        .width = width,
+        .height = height,
+        .depth = 1u,
+        .mipCount = 1u,
+        .layerCount = 1u,
+        .memoryLocation = MemoryLocation::Device,
+    };
+    if (auto r = history_.ensureTexture(metaHistoryKey, metaHistoryDesc,
+            TextureViewDesc{.format = Format::RGBA8Unorm}); !r) {
+        return r;
+    }
+
     const auto currentHistory = history_.texture(desc.historyKey, HistorySlot::Current);
     const auto previousHistory = history_.texture(desc.historyKey, HistorySlot::Previous);
-    if (currentHistory.texture == nullptr || currentHistory.view == nullptr) {
+    const auto currentMeta = history_.texture(metaHistoryKey, HistorySlot::Current);
+    const auto previousMeta = history_.texture(metaHistoryKey, HistorySlot::Previous);
+    if (currentHistory.texture == nullptr || currentHistory.view == nullptr ||
+        currentMeta.texture == nullptr || currentMeta.view == nullptr) {
         return makeError(Error::Failure);
     }
 
@@ -147,7 +169,11 @@ Result<> TemporalAAResolver::execute(
         previousHistory.valid &&
         previousHistory.texture != nullptr &&
         previousHistory.view != nullptr &&
-        previousHistory.writtenFrameIndex + 1u == context.frameIndex();
+        previousHistory.writtenFrameIndex + 1u == context.frameIndex() &&
+        previousMeta.valid &&
+        previousMeta.texture != nullptr &&
+        previousMeta.view != nullptr &&
+        previousMeta.writtenFrameIndex + 1u == context.frameIndex();
 
     const bool hasMotion = desc.motionVectors.valid() && desc.motionVectors.view() != nullptr &&
         desc.motionVectors.desc().width == width && desc.motionVectors.desc().height == height;
@@ -166,6 +192,9 @@ Result<> TemporalAAResolver::execute(
     params.historyColor = historyValid
         ? writer.sampledImageHandle(previousHistory.view)
         : params.inputColor;
+    params.historyMeta = historyValid
+        ? writer.sampledImageHandle(previousMeta.view)
+        : params.inputColor;
     params.motionVectors = hasMotion
         ? writer.sampledImageHandle(desc.motionVectors.view())
         : params.inputColor;
@@ -177,6 +206,7 @@ Result<> TemporalAAResolver::execute(
         : params.inputColor;
     params.outputColor = writer.storageImageHandle(desc.outputColor.view());
     params.outHistory = writer.storageImageHandle(currentHistory.view);
+    params.outHistoryMeta = writer.storageImageHandle(currentMeta.view);
     params.linearSampler = writer.samplerHandle(SamplerDesc{});
     params.width = width;
     params.height = height;
@@ -204,6 +234,7 @@ Result<> TemporalAAResolver::execute(
         {desc.inputColorStageName, Access::TextureSampleRead},
         {desc.outputColorStageName, Access::TextureStorageWrite},
         {"taaCurrentHistory", Access::TextureStorageWrite},
+        {"taaCurrentMeta", Access::TextureStorageWrite},
     };
     if (hasMotion) {
         uses.push_back({desc.motionStageName, Access::TextureSampleRead});
@@ -218,11 +249,16 @@ Result<> TemporalAAResolver::execute(
     std::vector<RenderGraphTextureImport> imports{
         {"taaCurrentHistory", currentHistory.texture, currentHistory.view, currentHistory.state,
          ResourceState::ShaderRead},
+        {"taaCurrentMeta", currentMeta.texture, currentMeta.view, currentMeta.state,
+         ResourceState::ShaderRead},
     };
     if (historyValid) {
         uses.push_back({"taaPreviousHistory", Access::TextureSampleRead});
+        uses.push_back({"taaPreviousMeta", Access::TextureSampleRead});
         imports.push_back({"taaPreviousHistory", previousHistory.texture, previousHistory.view,
             previousHistory.state, ResourceState::ShaderRead});
+        imports.push_back({"taaPreviousMeta", previousMeta.texture, previousMeta.view,
+            previousMeta.state, ResourceState::ShaderRead});
     }
 
     std::vector<RenderGraphStage> stages;
@@ -240,6 +276,10 @@ Result<> TemporalAAResolver::execute(
     }
 
     if (auto result = history_.publishTextureState(commands, desc.historyKey, HistorySlot::Current,
+            ResourceState::ShaderRead, true); !result) {
+        return result;
+    }
+    if (auto result = history_.publishTextureState(commands, metaHistoryKey, HistorySlot::Current,
             ResourceState::ShaderRead, true); !result) {
         return result;
     }

@@ -9,6 +9,35 @@ using Metallic;
 groupshared float3 gTileColor[10][10];
 groupshared float gTileDepth[10][10];
 
+// Compact RGBA8Unorm metadata packing (UE6 TSR-inspired history validity & flicker tracking):
+//   R = log-disparity depth, G = signed compressed-luma gradient (0 -> 127/255 exact),
+//   B = accumulated oscillation ("flicker energy"), A = temporal sample age [0..1] (16f ramp).
+static const float kMetaZeroGrad = 127.0 / 255.0;
+static const float kMetaInvZeroGrad = 255.0 / 127.0;
+static const float kMetaAgeStep = 1.0 / 16.0;
+
+float taaEncodeDepth(float depth)
+{
+    float safeDepth = isfinite(depth) ? clamp(depth, 0.0, 1.0) : 1.0;
+    float disparity = max(1.0 - safeDepth, 0.0);
+    if (disparity <= 1e-6) {
+        return 0.0;
+    }
+    // Maps 1 - d across [1e-6, 1.0] linearly in log2(distance): ~5.6% relative precision
+    // per 8-bit step from near plane out past 50 km without distant depth collapse.
+    return saturate(1.0 + log2(disparity) * (1.0 / 20.0));
+}
+
+float taaEncodeGrad(float grad)
+{
+    return saturate(clamp(grad, -1.0, 1.0) * kMetaZeroGrad + kMetaZeroGrad);
+}
+
+float taaDecodeGrad(float encoded)
+{
+    return clamp(encoded * kMetaInvZeroGrad - 1.0, -1.0, 1.0);
+}
+
 float3 taaSanitizeRgb(float3 c)
 {
     return float3(
@@ -112,9 +141,10 @@ void temporalAAMain(
     uint height = gParams.height;
     bool historyValid = (gParams.flags & kTemporalAAFlagHistoryValid) != 0u;
     bool preExposedHdr = (gParams.flags & kTemporalAAFlagPreExposedHdr) != 0u;
+    bool hasDepth = (gParams.flags & kTemporalAAFlagHasDepth) != 0u;
 
     // Group-uniform fast path for frame 0 / history reset: exact passthrough preserves
-    // full FP32 solar-range radiance and seeds history cleanly.
+    // full FP32 solar-range radiance and seeds color + metadata histories cleanly.
     if (!historyValid) {
         if (tid.x < width && tid.y < height) {
             float4 raw = resolveUniform(gParams.inputColor).Load(int3(int2(tid.xy), 0));
@@ -125,13 +155,17 @@ void temporalAAMain(
             } else {
                 resolveUniform(gParams.outHistory)[tid.xy] = raw;
             }
+            float encD0 = hasDepth
+                ? taaEncodeDepth(resolveUniform(gParams.depth).Load(int3(int2(tid.xy), 0)))
+                : 0.5;
+            resolveUniform(gParams.outHistoryMeta)[tid.xy] =
+                float4(encD0, kMetaZeroGrad, 0.0, kMetaAgeStep);
         }
         return;
     }
 
     int2 maxPx = max(int2(int(width) - 1, int(height) - 1), int2(0, 0));
     int2 tileOrigin = int2(groupId.xy) * 8 - int2(1, 1);
-    bool hasDepth = (gParams.flags & kTemporalAAFlagHasDepth) != 0u;
     Texture2D<float4> inputTex = resolveUniform(gParams.inputColor);
 
     // Cooperatively load the 10x10 neighborhood tile once per 8x8 workgroup into LDS.
@@ -140,7 +174,8 @@ void temporalAAMain(
         uint tx = flatIdx - ty * 10u;
         int2 sp = clamp(tileOrigin + int2(int(tx), int(ty)), int2(0, 0), maxPx);
         gTileColor[ty][tx] = taaSanitizeRgb(inputTex.Load(int3(sp, 0)).rgb);
-        gTileDepth[ty][tx] = hasDepth ? resolveUniform(gParams.depth).Load(int3(sp, 0)) : 1.0;
+        float rawDepth = hasDepth ? resolveUniform(gParams.depth).Load(int3(sp, 0)) : 1.0;
+        gTileDepth[ty][tx] = isfinite(rawDepth) ? clamp(rawDepth, 0.0, 1.0) : 1.0;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -155,10 +190,14 @@ void temporalAAMain(
     float2 invTexSize = 1.0 / max(texSize, float2(1.0));
     float2 uv = (float2(tid.xy) + 0.5) * invTexSize;
 
-    // 1. 3x3 closest-depth velocity dilation (standard depth contract: 0 near, 1 far).
+    // 1. 3x3 closest-depth velocity dilation + depth envelope (standard depth: 0 near, 1 far).
     int2 bestOffset = int2(0, 0);
+    float centerDepth = gTileDepth[ly][lx];
+    float minDepth = centerDepth;
+    float maxDepth = centerDepth;
     if (hasDepth) {
-        float minDepth = 2.0;
+        minDepth = 2.0;
+        maxDepth = -1.0;
         [unroll] for (int dy = -1; dy <= 1; ++dy) {
             [unroll] for (int dx = -1; dx <= 1; ++dx) {
                 float d = gTileDepth[ly + dy][lx + dx];
@@ -166,9 +205,15 @@ void temporalAAMain(
                     minDepth = d;
                     bestOffset = int2(dx, dy);
                 }
+                maxDepth = max(maxDepth, d);
             }
         }
     }
+    float centerEncDepth = hasDepth ? taaEncodeDepth(centerDepth) : 0.5;
+    float nearEncDepth = hasDepth ? taaEncodeDepth(minDepth) : 0.5;
+    float farEncDepth = hasDepth ? taaEncodeDepth(maxDepth) : 0.5;
+    // Thin-geometry silhouette signature from 3x3 log-disparity depth discontinuity.
+    float depthEdge = hasDepth ? smoothstep(0.030, 0.120, nearEncDepth - farEncDepth) : 0.0;
 
     float2 mv = float2(0.0, 0.0);
     if ((gParams.flags & kTemporalAAFlagHasMotion) != 0u) {
@@ -180,9 +225,26 @@ void temporalAAMain(
     }
     float3 currRgb = gTileColor[ly][lx];
     float3 resolvedRgb = currRgb;
+    float4 outMeta = float4(centerEncDepth, kMetaZeroGrad, 0.0, kMetaAgeStep);
     float2 prevUv = uv + mv;
 
     if (prevUv.x >= 0.0 && prevUv.y >= 0.0 && prevUv.x <= 1.0 && prevUv.y <= 1.0) {
+        // Point-load previous metadata at nearest reprojected texel so depth and signed
+        // gradients never blur or cancel across 1px foliage silhouettes.
+        int2 prevPx = clamp(int2(floor(prevUv * texSize)), int2(0, 0), maxPx);
+        float4 prevMeta = resolveUniform(gParams.historyMeta).Load(int3(prevPx, 0));
+        float prevEncDepth = prevMeta.r;
+        float prevGrad = taaDecodeGrad(prevMeta.g);
+        float prevFlicker = prevMeta.b;
+        float prevAge = prevMeta.a;
+
+        // Depth-based disocclusion: reprojected depth outside the current 3x3 depth interval
+        // flags true occlusion/disocclusion immediately, while thin foliage silhouettes whose
+        // 3x3 contains both leaf and background stay non-disoccluded (depthGap <= 0).
+        float depthGap = max(farEncDepth - prevEncDepth, prevEncDepth - nearEncDepth);
+        float depthDisocc = hasDepth ? smoothstep(0.028, 0.065, depthGap) : 0.0;
+        float nonDisoccluded = 1.0 - depthDisocc;
+
         // Fetch history before choosing compression scale so high-contrast sunlit/shadowed
         // foliage pixels keep a stable tone curve when jitter steps across subpixel gaps.
         Texture2D<float4> histTex = resolveUniform(gParams.historyColor);
@@ -198,7 +260,9 @@ void temporalAAMain(
             taaY(gTileColor[ly][lx]) +
             taaY(gTileColor[ly][lx - 1]) + taaY(gTileColor[ly][lx + 1]) +
             taaY(gTileColor[ly - 1][lx]) + taaY(gTileColor[ly + 1][lx]);
-        float compressScale = max(max(localY * 0.2, taaY(histRgb) * 0.35), 0.25);
+        float histLinearY = taaY(histRgb);
+        float currLinearY = taaY(currRgb);
+        float compressScale = max(max(localY * 0.2, histLinearY * 0.35), 0.25);
 
         // 2. 3x3 Y-normalized YCoCg neighborhood moments + cross bounds from LDS.
         float3 m1 = float3(0.0);
@@ -234,53 +298,98 @@ void temporalAAMain(
 
         float3 mean = m1 * (1.0 / 9.0);
         float3 stddev = sqrt(max(m2 * (1.0 / 9.0) - mean * mean, float3(0.0)));
+        float3 histYcc = taaRgbToCompressedYCoCg(histRgb, compressScale);
 
         float pixelSpeed = length(mv * texSize);
         float motionRej = saturate(gParams.motionRejection);
         float speedFactor = saturate(pixelSpeed * 0.20) * motionRej;
+        // Preserve foliage flicker tracking across gentle camera pans (< 0.75 px/frame),
+        // shedding oscillation state smoothly on fast pans so trails never form.
+        float fastPanFactor = saturate((pixelSpeed - 0.75) * 0.25) * motionRej;
 
-        // Preserve full 3x3 diagonal support on stationary foliage; smoothly tighten
-        // toward a rounded cross-box when moving to prevent thin-silhouette ghosting.
-        float roundBlend = 0.5 * speedFactor;
+        // UE6 TSR-inspired temporal gradient sign-flip ("flicker energy") detector:
+        // monotonic transitions / disocclusions keep flicker at 0; persistent alternating
+        // bright/dark subpixel oscillations accumulate flicker energy safely.
+        float validPrevGrad = prevGrad * nonDisoccluded;
+        float validPrevFlicker = prevFlicker * nonDisoccluded;
+        float validPrevAge = prevAge * nonDisoccluded;
+
+        float currGrad = clamp((currYcc.x - histYcc.x) * 2.0, -1.0, 1.0);
+        const float kGradNoiseFloor = 0.025;
+        bool oppositeSign = (currGrad * validPrevGrad) < 0.0;
+        bool significantFlip = oppositeSign &&
+            (abs(currGrad) > kGradNoiseFloor) &&
+            (abs(validPrevGrad) > kGradNoiseFloor);
+        float flipStrength = significantFlip ? min(abs(currGrad), abs(validPrevGrad)) : 0.0;
+
+        float keptPrevGrad = significantFlip ? 0.0 : (validPrevGrad * 0.80 * (1.0 - fastPanFactor));
+        float newGrad = clamp(keptPrevGrad + currGrad, -1.0, 1.0);
+        float flickerDecay = lerp(0.92, 0.25, fastPanFactor);
+        float flickerGain = saturate(flipStrength * 2.5) * 0.45 * (1.0 - fastPanFactor);
+        float newFlicker = saturate(validPrevFlicker * flickerDecay + flickerGain);
+
+        // Keep fresh HDR specular / sun-glint surges responsive when not persistently oscillating.
+        float glintSurge = saturate((currLinearY / max(histLinearY, 0.05) - 2.5) * 0.5) *
+            saturate((currLinearY - 1.0) * 0.5) * (1.0 - smoothstep(0.55, 0.90, validPrevFlicker));
+
+        // Scale-invariant 3x3 relative contrast distinguishes textured/organic foliage
+        // from uniform vacated backgrounds (relContrast == 0 -> exact 100% hard clamp).
+        float relContrast = (maxLinearY - minLinearY) / max(maxLinearY, 1e-4);
+        float highFreqContrast = saturate((relContrast - 0.12) * 3.0);
+        float foliageSupport = saturate(max(highFreqContrast, depthEdge * 0.85)) * nonDisoccluded;
+        float staticDetail = highFreqContrast * (1.0 - speedFactor) * nonDisoccluded;
+
+        // Require matured history age and multi-frame sign reversals (>1 flip) before
+        // widening clamp bounds and applying persistent anti-flicker luma damping.
+        float ageConfidence = smoothstep(0.18, 0.50, validPrevAge);
+        float flickerConfidence = smoothstep(0.46, 0.90, newFlicker) *
+            ageConfidence * nonDisoccluded * (1.0 - fastPanFactor) * (1.0 - glintSurge);
+        float foliageFlicker = flickerConfidence * foliageSupport;
+
+        // Preserve full 3x3 diagonal support on stationary & persistently oscillating foliage;
+        // smoothly tighten toward a rounded cross-box when moving fast or disoccluded.
+        float boxTighten = max(speedFactor * (1.0 - 0.65 * foliageFlicker), depthDisocc);
+        float roundBlend = 0.5 * boxTighten;
         float3 tightMin = lerp(boxMin, 0.5 * (boxMin + crossMin), roundBlend);
         float3 tightMax = lerp(boxMax, 0.5 * (boxMax + crossMax), roundBlend);
 
         float baseGamma = max(gParams.varianceGamma, 0.5);
-        float gamma = lerp(max(baseGamma * 1.8, 2.25), max(0.70, baseGamma * 0.62), speedFactor);
+        float stableGamma = max(baseGamma * 1.8, 2.25) + 0.55 * foliageFlicker;
+        float movingGamma = max(0.70, baseGamma * 0.62);
+        float gamma = lerp(stableGamma, movingGamma, boxTighten);
         float3 clipMin = max(tightMin, mean - gamma * stddev);
         float3 clipMax = min(tightMax, mean + gamma * stddev);
 
-        // Scale-invariant 3x3 relative contrast distinguishes textured/organic foliage
-        // (relContrast > 0.15 even on a 1-frame Halton miss) from uniform vacated
-        // backgrounds behind moving objects (relContrast == 0 -> exact 100% hard clamp).
-        float relContrast = (maxLinearY - minLinearY) / max(maxLinearY, 1e-4);
-        float staticDetail = saturate((relContrast - 0.12) * 3.0) * (1.0 - speedFactor);
         float localRange = max(boxMax.x - boxMin.x, 0.0);
-        float3 staticMargin = float3(0.25, 0.12, 0.12) * (localRange * staticDetail);
-        clipMin -= staticMargin;
-        clipMax += staticMargin;
+        float marginWeight = staticDetail + 0.65 * foliageFlicker;
+        float3 stableMargin = float3(0.25, 0.12, 0.12) * (localRange * marginWeight);
+        clipMin -= stableMargin;
+        clipMax += stableMargin;
 
-        // 3. Ray-AABB YCoCg history clipping (softened on stationary high-contrast detail
-        //    so 1-frame Halton subpixel misses don't pop converged foliage silhouettes).
-        float3 histYcc = taaRgbToCompressedYCoCg(histRgb, compressScale);
+        // 3. Ray-AABB YCoCg history clipping (softened on non-disoccluded stationary detail
+        //    and persistently oscillating foliage; exact 100% hard clip on disocclusion).
         float3 hardClippedYcc = taaClipHistoryAabb(clipMin, clipMax, histYcc);
         float clampStrength = lerp(1.0, 0.45, staticDetail);
+        clampStrength = lerp(clampStrength, 0.20, foliageFlicker);
+        clampStrength = lerp(clampStrength, 1.0, depthDisocc);
         float3 clippedYcc = lerp(histYcc, hardClippedYcc, clampStrength);
 
-        // 4. Adaptive blend factor: Blackman-Harris subpixel jitter weighting + gentle
-        //    Karis luma-contrast anti-flicker attenuation on stationary high-contrast detail.
+        // 4. Adaptive blend factor: Blackman-Harris subpixel jitter weighting + Karis luma
+        //    contrast anti-flicker + UE6 TSR-inspired persistent oscillation stability.
         float2 clampedJitter = clamp(float2(gParams.jitterX, gParams.jitterY), float2(-0.5), float2(0.5));
         float jitterWeight = lerp(exp(-2.29 * dot(clampedJitter, clampedJitter)), 1.0, speedFactor);
         float baseAlpha = clamp(gParams.blendAlpha * jitterWeight, 0.02, 1.0);
-        float alpha = lerp(baseAlpha, min(max(gParams.blendAlpha * 2.4, 0.22), 0.45), speedFactor);
+        float motionBlendWeight = speedFactor * (1.0 - 0.55 * foliageFlicker);
+        float alpha = lerp(baseAlpha, min(max(gParams.blendAlpha * 2.4, 0.22), 0.45), motionBlendWeight);
         float lumaContrast = abs(histYcc.x - currYcc.x);
-        float antiFlicker = lerp(1.0 - 0.30 * saturate(lumaContrast * 2.5) * staticDetail, 1.0, speedFactor);
-        alpha = max(alpha * antiFlicker, 0.025);
+        float baseAntiFlicker = lerp(1.0 - 0.30 * saturate(lumaContrast * 2.5) * staticDetail, 1.0, speedFactor);
+        float persistentAntiFlicker = 1.0 - 0.60 * foliageFlicker;
+        alpha = max(alpha * baseAntiFlicker * persistentAntiFlicker, 0.015);
 
         if (speedFactor > 0.01) {
             float3 halfExtent = max(0.5 * (clipMax - clipMin), float3(0.02));
             float clipDist = length(abs(histYcc - clippedYcc) / halfExtent);
-            float disocc = saturate((clipDist - 0.25) * 0.25) * speedFactor;
+            float disocc = saturate((clipDist - 0.25) * 0.25) * speedFactor * (1.0 - 0.50 * foliageFlicker);
             alpha = max(alpha, lerp(alpha, 0.45, disocc));
 
             if ((gParams.flags & kTemporalAAFlagHasAlphaMask) != 0u) {
@@ -289,8 +398,24 @@ void temporalAAMain(
             }
         }
 
-        float3 blendedYcc = lerp(clippedYcc, currYcc, alpha);
+        // Depth disocclusion immediately rejects stale history even when motion == 0.
+        if (depthDisocc > 0.01) {
+            alpha = max(alpha, lerp(alpha, 0.92, depthDisocc));
+        }
+
+        // Subtle sub-pixel luma-change damping on confirmed flickering foliage suppresses
+        // bright/dark luminance pop while keeping chroma transitions responsive.
+        float alphaY = max(alpha * lerp(1.0, 0.65, foliageFlicker), 0.012);
+        float3 blendedYcc = float3(
+            lerp(clippedYcc.x, currYcc.x, alphaY),
+            lerp(clippedYcc.yz, currYcc.yz, alpha));
         resolvedRgb = taaSanitizeRgb(taaCompressedYCoCgToRgb(blendedYcc, compressScale));
+
+        float nextAge = min(validPrevAge + kMetaAgeStep, 1.0);
+        if (speedFactor > 0.01 && depthDisocc <= 0.01) {
+            nextAge = min(nextAge, lerp(1.0, 0.35, fastPanFactor));
+        }
+        outMeta = float4(centerEncDepth, taaEncodeGrad(newGrad), newFlicker, nextAge);
     }
 
     if (preExposedHdr) {
@@ -299,4 +424,5 @@ void temporalAAMain(
     float4 outColor = float4(resolvedRgb, 1.0);
     resolveUniform(gParams.outputColor)[tid.xy] = outColor;
     resolveUniform(gParams.outHistory)[tid.xy] = outColor;
+    resolveUniform(gParams.outHistoryMeta)[tid.xy] = outMeta;
 }

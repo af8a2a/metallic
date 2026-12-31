@@ -1814,6 +1814,22 @@ bool EditorApplication::initializeRhi(const std::function<void()>& onDeviceCreat
         }
     }
 
+    // Hidden unthrottled full-roam benchmarks skip swapchain presentation to avoid
+    // Windows WDDM 60 Hz DWM pacing; put Reflex into Off (unless explicitly overridden)
+    // so slReflexSleep does not wait on a skipped Present.
+    const char* noVsyncEnv = std::getenv("METALLIC_FULL_ROAM_NO_VSYNC");
+    const bool hiddenNoVsyncBench =
+        (std::getenv("METALLIC_FULL_ROAM_OUTPUT") != nullptr ||
+            std::getenv("METALLIC_CPU_JOB_BENCH_OUTPUT") != nullptr) &&
+        !nsightGraphicsCaptureRequested_ &&
+        environmentFlagEnabled("METALLIC_FULL_ROAM_HIDDEN") &&
+        noVsyncEnv != nullptr &&
+        std::string_view(noVsyncEnv) == "1";
+    if (hiddenNoVsyncBench && std::getenv("METALLIC_REFLEX_MODE") == nullptr) {
+        (void)render::vulkan::setStreamlineReflexOptions(
+            {render::vulkan::StreamlineReflexMode::Off, 0});
+    }
+
     return true;
 }
 
@@ -2271,7 +2287,18 @@ bool EditorApplication::renderFrame()
         running_ = false;
         return false;
     }
-    const bool renderMainViewport = framebufferWidth > 0 && framebufferHeight > 0 &&
+    // Hidden windows cannot Direct-Flip under Windows WDDM, so acquireNextImage +
+    // swapchain_->present stalls at 60 Hz DWM even with NoVSync. Skip swapchain
+    // presentation during hidden unthrottled benchmarks while keeping RenderGraph
+    // execution, GPU timestamps, Quality/ readbacks, and frame-slot timeline sync intact.
+    const char* noVsyncEnv = std::getenv("METALLIC_FULL_ROAM_NO_VSYNC");
+    const bool skipHiddenNoVsyncPresent = fullRoamActive_ &&
+        !nsightGraphicsCaptureRequested_ &&
+        environmentFlagEnabled("METALLIC_FULL_ROAM_HIDDEN") &&
+        noVsyncEnv != nullptr &&
+        std::string_view(noVsyncEnv) == "1";
+    const bool renderMainViewport = !skipHiddenNoVsyncPresent &&
+        framebufferWidth > 0 && framebufferHeight > 0 &&
         (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) == 0;
 
     {
@@ -3177,6 +3204,7 @@ bool EditorApplication::renderVulkanFrame(bool renderMainViewport)
     ++submittedFrameIndex_;
     render::vulkan::setStreamlineLatencyMarker(render::vulkan::StreamlineLatencyMarker::RenderSubmitEnd);
     if (!renderMainViewport) {
+        (void)render::vulkan::notifyStreamlineOffscreenFrame();
         return true;
     }
     {
