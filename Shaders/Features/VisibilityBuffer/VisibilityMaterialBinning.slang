@@ -44,11 +44,11 @@ uint materialClassFromRecord(uint recordIndex, MaterialBinningParams push)
         if (shadingCount == 0u) { return kMaterialClassBackground; }
 #if METALLIC_MATERIAL_BINNING_MODE == 2
         return 1u;
-#elif METALLIC_MATERIAL_BINNING_MODE == 1 || METALLIC_MATERIAL_BINNING_MODE == 4 || METALLIC_MATERIAL_BINNING_MODE == 5 || METALLIC_MATERIAL_BINNING_MODE == 6
+#elif METALLIC_MATERIAL_BINNING_MODE == 1 || METALLIC_MATERIAL_BINNING_MODE == 4 || METALLIC_MATERIAL_BINNING_MODE == 5 || METALLIC_MATERIAL_BINNING_MODE == 6 || METALLIC_MATERIAL_BINNING_MODE == 7
         uint sourceMaterial = push.voxelVisibleBricks[vbIdx].materialIndex;
         sourceMaterial = sourceMaterial < shadingCount ? sourceMaterial : 0u;
         uint bin = push.materialProgramBins.load(sourceMaterial);
-#if METALLIC_MATERIAL_BINNING_MODE == 6
+#if METALLIC_MATERIAL_BINNING_MODE == 7
         bin += (push.programBinCount - 1u) >> 1u;
 #endif
         return bin;
@@ -89,7 +89,7 @@ uint materialClassFromRecord(uint recordIndex, MaterialBinningParams push)
     }
     // Match the deferred reconstruction's fallback material exactly.
     sourceMaterial = sourceMaterial < count ? sourceMaterial : 0u;
-#if METALLIC_MATERIAL_BINNING_MODE == 1 || METALLIC_MATERIAL_BINNING_MODE == 4 || METALLIC_MATERIAL_BINNING_MODE == 5 || METALLIC_MATERIAL_BINNING_MODE == 6
+#if METALLIC_MATERIAL_BINNING_MODE == 1 || METALLIC_MATERIAL_BINNING_MODE == 4 || METALLIC_MATERIAL_BINNING_MODE == 5 || METALLIC_MATERIAL_BINNING_MODE == 6 || METALLIC_MATERIAL_BINNING_MODE == 7
     // MaterialBinning::record validates every entry before uploading the table.
     return push.materialProgramBins.load(sourceMaterial);
 #else
@@ -203,6 +203,30 @@ uint resolveWaveMaterialClass(uint2 pixel, bool valid, uint lane, MaterialBinnin
     uint recordIndex = 0u;
     uint triangleIndex = 0u;
     bool hasSurface = valid && unpackVisibilityId(resolveUniform(push.visibility).Load(int3(pixel, 0)), recordIndex, triangleIndex);
+#if METALLIC_MATERIAL_BINNING_MODE == 8
+    // Trusted 3-bin voxel/triangle split (0=background, 1=triangle, 2=voxel):
+    // CPU validation guarantees every valid shading material maps to bin 1.
+    return hasSurface ? (isStreamVoxelRecord(recordIndex) ? 2u : 1u) : kMaterialClassBackground;
+#else
+    uint surfaceMask = WaveActiveBallot(hasSurface).x;
+    if (surfaceMask == 0u) { return kMaterialClassBackground; }
+
+    uint firstRec = WaveReadLaneAt(recordIndex, firstbitlow(surfaceMask));
+    if (WaveActiveBallot(hasSurface && recordIndex == firstRec).x == surfaceMask) {
+        uint uniformClass = materialClassFromRecord(firstRec, push);
+        return hasSurface ? uniformClass : kMaterialClassBackground;
+    }
+    return hasSurface ? materialClassFromRecord(recordIndex, push) : kMaterialClassBackground;
+#endif
+}
+
+#if METALLIC_MATERIAL_BINNING_MODE == 6
+uint resolveWaveMaterialClassAndVoxel(uint2 pixel, bool valid, uint lane, MaterialBinningParams push, out bool outIsVoxel)
+{
+    uint recordIndex = 0u;
+    uint triangleIndex = 0u;
+    bool hasSurface = valid && unpackVisibilityId(resolveUniform(push.visibility).Load(int3(pixel, 0)), recordIndex, triangleIndex);
+    outIsVoxel = hasSurface && isStreamVoxelRecord(recordIndex);
     uint surfaceMask = WaveActiveBallot(hasSurface).x;
     if (surfaceMask == 0u) { return kMaterialClassBackground; }
 
@@ -213,6 +237,7 @@ uint resolveWaveMaterialClass(uint2 pixel, bool valid, uint lane, MaterialBinnin
     }
     return hasSurface ? materialClassFromRecord(recordIndex, push) : kMaterialClassBackground;
 }
+#endif
 
 [shader("compute")]
 [numthreads(32, 1, 1)]
@@ -249,7 +274,7 @@ void materialBinningCountMain(uint3 group : SV_GroupID, uint tid : SV_GroupIndex
         uint firstType = WaveReadLaneAt(materialClass, firstbitlow(waveTile.validMask));
         uint firstMask = WaveActiveBallot(waveTile.valid && materialClass == firstType).x;
         if (firstMask == waveTile.validMask) {
-#if METALLIC_MATERIAL_BINNING_MODE == 4
+#if METALLIC_MATERIAL_BINNING_MODE == 4 || METALLIC_MATERIAL_BINNING_MODE == 7 || METALLIC_MATERIAL_BINNING_MODE == 8
             uint delta = countbits(firstMask);
 #else
             uint delta = 1u;
@@ -263,7 +288,7 @@ void materialBinningCountMain(uint3 group : SV_GroupID, uint tid : SV_GroupIndex
                 tileSummaries.store(waveTile.tileIndex, (firstType << 1u) | 1u);
             }
         } else {
-#if METALLIC_MATERIAL_BINNING_MODE == 4
+#if METALLIC_MATERIAL_BINNING_MODE == 4 || METALLIC_MATERIAL_BINNING_MODE == 7 || METALLIC_MATERIAL_BINNING_MODE == 8
             uint firstDelta = countbits(firstMask);
 #else
             uint firstDelta = 1u;
@@ -280,7 +305,7 @@ void materialBinningCountMain(uint3 group : SV_GroupID, uint tid : SV_GroupIndex
             while (remaining != 0u) {
                 uint type = WaveReadLaneAt(materialClass, firstbitlow(remaining));
                 uint mask = WaveActiveBallot(waveTile.valid && materialClass == type).x;
-#if METALLIC_MATERIAL_BINNING_MODE == 4
+#if METALLIC_MATERIAL_BINNING_MODE == 4 || METALLIC_MATERIAL_BINNING_MODE == 7 || METALLIC_MATERIAL_BINNING_MODE == 8
                 uint delta = countbits(mask);
 #else
                 uint delta = 1u;
@@ -477,7 +502,39 @@ void materialBinningClassifyMain(uint3 group : SV_GroupID, uint tid : SV_GroupIn
             }
         }
     }
-#elif METALLIC_MATERIAL_BINNING_MODE == 5 || METALLIC_MATERIAL_BINNING_MODE == 6
+#elif METALLIC_MATERIAL_BINNING_MODE == 6
+    // Single-pass 3-way tile split (1 + 3 * fgCount bins):
+    //   [1..fgCount]               : pure-triangle 8x4 tiles -> fastPathTriPrograms_
+    //   [fgCount+1..2*fgCount]     : pure-voxel 8x4 tiles    -> fastPathVoxelPrograms_
+    //   [2*fgCount+1..3*fgCount]   : mixed tri+voxel tiles   -> fastPathClassifiedPrograms_ (1 tile, zero double-dispatch)
+    if (waveTile.validMask != 0u) {
+        bool isVoxel = false;
+        uint materialClass = resolveWaveMaterialClassAndVoxel(waveTile.pixel, waveTile.valid, lane, push, isVoxel);
+        uint fgCount = (push.programBinCount - 1u) / 3u;
+        uint remaining = waveTile.validMask;
+        while (remaining != 0u) {
+            uint leaderLane = firstbitlow(remaining);
+            uint baseType = WaveReadLaneAt(materialClass, leaderLane);
+            uint mask = WaveActiveBallot(waveTile.valid && materialClass == baseType).x;
+            uint emitBin = baseType;
+            if (baseType != 0u) {
+                uint voxMask = WaveActiveBallot(waveTile.valid && materialClass == baseType && isVoxel).x;
+                if (voxMask == mask) {
+                    emitBin = baseType + fgCount;
+                } else if (voxMask != 0u) {
+                    emitBin = baseType + fgCount * 2u;
+                }
+            }
+            if (lane == leaderLane) {
+                InterlockedAdd(gsMaterialBinCounts[emitBin], 1u, myLocalSlot);
+                myEmit = true;
+                myBin = emitBin;
+                myMask = mask;
+            }
+            remaining &= ~mask;
+        }
+    }
+#elif METALLIC_MATERIAL_BINNING_MODE == 5
     if (waveTile.validMask != 0u) {
         uint materialClass = resolveWaveMaterialClass(waveTile.pixel, waveTile.valid, lane, push);
         uint remaining = waveTile.validMask;

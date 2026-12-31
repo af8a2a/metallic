@@ -864,9 +864,17 @@ class GltfBuilder:
             "meshes": self.meshes,
             "nodes": self.nodes,
         }
+        extensions_used: list[str] = []
         if self.lights:
-            doc["extensionsUsed"] = ["KHR_lights_punctual"]
+            extensions_used.append("KHR_lights_punctual")
             doc["extensions"] = {"KHR_lights_punctual": {"lights": self.lights}}
+        if any(
+            isinstance(m.get("extensions"), dict) and "KHR_materials_diffuse_transmission" in m["extensions"]
+            for m in self.materials
+        ):
+            extensions_used.append("KHR_materials_diffuse_transmission")
+        if extensions_used:
+            doc["extensionsUsed"] = extensions_used
 
         with open(gltf_path, "w", encoding="utf-8") as gf:
             json.dump(doc, gf, separators=(",", ":"))
@@ -1361,6 +1369,31 @@ def _load_gltf_or_glb(path: Path) -> tuple[dict[str, Any], list[bytes]]:
     return doc, bufs
 
 
+def _foliage_diffuse_transmission(name: str) -> dict[str, Any]:
+    """Return Metallic KHR_materials_diffuse_transmission payload (linear Rec.709)
+    calibrated for UE6-style TwoSidedFoliage backlit translucency & backface Sky SH."""
+    low = name.lower()
+    if "pine" in low:
+        return {
+            "diffuseTransmissionFactor": 0.55,
+            "diffuseTransmissionColor": [0.88, 0.96, 0.30],
+        }
+    if any(k in low for k in ("fern", "grass", "nettle")):
+        return {
+            "diffuseTransmissionFactor": 0.85,
+            "diffuseTransmissionColor": [0.96, 1.00, 0.30],
+        }
+    if "maple" in low:
+        return {
+            "diffuseTransmissionFactor": 0.75,
+            "diffuseTransmissionColor": [0.95, 1.00, 0.32],
+        }
+    return {
+        "diffuseTransmissionFactor": 0.80,
+        "diffuseTransmissionColor": [0.95, 1.00, 0.32],
+    }
+
+
 def import_gltf_as_single_mesh(
     builder: GltfBuilder,
     src_path: Path,
@@ -1370,6 +1403,7 @@ def import_gltf_as_single_mesh(
     force_double_sided: bool = False,
     simplify_cell: float = 0.0,
     simplify_min_tris: int = 25000,
+    is_foliage: bool = False,
 ) -> tuple[int, tuple[float, float, float]]:
     doc, bufs = _load_gltf_or_glb(src_path)
 
@@ -1448,6 +1482,10 @@ def import_gltf_as_single_mesh(
                 dm["alphaCutoff"] = sm["alphaCutoff"]
         if force_double_sided or sm.get("doubleSided", False):
             dm["doubleSided"] = True
+        if is_foliage and dm.get("doubleSided", False):
+            dm.setdefault("extensions", {})["KHR_materials_diffuse_transmission"] = (
+                _foliage_diffuse_transmission(prefix)
+            )
         src_mat_to_dst[mi] = builder.add_material(dm)
 
     if not src_mat_to_dst:
@@ -1640,6 +1678,10 @@ def import_speedtree_xml_full_canopy(
         if has_alpha:
             mat_doc["alphaMode"] = "MASK"
             mat_doc["alphaCutoff"] = 0.42
+        if is_foliage:
+            mat_doc["extensions"] = {
+                "KHR_materials_diffuse_transmission": _foliage_diffuse_transmission(species_name),
+            }
         st_mat_to_dst[mid] = builder.add_material(mat_doc)
 
     # 2. Trunk & branch geometry (<Objects/Object>)
@@ -2102,6 +2144,7 @@ def build_forest_scene(
             recenter_bottom=True,
             force_double_sided=dbl,
             simplify_cell=scell,
+            is_foliage=dbl,
         )
         scatter_meshes[pname] = mid
     print(f"[Scatter] Imported {len(scatter_meshes)} unique scatter models across all 17 families")

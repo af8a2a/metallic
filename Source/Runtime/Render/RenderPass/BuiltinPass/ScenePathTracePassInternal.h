@@ -890,6 +890,7 @@ private:
     Result<> ensureDeferredDebugProgram(std::string& log);
     Result<> ensureDeferredOitProgram(std::string& log);
     Result<> ensureDeferredToonOverlayProgram(std::string& log);
+    Result<> ensureSplitVoxelFastPathPrograms(uint32_t classMask, std::string& log);
     std::array<ComputeKernel, kMaterialClassCount - 1> classifiedPrograms_;
     std::array<ComputeKernel, kMaterialClassCount - 2> fastPathClassifiedPrograms_;
     std::array<ComputeKernel, kMaterialClassCount - 2> fastPathTriPrograms_;

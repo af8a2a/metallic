@@ -51,6 +51,10 @@ namespace Metallic.VisibilityLighting
 #define METALLIC_DEFERRED_FAST_PATH 0
 #endif
 
+#ifndef METALLIC_DEFERRED_TERRAIN_ONLY
+#define METALLIC_DEFERRED_TERRAIN_ONLY 0
+#endif
+
 #ifndef METALLIC_PROGRAM_HAS_COAT
 #if (defined(METALLIC_OPENPBR_CUSTOM_LAYERS) && METALLIC_OPENPBR_CUSTOM_LAYERS) || (!defined(METALLIC_OPENPBR_CUSTOM_LAYERS) && METALLIC_CUSTOM_MATERIALS)
 #define METALLIC_PROGRAM_HAS_COAT 1
@@ -171,7 +175,8 @@ float deferredPrecisionRoundTrip(float x, bool useFP16Precision)
 
 public float3 realtimeEnvironmentSpecular(float3 direction, float roughness, ScenePathTracePush push)
 {
-    float3 local = environmentLocalDirectionToWorld(direction, -push.environmentRotationRadians);
+    float3 local = push.environmentRotationRadians == 0.0f ? direction
+        : environmentLocalDirectionToWorld(direction, -push.environmentRotationRadians);
     float level = saturate(roughness) * float(kEnvironmentFilterLayers - 1u);
     uint lo = uint(floor(level)), hi = min(lo + 1u, kEnvironmentFilterLayers - 1u);
     float blend = frac(level);
@@ -180,17 +185,27 @@ public float3 realtimeEnvironmentSpecular(float3 direction, float roughness, Sce
         let source = resolveUniform(textureHandle);
         let samplerState = resolveUniform(getSceneResourceParameterField<SamplerHandle>(kSceneEnvironmentSpecularSamplerOffset));
         float2 uv = environmentFilterUv(local);
+        if (lo > 0u) {
+            float3 a = environmentFilterLayer(source, samplerState, uv, lo);
+            if (hi == lo || blend <= 1e-4) { return a * push.environmentIntensity; }
+            float3 b = environmentFilterLayer(source, samplerState, uv, hi);
+            return lerp(a, b, blend) * push.environmentIntensity;
+        }
         // Mirror reflections retain the original HDRI, including its full HDR range.
-        float3 a = lo == 0u ? environmentIndirectRadiance(direction, push)
-            : environmentFilterLayer(source, samplerState, uv, lo) * push.environmentIntensity;
+        float3 a = environmentIndirectRadiance(direction, push);
         if (hi == lo || blend <= 1e-4) { return a; }
         float3 b = environmentFilterLayer(source, samplerState, uv, hi) * push.environmentIntensity;
         return lerp(a, b, blend);
     }
     // RGBA32F linear filtering is optional on Vulkan devices.
     // Retain the original HDRI resolution for mirror reflections.
-    float3 a = lo == 0u ? environmentIndirectRadiance(direction, push)
-        : environmentFilterLayer(gEnvironmentSpecular, local, lo) * push.environmentIntensity;
+    if (lo > 0u) {
+        float3 a = environmentFilterLayer(gEnvironmentSpecular, local, lo);
+        if (hi == lo || blend <= 1e-4) { return a * push.environmentIntensity; }
+        float3 b = environmentFilterLayer(gEnvironmentSpecular, local, hi);
+        return lerp(a, b, blend) * push.environmentIntensity;
+    }
+    float3 a = environmentIndirectRadiance(direction, push);
     if (hi == lo || blend <= 1e-4) { return a; }
     float3 b = environmentFilterLayer(gEnvironmentSpecular, local, hi) * push.environmentIntensity;
     return lerp(a, b, blend);
@@ -199,10 +214,19 @@ public float3 realtimeEnvironmentSpecular(float3 direction, float roughness, Sce
 public float3 environmentDiffuseIrradiance(float3 normal, ScenePathTracePush push)
 {
     if (push.environmentMode == kEnvironmentModeDisabled || push.environmentIntensity <= 0.0) { return float3(0.0); }
-    float3 localNormal = environmentLocalDirectionToWorld(normal, -push.environmentRotationRadians);
-    SH::IrradianceL2RGB environment = SH::loadIrradianceL2RGB(gEnvironmentIrradianceSH);
-    float3 irradiance = environment.evaluate(localNormal);
-    return max(irradiance, float3(0.0)) * push.environmentIntensity;
+    float3 d = push.environmentRotationRadians == 0.0f ? normal
+        : environmentLocalDirectionToWorld(normal, -push.environmentRotationRadians);
+    let sh = gEnvironmentIrradianceSH;
+    float3 irradiance = sh[0].xyz * 0.2820947918f;
+    irradiance += sh[1].xyz * (0.4886025119f * d.y);
+    irradiance += sh[2].xyz * (0.4886025119f * d.z);
+    irradiance += sh[3].xyz * (0.4886025119f * d.x);
+    irradiance += sh[4].xyz * (1.0925484306f * d.x * d.y);
+    irradiance += sh[5].xyz * (1.0925484306f * d.y * d.z);
+    irradiance += sh[6].xyz * (0.3153915653f * (3.0f * d.z * d.z - 1.0f));
+    irradiance += sh[7].xyz * (1.0925484306f * d.x * d.z);
+    irradiance += sh[8].xyz * (0.5462742153f * (d.x * d.x - d.y * d.y));
+    return max(irradiance, float3(0.0f)) * push.environmentIntensity;
 }
 
 public void environmentDiffuseIrradiancePair(float3 normal, ScenePathTracePush push, out float3 irrN, out float3 irrOpp)
@@ -212,10 +236,21 @@ public void environmentDiffuseIrradiancePair(float3 normal, ScenePathTracePush p
         irrOpp = float3(0.0);
         return;
     }
-    float3 localNormal = environmentLocalDirectionToWorld(normal, -push.environmentRotationRadians);
-    SH::IrradianceL2RGB environment = SH::loadIrradianceL2RGB(gEnvironmentIrradianceSH);
-    irrN = max(environment.evaluate(localNormal), float3(0.0)) * push.environmentIntensity;
-    irrOpp = max(environment.evaluate(-localNormal), float3(0.0)) * push.environmentIntensity;
+    float3 d = push.environmentRotationRadians == 0.0f ? normal
+        : environmentLocalDirectionToWorld(normal, -push.environmentRotationRadians);
+    let sh = gEnvironmentIrradianceSH;
+    // Stream L0+L2 (even) and L1 (odd) directly without keeping all 27 SH floats live in registers.
+    float3 even = sh[0].xyz * 0.2820947918f;
+    even += sh[4].xyz * (1.0925484306f * d.x * d.y);
+    even += sh[5].xyz * (1.0925484306f * d.y * d.z);
+    even += sh[6].xyz * (0.3153915653f * (3.0f * d.z * d.z - 1.0f));
+    even += sh[7].xyz * (1.0925484306f * d.x * d.z);
+    even += sh[8].xyz * (0.5462742153f * (d.x * d.x - d.y * d.y));
+    float3 odd = sh[1].xyz * (0.4886025119f * d.y)
+               + sh[2].xyz * (0.4886025119f * d.z)
+               + sh[3].xyz * (0.4886025119f * d.x);
+    irrN = max(even + odd, float3(0.0f)) * push.environmentIntensity;
+    irrOpp = max(even - odd, float3(0.0f)) * push.environmentIntensity;
 }
 
 public struct RasterLightVisibility : IClusteredLightVisibility
@@ -313,20 +348,139 @@ internal float3 evaluateDeferredDiffuse(
     return useEnvironmentDiffuse ? (environmentDiffuseIrradiance(normal, push) / kPi * float3(diffuseColor)) : float3(0.0);
 }
 
+[ForceInline]
+internal uint packFoliageTint(float3 tintWeight)
+{
+    uint3 q = uint3(saturate(tintWeight) * 1023.0f + 0.5f);
+    return q.x | (q.y << 10u) | (q.z << 20u);
+}
+
+[ForceInline]
+internal float3 unpackFoliageTint(uint packed)
+{
+    return float3(float(packed & 1023u), float((packed >> 10u) & 1023u), float((packed >> 20u) & 1023u)) * (1.0f / 1023.0f);
+}
+
+[ForceInline]
+internal float3 evaluateDeferredDiffuseWithFoliage(
+    DeferredWeight diffuseWeight, DeferredColor baseColor, DeferredColor specularWeight,
+    uint packedFoliageTint, float foliageDielectricScale, float occlusion, float3 normal, ScenePathTracePush push,
+    bool replaceDiffuse, bool useEnvironmentDiffuse, inout DeferredLumenReceiver receiver)
+{
+    DeferredColor diffuseColor = baseColor * diffuseWeight * (DeferredColor(1.0) - specularWeight);
+    if (replaceDiffuse) {
+        receiver.diffuse = lumenReceiverDiffuse(float3(diffuseColor), occlusion);
+#if METALLIC_DEFERRED_LUMEN_AO_ALBEDO
+        receiver.diffuseAlbedo = float3(diffuseColor);
+#endif
+    }
+    if (!useEnvironmentDiffuse) { return float3(0.0); }
+    float3 irrN;
+    float3 irrOpp;
+    environmentDiffuseIrradiancePair(normal, push, irrN, irrOpp);
+    float3 result = (irrN * OpenPBRRcpPi) * float3(diffuseColor);
+    if (packedFoliageTint != 0u) {
+        // UE6 SkyLightingDiffuseShared.ush: TwoSidedFoliage adds backface (-N) sky SH * SubsurfaceColor.
+        result += (irrOpp * OpenPBRRcpPi) * (float3(baseColor) * (unpackFoliageTint(packedFoliageTint) * foliageDielectricScale));
+    }
+    return result;
+}
+
+[ForceInline]
+internal float3 evaluateTwoSidedFoliageTransmission(
+    float cosOut, float3 viewDirection, float3 lightDir, float3 foliageSubsurfaceColor)
+{
+    // UE6 TwoSidedBxDF (ShadingModels.ush / SubstrateEvaluation.ush):
+    // Energy-conserving wrapped diffuse (Wrap = 0.5) * GGX forward-scatter phase (a = 0.6, a2 = 0.36).
+    float wrapNoL = saturate((-cosOut + 0.5f) * (1.0f / 2.25f));
+    float negVoL = saturate(-dot(viewDirection, lightDir));
+    float d = fma(-0.64f, negVoL * negVoL, 1.0f);
+    float scatter = (0.36f * OpenPBRRcpPi) / (d * d);
+    return (wrapNoL * scatter) * foliageSubsurfaceColor;
+}
+
 #if METALLIC_DEFERRED_FAST_PATH && !METALLIC_CUSTOM_MATERIALS && MATERIAL_CLASS >= 1 && MATERIAL_CLASS <= 3
 [ForceInline]
-float fastIsoSmithG1(float cosTheta, float alpha2)
+float fastIsoSmithG1Denom(float cosTheta, float alpha2, float oneMinusAlpha2)
 {
-    float cos2 = cosTheta * cosTheta;
-    if (cos2 == 0.0f) { return 0.0f; }
-    float sin2 = max(1.0f - cos2, 0.0f);
-    return 2.0f / (1.0f + openPBRFastSqrt(1.0f + (alpha2 * sin2) / cos2));
+    // Exact algebraic rewrite of 2 / G1(cosTheta) = (cosTheta + sqrt(alpha2 + (1 - alpha2) * cos2)) / cosTheta;
+    // returns denominator factor (cosTheta + sqrt(...)) so G1(V)*G1(L)/(4*cosV) = cosL / (denV * denL) with 1 division.
+    return cosTheta + openPBRFastSqrt(max(alpha2 + oneMinusAlpha2 * (cosTheta * cosTheta), 0.0f));
 }
+
+[ForceInline]
+float evaluateFastScalarVisibility(uint lightSource, uint2 pixel)
+{
+    let tableHandle = getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneVirtualShadowLightsOffset);
+    if (tableHandle.index != 0xffffffffu) {
+        let table = resolveUniform(tableHandle);
+        uint headerCount = table.Load(4u);
+        uint index = (lightSource & kCelestialSourceBit) != 0u
+            ? (lightSource & ~kCelestialSourceBit) : (lightSource + kCelestialLightCount);
+        if (index >= headerCount) { return 1.0f; }
+        uint entryOffset = 64u + index * 64u;
+        if (table.Load(entryOffset + 28u) != 1u) { return 1.0f; }
+        uint baseLayer = table.Load(entryOffset + 8u);
+        let shadows = resolveUniform(getSceneResourceParameterField<ResourceHandle<Texture2DArray<float>>>(kSceneVirtualShadowsOffset));
+        return shadows.Load(int4(pixel, baseLayer, 0));
+    }
+    ShadowParameters shadow = gRealtimeShadowParameters[0];
+    if (shadow.control.x != 0u && lightSource == shadow.control.z) {
+        float encoded = gRealtimeShadow.Load(int3(pixel, 0));
+        return encoded * encoded;
+    }
+    if (lightSource == celestialSourceIdentity(1u)) {
+        ShadowParameters moon = gRealtimeMoonShadowParameters[0];
+        if (moon.control.x != 0u && moon.control.z == celestialSourceIdentity(1u)) {
+            float encoded = gRealtimeMoonShadow.Load(int3(pixel, 0));
+            return encoded * encoded;
+        }
+    }
+    return 1.0f;
+}
+
+#if MATERIAL_CLASS != 2
+// Zero-sqrt, low-VGPR analytic fit to Adobe OpenPBR opaque-dielectric energy complement LUTs (#3/#4)
+// over ior in [1.0, 2.5], roughness in [0, 1], cosTheta in [0, 1] using basis
+// T(mu) = (1 - w0) - w1*(1-mu)^3 - w2*(1-mu)^6 with exact hemispherical average
+// T_avg = 1 - (w0 + 0.1*w1 + w2/28) (exact at ior=1, float32 mean C*cos_out error 0.0018).
+// Extrapolation beyond ior=2.5 matches openPBRExtrapolateTableValueBeyondIorMaxIfNeeded.
+// Pre-multiplies evalScale into the 3 polynomial weights so per-light evaluation takes 5 FP32 ops (0 sqrt, 0 div).
+[ForceInline]
+float3 initFastDielectricCompPoly(float relativeIor, float roughness, float alpha, float cosIn, out float evalScaleOut)
+{
+    float iorClamped = clamp(relativeIor, 1.0f, OpenPBRIorMax);
+    float s = (iorClamped - 1.0f) / (iorClamped + 1.0f);
+    float f0 = s * s;
+    float ar = alpha * roughness;
+    float sr = s * roughness;
+    float w0 = f0 * (1.063216f + 0.357634f * roughness - 0.776674f * alpha - 0.184601f * s) /
+        (1.0f + 0.628440f * ar);
+    float w1 = s * (-0.335420f + 12.213018f * s - 22.037920f * f0 + 23.356522f * roughness - 1.734082f * alpha - 44.210728f * sr) /
+        (1.0f + 2.409999f * s + 2.534540f * roughness + 40.064636f * ar);
+    float w2 = s * (23.436125f - 73.595352f * s + 80.0f * f0 - 51.463455f * roughness + 23.412926f * alpha + 59.484501f * sr) /
+        (1.0f + 9.728901f * s + 25.203552f * ar);
+    float xIn = 1.0f - saturate(cosIn);
+    float xIn3 = xIn * xIn * xIn;
+    float tIn = saturate((1.0f - w0) - xIn3 * (w1 + xIn3 * w2));
+    float tAvg = saturate(1.0f - (w0 + 0.1f * w1 + (1.0f / 28.0f) * w2));
+    float iorScale = openPBRExtrapolateTableValueBeyondIorMaxIfNeeded(1.0f, relativeIor);
+    float untintedNum = tIn * iorScale;
+    float untintedDen = tAvg * iorScale;
+    float evalScale = (untintedNum / openPBRClampAverageEnergyComplementAboveZero(untintedDen)) * iorScale;
+    evalScaleOut = evalScale;
+    return float3(1.0f - w0, -w1, -w2) * evalScale;
+}
+#endif
 
 [ForceInline]
 float3 evaluateFastOpaqueOpenPBRDirect(
     OpenPBRResolvedInputs inputs, float3 emission, float3 hitPosition,
-    float3 viewDirection, RasterLightVisibility visibility)
+    float3 viewDirection, uint2 pixel
+#if MATERIAL_CLASS != 2 && !METALLIC_DEFERRED_TERRAIN_ONLY
+    , uint packedFoliageTint
+#endif
+    )
 {
     float3 normal_ff = inputs.geometry_basis.n;
     float cos_in = dot(viewDirection, normal_ff);
@@ -336,14 +490,14 @@ float3 evaluateFastOpaqueOpenPBRDirect(
         cos_in = -cos_in;
     }
     float3 radiance = back_facing ? float3(0.0f) : max(emission, float3(0.0f));
-    float alpha = max(inputs.specular_roughness * inputs.specular_roughness, 1e-6f);
+    float roughness = saturate(inputs.specular_roughness);
+    float alpha = max(roughness * roughness, 1e-6f);
     float alpha2 = alpha * alpha;
-    float g1V = fastIsoSmithG1(cos_in, alpha2);
+    float oneMinusAlpha2 = 1.0f - alpha2;
 
 #if MATERIAL_CLASS == 1
     float3 diffuse_albedo = inputs.base_color;
     float3 scale_opaque = inputs.specular_color;
-    float relative_ior = openPBRApplySpecularWeightToIor(inputs.specular_ior, inputs.specular_weight);
 #elif MATERIAL_CLASS == 2
     float darkened_metal = inputs.specular_weight;
 #else
@@ -352,7 +506,6 @@ float3 evaluateFastOpaqueOpenPBRDirect(
     float darkened_metal = metalness > 0.0f ? (metalness * inputs.specular_weight) : 0.0f;
     float3 diffuse_albedo = opaque_dielectric > 0.0f ? (inputs.base_color * opaque_dielectric) : float3(0.0f);
     float3 scale_opaque = opaque_dielectric > 0.0f ? (inputs.specular_color * opaque_dielectric) : float3(0.0f);
-    float relative_ior = openPBRApplySpecularWeightToIor(inputs.specular_ior, inputs.specular_weight);
 #endif
 
     let celestial = resolveBuffer<StructuredBuffer<GPUCelestialLight>>(
@@ -363,13 +516,15 @@ float3 evaluateFastOpaqueOpenPBRDirect(
         getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneLightGridParamsOffset))[0].counts.y;
     uint totalLights = kCelestialLightCount + punctualCount;
 
-    bool lutReady = false;
-    float uv_alpha = 0.0f;
+    bool brdfReady = false;
+    float g1VDenom = 1.0f;
 #if MATERIAL_CLASS != 2
-    float uv_ior = 0.0f;
-    float diffuseEvalComp = 0.0f;
+    float relative_ior = 1.0f;
+    float diffuseEvalScale = 0.0f;
+    float3 diffuseCompPoly = float3(0.0f);
 #endif
 #if MATERIAL_CLASS != 1
+    float uv_alpha = 0.0f;
     float3 metalMmsScale = float3(0.0f);
     float metalMmsFactorIn = 0.0f;
 #endif
@@ -378,16 +533,18 @@ float3 evaluateFastOpaqueOpenPBRDirect(
     for (uint li = 0u; li < totalLights; ++li) {
         float3 lightDir;
         float3 illuminance;
+        float cos_out;
         if (li < kCelestialLightCount) {
             PunctualLightSample baseLight = sampleCelestialLight(celestial, li);
             if (!any(baseLight.illuminance > 0.0f)) { continue; }
-            if (dot(normal_ff, baseLight.direction) <= 0.0f) { continue; }
-            SurfaceLightSample lightSample = {};
-            lightSample.source = celestialSourceIdentity(li);
-            lightSample.direction = baseLight.direction;
-            lightSample.distance = baseLight.distance;
-            float3 vis = visibility.evaluate(lightSample);
-            if (max(vis.x, max(vis.y, vis.z)) <= 0.0f) { continue; }
+            cos_out = dot(normal_ff, baseLight.direction);
+#if MATERIAL_CLASS != 2 && !METALLIC_DEFERRED_TERRAIN_ONLY
+            if (cos_out <= 0.0f && packedFoliageTint == 0u) { continue; }
+#else
+            if (cos_out <= 0.0f) { continue; }
+#endif
+            float vis = evaluateFastScalarVisibility(celestialSourceIdentity(li), pixel);
+            if (vis <= 0.0f) { continue; }
             PunctualLightSample fullLight = sampleCelestialLightAtPosition(celestial, li, hitPosition, linearClamp);
             if (!any(fullLight.illuminance > 0.0f)) { continue; }
             lightDir = fullLight.direction;
@@ -402,7 +559,12 @@ float3 evaluateFastOpaqueOpenPBRDirect(
             float distSq = dot(delta, delta);
             float dist = sqrt(max(distSq, 1e-12f));
             lightDir = delta / dist;
-            if (dot(normal_ff, lightDir) <= 0.0f) { continue; }
+            cos_out = dot(normal_ff, lightDir);
+#if MATERIAL_CLASS != 2 && !METALLIC_DEFERRED_TERRAIN_ONLY
+            if (cos_out <= 0.0f && packedFoliageTint == 0u) { continue; }
+#else
+            if (cos_out <= 0.0f) { continue; }
+#endif
             float attenuation = 1.0f / max(distSq, 1e-6f);
             if (pLight.positionRange.w > 0.0f) {
                 float ratio = dist / pLight.positionRange.w;
@@ -416,79 +578,82 @@ float3 evaluateFastOpaqueOpenPBRDirect(
             }
             float3 baseIlluminance = pLight.colorIntensity.rgb * (pLight.colorIntensity.w * attenuation);
             if (!any(baseIlluminance > 0.0f)) { continue; }
-            SurfaceLightSample lightSample = {};
-            lightSample.source = pi;
-            lightSample.direction = lightDir;
-            lightSample.distance = dist;
-            float3 vis = visibility.evaluate(lightSample);
-            if (max(vis.x, max(vis.y, vis.z)) <= 0.0f) { continue; }
+            float vis = evaluateFastScalarVisibility(pi, pixel);
+            if (vis <= 0.0f) { continue; }
             illuminance = baseIlluminance * vis;
         }
 
-        if (!lutReady) {
-            uv_alpha = openPBRRemapExactIndex(openPBRAlphaToExactIndex(alpha));
-            float uv_cos_in = openPBRRemapExactIndex(openPBRCosThetaToExactIndex(cos_in));
+        if (cos_out > 0.0f) {
+            if (!brdfReady) {
+                g1VDenom = fastIsoSmithG1Denom(cos_in, alpha2, oneMinusAlpha2);
 #if MATERIAL_CLASS != 2
-            if (openPBRIsNonZero3(diffuse_albedo)) {
-                uv_ior = openPBRRemapExactIndex(openPBRIorToExactIndex(relative_ior));
-                float ior_scale = openPBRExtrapolateTableValueBeyondIorMaxIfNeeded(1.0f, relative_ior);
-                float untinted_num = sampleOpenPBRLut3D(3, float3(uv_cos_in, uv_alpha, uv_ior)).r * ior_scale;
-                float untinted_den = sampleOpenPBRLut2D(4, float2(uv_alpha, uv_ior)).r * ior_scale;
-                diffuseEvalComp = (untinted_num / openPBRClampAverageEnergyComplementAboveZero(untinted_den)) * ior_scale;
-            }
-#endif
-#if MATERIAL_CLASS != 1
-            if (darkened_metal > 0.0f && alpha >= OpenPBRMinAlphaWithVisibleEnergyLoss) {
-                float3 avgF = openPBRMetalAverageFresnelWithF82Tint(inputs.base_color, inputs.specular_color);
-                metalMmsScale = openPBRSquare(avgF) * darkened_metal;
-                if (openPBRIsNonZero3(metalMmsScale)) {
-                    float e_in = sampleOpenPBRLut2D(5, float2(uv_cos_in, uv_alpha)).r;
-                    float e_avg = sampleOpenPBRLut2D(6, float2(uv_alpha, 0.5f)).r;
-                    metalMmsFactorIn = e_in / openPBRClampAverageEnergyComplementAboveZero(e_avg);
+                relative_ior = (inputs.specular_weight == 1.0f) ? inputs.specular_ior
+                    : openPBRApplySpecularWeightToIor(inputs.specular_ior, inputs.specular_weight);
+                if (openPBRIsNonZero3(diffuse_albedo)) {
+                    diffuseCompPoly = initFastDielectricCompPoly(relative_ior, roughness, alpha, cos_in, diffuseEvalScale);
                 }
-            }
 #endif
-            lutReady = true;
-        }
+#if MATERIAL_CLASS != 1
+                if (darkened_metal > 0.0f && alpha >= OpenPBRMinAlphaWithVisibleEnergyLoss) {
+                    float3 avgF = openPBRMetalAverageFresnelWithF82Tint(inputs.base_color, inputs.specular_color);
+                    metalMmsScale = openPBRSquare(avgF) * darkened_metal;
+                    if (openPBRIsNonZero3(metalMmsScale)) {
+                        uv_alpha = openPBRRemapExactIndex(openPBRAlphaToExactIndex(alpha));
+                        float uv_cos_in = openPBRRemapExactIndex(openPBRCosThetaToExactIndex(cos_in));
+                        float e_in = sampleOpenPBRLut2D(5, float2(uv_cos_in, uv_alpha)).r;
+                        float e_avg = sampleOpenPBRLut2D(6, float2(uv_alpha, 0.5f)).r;
+                        metalMmsFactorIn = e_in / openPBRClampAverageEnergyComplementAboveZero(e_avg);
+                    }
+                }
+#endif
+                brdfReady = true;
+            }
 
-        float cos_out = dot(normal_ff, lightDir);
-        float3 brdf = float3(0.0f);
-        if (cos_in > 0.0f && cos_out > 0.0f) {
-            float3 halfVec = openPBRFastNormalize(viewDirection + lightDir);
-            float idoth = abs(dot(viewDirection, halfVec));
-            float ndoth = dot(normal_ff, halfVec);
-            float denom = 1.0f + ndoth * ndoth * (alpha2 - 1.0f);
-            float D = alpha2 / (OpenPBRPi * denom * denom);
-            float G = g1V * fastIsoSmithG1(cos_out, alpha2);
-            float3 F = float3(0.0f);
+            float3 brdf = float3(0.0f);
+            if (cos_in > 0.0f) {
+                float3 halfVec = openPBRFastNormalize(viewDirection + lightDir);
+                float idoth = abs(dot(viewDirection, halfVec));
+                float ndoth = dot(normal_ff, halfVec);
+                float denom = 1.0f + ndoth * ndoth * (alpha2 - 1.0f);
+                float g1LDenom = fastIsoSmithG1Denom(cos_out, alpha2, oneMinusAlpha2);
+                float specScale = (alpha2 * cos_out) / max(OpenPBRPi * denom * denom * g1VDenom * g1LDenom, 1e-30f);
+                float3 F = float3(0.0f);
 #if MATERIAL_CLASS != 2
-            if (any(scale_opaque > float3(0.0f))) {
-                F += scale_opaque * openPBRFresnel(relative_ior, idoth);
-            }
+                if (any(scale_opaque > float3(0.0f))) {
+                    F += scale_opaque * openPBRFresnel(relative_ior, idoth);
+                }
 #endif
 #if MATERIAL_CLASS != 1
-            if (darkened_metal > 0.0f) {
-                F += darkened_metal * openPBRMetalSchlickWithF82Tint(inputs.base_color, inputs.specular_color, idoth);
+                if (darkened_metal > 0.0f) {
+                    F += darkened_metal * openPBRMetalSchlickWithF82Tint(inputs.base_color, inputs.specular_color, idoth);
+                }
+#endif
+                brdf += specScale * F;
+            }
+#if MATERIAL_CLASS != 1
+            if (openPBRIsNonZero3(metalMmsScale)) {
+                float uv_cos_out = openPBRRemapExactIndex(openPBRCosThetaToExactIndex(cos_out));
+                float e_out = sampleOpenPBRLut2D(5, float2(uv_cos_out, uv_alpha)).r;
+                float tab = min(metalMmsFactorIn * e_out, openPBRSafeDivide(1.0f, cos_out, 0.0f));
+                brdf += metalMmsScale * (tab * OpenPBRRcpPi * cos_out);
             }
 #endif
-            brdf += (G * D / (4.0f * cos_in)) * F;
-        }
-#if MATERIAL_CLASS != 1
-        if (openPBRIsNonZero3(metalMmsScale) && cos_out > 0.0f) {
-            float uv_cos_out = openPBRRemapExactIndex(openPBRCosThetaToExactIndex(cos_out));
-            float e_out = sampleOpenPBRLut2D(5, float2(uv_cos_out, uv_alpha)).r;
-            float tab = min(metalMmsFactorIn * e_out, openPBRSafeDivide(1.0f, cos_out, 0.0f));
-            brdf += metalMmsScale * (tab * OpenPBRRcpPi * cos_out);
-        }
-#endif
 #if MATERIAL_CLASS != 2
-        if (diffuseEvalComp > 0.0f && cos_out > 0.0f) {
-            float uv_cos_out = openPBRRemapExactIndex(openPBRCosThetaToExactIndex(cos_out));
-            float comp_out = diffuseEvalComp * sampleOpenPBRLut3D(3, float3(uv_cos_out, uv_alpha, uv_ior)).r;
-            brdf += (diffuse_albedo * OpenPBRRcpPi) * (comp_out * cos_out);
+            if (diffuseEvalScale > 0.0f) {
+                float xOut = 1.0f - saturate(cos_out);
+                float xOut3 = xOut * xOut * xOut;
+                float comp_out = clamp(diffuseCompPoly.x + xOut3 * (diffuseCompPoly.y + xOut3 * diffuseCompPoly.z), 0.0f, diffuseEvalScale);
+                brdf += (diffuse_albedo * OpenPBRRcpPi) * (comp_out * cos_out);
+            }
+#endif
+            radiance += max(brdf, float3(0.0f)) * illuminance;
+        }
+#if MATERIAL_CLASS != 2 && !METALLIC_DEFERRED_TERRAIN_ONLY
+        if (packedFoliageTint != 0u && cos_out < 0.5f) {
+            radiance += evaluateTwoSidedFoliageTransmission(
+                cos_out, viewDirection, lightDir, diffuse_albedo * unpackFoliageTint(packedFoliageTint)) * illuminance;
         }
 #endif
-        radiance += max(brdf, float3(0.0f)) * illuminance;
     }
     return radiance;
 }
@@ -519,6 +684,16 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
     sampling.throughput = float3(1);
     sampling.wavelengths = OpenPBRBaseRGBWavelengthsNm;
     sampling.exteriorIor = OpenPBRVacuumIor;
+#if !METALLIC_CUSTOM_MATERIALS && MATERIAL_CLASS != 2 && !METALLIC_DEFERRED_TERRAIN_ONLY
+    uint packedFoliageTint = 0u;
+    {
+        SceneMaterialData rawMat = sceneMaterials()[hit.materialIndex];
+        if (rawMat.params.w > 0.5f && rawMat.diffuseTransmission.w > 0.0f &&
+            rawMat.glassParams.x <= 0.0f && rawMat.textureParams.w <= 1.5f) {
+            packedFoliageTint = packFoliageTint(max(rawMat.diffuseTransmission.rgb, float3(0.0f)) * saturate(rawMat.diffuseTransmission.w));
+        }
+    }
+#endif
 #if METALLIC_CUSTOM_MATERIALS && (METALLIC_PROGRAM_HAS_SSS || METALLIC_PROGRAM_HAS_NUMERICAL_ENV)
 #if METALLIC_PROGRAM_HAS_SSS
     const bool splitSubsurface = kExportSubsurfaceBuffers && (summary.subsurfaceWeight > 0.0) &&
@@ -617,10 +792,16 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
     for (uint li = 0u; li < totalLights; ++li) {
         float3 lightDir;
         float3 illuminance;
+        float cos_out;
         if (li < kCelestialLightCount) {
             PunctualLightSample baseLight = sampleCelestialLight(celestial, li);
             if (!any(baseLight.illuminance > 0.0f)) { continue; }
-            if (isOpaqueDirect && dot(hit.normal, baseLight.direction) <= 0.0f) { continue; }
+            cos_out = dot(hit.normal, baseLight.direction);
+#if !METALLIC_CUSTOM_MATERIALS && MATERIAL_CLASS != 2 && !METALLIC_DEFERRED_TERRAIN_ONLY
+            if (isOpaqueDirect && cos_out <= 0.0f && packedFoliageTint == 0u) { continue; }
+#else
+            if (isOpaqueDirect && cos_out <= 0.0f) { continue; }
+#endif
             SurfaceLightSample lightSample = {};
             lightSample.source = celestialSourceIdentity(li);
             lightSample.direction = baseLight.direction;
@@ -641,7 +822,12 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
             float distSq = dot(delta, delta);
             float dist = sqrt(max(distSq, 1e-12f));
             lightDir = delta / dist;
-            if (isOpaqueDirect && dot(hit.normal, lightDir) <= 0.0f) { continue; }
+            cos_out = dot(hit.normal, lightDir);
+#if !METALLIC_CUSTOM_MATERIALS && MATERIAL_CLASS != 2 && !METALLIC_DEFERRED_TERRAIN_ONLY
+            if (isOpaqueDirect && cos_out <= 0.0f && packedFoliageTint == 0u) { continue; }
+#else
+            if (isOpaqueDirect && cos_out <= 0.0f) { continue; }
+#endif
             float attenuation = 1.0f / max(distSq, 1e-6f);
             if (pLight.positionRange.w > 0.0f) {
                 float ratio = dist / pLight.positionRange.w;
@@ -663,17 +849,43 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
             if (max(vis.x, max(vis.y, vis.z)) <= 0.0f) { continue; }
             illuminance = baseIlluminance * vis;
         }
-        if (!preparedReady) {
-            prepared = evaluated.closure.prepare(viewDirection, TransportMode.Radiance, sampling);
-            preparedReady = true;
+        if (!isOpaqueDirect || cos_out > 0.0f) {
+            if (!preparedReady) {
+                prepared = evaluated.closure.prepare(viewDirection, TransportMode.Radiance, sampling);
+                preparedReady = true;
+            }
+            float3 weight = max(prepared.evalProjected(lightDir), float3(0.0f));
+            radiance += weight * illuminance;
         }
-        float3 weight = max(prepared.evalProjected(lightDir), float3(0.0f));
-        radiance += weight * illuminance;
+#if !METALLIC_CUSTOM_MATERIALS && MATERIAL_CLASS != 2 && !METALLIC_DEFERRED_TERRAIN_ONLY
+        if (packedFoliageTint != 0u && cos_out < 0.5f) {
+            float3 foliageSss = summary.baseColor * (unpackFoliageTint(packedFoliageTint) * (1.0f - saturate(summary.conductorFraction)));
+            radiance += evaluateTwoSidedFoliageTransmission(cos_out, viewDirection, lightDir, foliageSss) * illuminance;
+        }
+#endif
     }
 #else
     let prepared = evaluated.closure.prepare(viewDirection, TransportMode.Radiance, sampling);
     float3 emission = max(prepared.surfaceEmission(evaluated.emission), float3(0));
     float3 radiance = integrateDirectLighting(prepared, lights, emission);
+#if !METALLIC_CUSTOM_MATERIALS && MATERIAL_CLASS != 2 && !METALLIC_DEFERRED_TERRAIN_ONLY
+    if (packedFoliageTint != 0u && (push.debugFlags & kOpenPBRDebugDisableDirectLighting) == 0u) {
+        lights.useRectLights = false;
+        uint lightCount = lights.count();
+        float3 foliageSss = summary.baseColor * (unpackFoliageTint(packedFoliageTint) * (1.0f - saturate(summary.conductorFraction)));
+        [loop]
+        for (uint li = 0u; li < lightCount; ++li) {
+            SurfaceLightSample light = lights.sample(li);
+            if (light.integrated || light.inverseSourcePdf <= 0.0f) { continue; }
+            float cosOut = dot(hit.normal, light.direction);
+            if (cosOut >= 0.5f) { continue; }
+            float3 vis = lights.visibility(light);
+            if (max(vis.x, max(vis.y, vis.z)) <= 0.0f) { continue; }
+            radiance += evaluateTwoSidedFoliageTransmission(cosOut, viewDirection, light.direction, foliageSss) *
+                light.illuminance * vis * light.inverseSourcePdf;
+        }
+    }
+#endif
 #endif
     const bool hasEnvironment = push.environmentMode != kEnvironmentModeDisabled && push.environmentIntensity > 0.0;
     const bool isOpaque = (MATERIAL_CLASS >= 1 && MATERIAL_CLASS <= 3) || opaquePrimary || (summary.transmissionWeight <= 0.0);
@@ -722,8 +934,13 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
 #else
         DeferredWeight diffuseWeight = DeferredWeight(saturate(summary.diffuseWeight));
 #endif
+#if !METALLIC_CUSTOM_MATERIALS && !METALLIC_DEFERRED_TERRAIN_ONLY
+        float3 diffuse = evaluateDeferredDiffuseWithFoliage(diffuseWeight, DeferredColor(summary.baseColor), specularWeight,
+            packedFoliageTint, 1.0f, summary.occlusion, normal, push, replaceDiffuse, evalBaseEnvDiffuse, receiver);
+#else
         float3 diffuse = evaluateDeferredDiffuse(diffuseWeight, DeferredColor(summary.baseColor), specularWeight,
             summary.occlusion, normal, push, replaceDiffuse, evalBaseEnvDiffuse, receiver);
+#endif
 #elif MATERIAL_CLASS == 2
         // Conductor: zero diffuse contribution.
         float3 diffuse = float3(0.0);
@@ -740,8 +957,13 @@ public float3 shadeSceneVisibilitySurface<TProgram : ISceneSurfaceMaterialProgra
             DeferredWeight diffuseWeight = DeferredWeight(saturate(summary.diffuseWeight)) *
                 (DeferredWeight(1.0) - conductorFraction) * (isOpaque ? DeferredWeight(1.0) : (DeferredWeight(1.0) - surfaceTransmission));
 #endif
+#if !METALLIC_CUSTOM_MATERIALS && !METALLIC_DEFERRED_TERRAIN_ONLY
+            diffuse = evaluateDeferredDiffuseWithFoliage(diffuseWeight, DeferredColor(summary.baseColor), specularWeight,
+                packedFoliageTint, 1.0f - float(conductorFraction), summary.occlusion, normal, push, replaceDiffuse, evalBaseEnvDiffuse, receiver);
+#else
             diffuse = evaluateDeferredDiffuse(diffuseWeight, DeferredColor(summary.baseColor), specularWeight,
                 summary.occlusion, normal, push, replaceDiffuse, evalBaseEnvDiffuse, receiver);
+#endif
         }
 #endif
 #if METALLIC_CUSTOM_MATERIALS && METALLIC_PROGRAM_HAS_SSS && !METALLIC_DEFERRED_FAST_PATH
@@ -938,8 +1160,8 @@ public struct DeferredOpenPBRMaterialSource : IOpenPBRMaterialSource
 [ForceInline]
 float3 shadeFastOpaqueOpenPBRVisibilitySurface(
     inout Material<OpenPBRMaterialProgram<DeferredOpenPBRMaterialSource>> program,
-    Ray ray, HitInfo hit, RayCone cone, float2 samplePixel, ScenePathTracePush push,
-    inout uint seed, inout DeferredLumenReceiver receiver, int fixedMetalness)
+    Ray ray, HitInfo hit, RayCone cone, uint2 pixel, ScenePathTracePush push,
+    ViewConstants view, inout uint seed, inout DeferredLumenReceiver receiver, int fixedMetalness)
 {
     let evaluated = program.evaluate(sceneSurfaceMaterialContextForRay(hit, cone, ray.direction, false),
         sceneMaterialInstanceRef(hit.materialIndex));
@@ -949,13 +1171,17 @@ float3 shadeFastOpaqueOpenPBRVisibilitySurface(
     if (summary.unlit) { return summary.baseColor; }
 
     float3 viewDirection = -ray.direction;
-    RasterLightVisibility visibility;
-    visibility.debugFlags = 0u;
-    visibility.position = hit.position;
-    visibility.pixel = samplePixel;
-
+#if MATERIAL_CLASS != 2 && !METALLIC_DEFERRED_TERRAIN_ONLY
+    uint packedFoliageTint = (program.program.material.params.w > 0.5f && program.program.material.diffuseTransmission.w > 0.0f)
+        ? packFoliageTint(max(program.program.material.diffuseTransmission.rgb, float3(0.0f)) *
+            saturate(program.program.material.diffuseTransmission.w))
+        : 0u;
     float3 radiance = evaluateFastOpaqueOpenPBRDirect(
-        evaluated.closure.inputs, evaluated.emission, hit.position, viewDirection, visibility);
+        evaluated.closure.inputs, evaluated.emission, hit.position, viewDirection, pixel, packedFoliageTint);
+#else
+    float3 radiance = evaluateFastOpaqueOpenPBRDirect(
+        evaluated.closure.inputs, evaluated.emission, hit.position, viewDirection, pixel);
+#endif
 
     const bool hasEnvironment = push.environmentMode != kEnvironmentModeDisabled && push.environmentIntensity > 0.0;
     const bool replaceDiffuse = kExportLumenReceivers;
@@ -987,8 +1213,13 @@ float3 shadeFastOpaqueOpenPBRVisibilitySurface(
 #else
         DeferredWeight diffuseWeight = DeferredWeight(saturate(summary.diffuseWeight));
 #endif
+#if !METALLIC_DEFERRED_TERRAIN_ONLY
+        float3 diffuse = evaluateDeferredDiffuseWithFoliage(diffuseWeight, DeferredColor(summary.baseColor), specularWeight,
+            packedFoliageTint, 1.0f, summary.occlusion, normal, push, replaceDiffuse, useEnvironmentDiffuse, receiver);
+#else
         float3 diffuse = evaluateDeferredDiffuse(diffuseWeight, DeferredColor(summary.baseColor), specularWeight,
             summary.occlusion, normal, push, replaceDiffuse, useEnvironmentDiffuse, receiver);
+#endif
 #elif MATERIAL_CLASS == 2
         float3 diffuse = float3(0.0);
 #else
@@ -1003,12 +1234,17 @@ float3 shadeFastOpaqueOpenPBRVisibilitySurface(
             DeferredWeight diffuseWeight = DeferredWeight(saturate(summary.diffuseWeight)) *
                 (DeferredWeight(1.0) - conductorFraction);
 #endif
+#if !METALLIC_DEFERRED_TERRAIN_ONLY
+            diffuse = evaluateDeferredDiffuseWithFoliage(diffuseWeight, DeferredColor(summary.baseColor), specularWeight,
+                packedFoliageTint, 1.0f - float(conductorFraction), summary.occlusion, normal, push, replaceDiffuse, useEnvironmentDiffuse, receiver);
+#else
             diffuse = evaluateDeferredDiffuse(diffuseWeight, DeferredColor(summary.baseColor), specularWeight,
                 summary.occlusion, normal, push, replaceDiffuse, useEnvironmentDiffuse, receiver);
+#endif
         }
 #endif
         if (replaceDiffuse) {
-            receiver.positionAndDepth = float4(hit.position, cameraLinearDepth(hit.position, sceneView()));
+            receiver.positionAndDepth = float4(hit.position, cameraLinearDepth(hit.position, view));
             receiver.normal = normal;
 #if METALLIC_DEFERRED_LUMEN_SPECULAR
             if (!summary.numericalEnvironment) {
@@ -1029,10 +1265,10 @@ float3 shadeFastOpaqueOpenPBRVisibilitySurface(
 
 [ForceInline]
 public float3 shadeVisibilitySurface(Ray ray, HitInfo hit, uint2 pixel, float2 samplePixel,
-    ScenePathTracePush push, inout uint seed, inout DeferredLumenReceiver receiver,
+    ScenePathTracePush push, ViewConstants view, inout uint seed, inout DeferredLumenReceiver receiver,
     Metallic.TerrainVT::TerrainVTProjection terrainVTProjection, int fixedMetalness = -1, bool opaquePrimary = false)
 {
-    RayCone cone = propagateRayCone(primaryRayConeFromPixel(samplePixel, sceneView()), hit.t);
+    RayCone cone = propagateRayCone(primaryRayConeFromPixel(samplePixel, view), hit.t);
 #if METALLIC_CUSTOM_MATERIALS && defined(MATERIAL_CLOSURE_FAMILY) && MATERIAL_CLOSURE_FAMILY == 1
     var program = makeSceneSlabMaterialProgram<SceneSingleSlabModel>(hit.rayConeLodConstant, push, cone, ray.direction, seed, true, false, MATERIAL_PROGRAM_ID);
     return shadeSceneVisibilitySurface(program, ray, hit, cone, samplePixel, push, seed, receiver, fixedMetalness, opaquePrimary, false);
@@ -1091,10 +1327,19 @@ public float3 shadeVisibilitySurface(Ray ray, HitInfo hit, uint2 pixel, float2 s
     // sentinel before material evaluation translates the byte offset back to an ID.
     program.program.rasterSourceMaterial = hit.materialIndex;
 #if METALLIC_DEFERRED_FAST_PATH && !METALLIC_CUSTOM_MATERIALS && MATERIAL_CLASS >= 1 && MATERIAL_CLASS <= 3
-    return shadeFastOpaqueOpenPBRVisibilitySurface(program, ray, hit, cone, samplePixel, push, seed, receiver, fixedMetalness);
+    return shadeFastOpaqueOpenPBRVisibilitySurface(program, ray, hit, cone, pixel, push, view, seed, receiver, fixedMetalness);
 #else
     return shadeSceneVisibilitySurface(program, ray, hit, cone, samplePixel, push, seed, receiver, fixedMetalness, opaquePrimary, true);
 #endif
 #endif
+}
+
+[ForceInline]
+public float3 shadeVisibilitySurface(Ray ray, HitInfo hit, uint2 pixel, float2 samplePixel,
+    ScenePathTracePush push, inout uint seed, inout DeferredLumenReceiver receiver,
+    Metallic.TerrainVT::TerrainVTProjection terrainVTProjection, int fixedMetalness = -1, bool opaquePrimary = false)
+{
+    return shadeVisibilitySurface(ray, hit, pixel, samplePixel, push, sceneView(), seed, receiver,
+        terrainVTProjection, fixedMetalness, opaquePrimary);
 }
 } // namespace Metallic.VisibilityLighting

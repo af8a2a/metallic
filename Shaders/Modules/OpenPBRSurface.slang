@@ -45,6 +45,14 @@ __include "GF2ToonSurface.slang";
 #define METALLIC_DEFERRED_NO_TERRAIN_LAYERS 0
 #endif
 
+#ifndef METALLIC_DEFERRED_VOXEL_ONLY
+#define METALLIC_DEFERRED_VOXEL_ONLY 0
+#endif
+
+#ifndef METALLIC_DEFERRED_TRIANGLE_ONLY
+#define METALLIC_DEFERRED_TRIANGLE_ONLY 0
+#endif
+
 #ifndef METALLIC_PROGRAM_HAS_COAT
 #if (defined(METALLIC_OPENPBR_CUSTOM_LAYERS) && METALLIC_OPENPBR_CUSTOM_LAYERS) || (!defined(METALLIC_OPENPBR_CUSTOM_LAYERS) && METALLIC_CUSTOM_MATERIALS)
 #define METALLIC_PROGRAM_HAS_COAT 1
@@ -859,10 +867,17 @@ internal OpenPBRClosure<TSource.Context> resolveOpenPBRInputsResolved<TSource : 
 
     result.inputs.geometry_opacity = saturate(material.baseColor.a * baseColorSample.a);
     result.inputs.geometry_thin_walled = false;
+#if METALLIC_DEFERRED_FAST_PATH && METALLIC_DEFERRED_VOXEL_ONLY && !METALLIC_CUSTOM_MATERIALS
+    result.inputs.geometry_basis = openPBRMakeBasis(
+        Metallic::safeNormalize(frame.normal, context.geometryNormalWS),
+        float3(1.0, 0.0, 0.0),
+        float3(0.0, 1.0, 0.0));
+#else
     result.inputs.geometry_basis = openPBRMakeBasis(
         Metallic::safeNormalize(frame.normal, context.geometryNormalWS),
         Metallic::safeNormalize(frame.tangent.xyz, float3(1.0, 0.0, 0.0)),
         Metallic::safeNormalize(frame.bitangent, float3(0.0, 1.0, 0.0)));
+#endif
 #if METALLIC_CUSTOM_MATERIALS
 #if METALLIC_PROGRAM_HAS_COAT || METALLIC_PROGRAM_HAS_CHARACTER_WRINKLES
 #if METALLIC_PROGRAM_HAS_CHARACTER_WRINKLES
@@ -1010,7 +1025,7 @@ public struct OpenPBRMaterialProgramImpl<TSource : IOpenPBRMaterialSource> : ISc
 #endif
         const bool terrainLayersEnabled = true;
 #else
-#if METALLIC_DEFERRED_NO_TERRAIN_LAYERS
+#if METALLIC_DEFERRED_NO_TERRAIN_LAYERS || METALLIC_DEFERRED_VOXEL_ONLY
         const bool needsMaterialFootprint = materialNeedsRayFootprint(source.hasTextures(sampler), deterministicMip0);
         const bool terrainLayersEnabled = false;
         const bool terrainVTEnabled = false;
@@ -1078,6 +1093,37 @@ public struct OpenPBRMaterialProgramImpl<TSource : IOpenPBRMaterialSource> : ISc
 #if !(METALLIC_DEFERRED_TERRAIN_ONLY && METALLIC_REALTIME_DEFERRED)
         else {
 #if METALLIC_REALTIME_DEFERRED
+#if METALLIC_DEFERRED_VOXEL_ONLY
+            // Voxel-only deferred kernel: bypass tangent-space normal maps and map encoded
+            // sub-voxel normal spread to matching macro GGX variance.
+            normalSample = float4(0.5, 0.5, 1.0, 1.0);
+            frame.normal = Metallic::safeNormalize(frame.normal, context.geometryNormalWS);
+            if (faceForwardNormal) {
+                frame.normal = faceForwardShadingNormal(frame.normal, context.geometryNormalWS, rayDirection);
+                frame.normal = ensureShadingNormalVisible(frame.normal, -rayDirection, 0.06);
+            }
+            float voxelSpread = saturate(abs(context.tangentWS.w) * (1.0 / 0.49));
+            specularAaVariance = voxelSpread * 0.25;
+#elif METALLIC_DEFERRED_TRIANGLE_ONLY
+            // Triangle-only deferred kernel: compile out voxel normal branch completely.
+            bool normalSampled = false;
+            normalSample = float4(0.5, 0.5, 1.0, 1.0);
+            if (source.hasTextures(sampler)) {
+                normalSampled = source.trySampleTexture(material.normalTexture, context.texCoord0, sampler, normalSample);
+            }
+            applySceneSurfaceNormalSample(frame, context.geometryNormalWS, normalSample, material.textureParams.x,
+                push, rayDirection, faceForwardNormal, applyDebugNormalOverrides);
+            if (normalSampled && material.textureParams.x > 0.0) {
+                // Toksvig MIP normal-length variance + normal-map slope deviation widens GGX roughness
+                // smoothly as normal-mapped foliage shrinks toward voxel scale (eliminating silvery sparkles).
+                float3 rawTS = float3(normalSample.xy * 2.0 - 1.0, normalSample.z * 2.0 - 1.0);
+                rawTS.xy *= max(material.textureParams.x, 0.0);
+                float rawLen = clamp(length(rawTS), 0.15, 1.0);
+                float toksvigVar = (1.0 - rawLen) / rawLen;
+                float normalDev = 1.0 - saturate(abs(dot(frame.normal, context.geometryNormalWS)));
+                specularAaVariance = min(toksvigVar * 1.5 + normalDev * 0.25, 0.5);
+            }
+#else
             // Voxel surface decode encodes abs(tangent.w) < 0.5 (triangles always use +/-1.0).
             // Bypass tangent-space normal maps on voxels (no UV-aligned tangent frame) and map
             // encoded sub-voxel normal spread to matching macro GGX variance.
@@ -1110,6 +1156,7 @@ public struct OpenPBRMaterialProgramImpl<TSource : IOpenPBRMaterialSource> : ISc
                     specularAaVariance = min(toksvigVar * 1.5 + normalDev * 0.25, 0.5);
                 }
             }
+#endif
 #else
             resolveSceneSurfaceNormalFrame(frame, context.geometryNormalWS, context.texCoord0,
                 material.normalTexture, material.textureParams.x, push,

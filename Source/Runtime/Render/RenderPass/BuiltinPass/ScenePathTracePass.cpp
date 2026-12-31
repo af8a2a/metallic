@@ -2279,6 +2279,124 @@ Result<> ScenePathTracePass::ensureDeferredToonOverlayProgram(std::string& log)
     return compiled;
 }
 
+Result<> ScenePathTracePass::ensureSplitVoxelFastPathPrograms(uint32_t classMask, std::string& log)
+{
+    if (device_ == nullptr) { return makeError(Error::InvalidArgument); }
+    struct SplitJob {
+        uint32_t cls = 0u;
+        bool isVoxel = false;
+        ComputeKernel* target = nullptr;
+        Result<> result;
+        std::string diagnostics;
+        std::shared_ptr<const MaterialExecutableArtifact> artifact;
+    };
+    std::vector<SplitJob> jobs;
+    jobs.reserve((kMaterialClassCount - 2u) * 2u);
+    for (uint32_t cls = 1u; cls < classifiedPrograms_.size(); ++cls) {
+        if ((classMask & (1u << cls)) == 0u) { continue; }
+        if (!fastPathTriPrograms_[cls - 1u].valid()) {
+            jobs.push_back({.cls = cls, .isVoxel = false, .target = &fastPathTriPrograms_[cls - 1u]});
+        }
+        if (!fastPathVoxelPrograms_[cls - 1u].valid()) {
+            jobs.push_back({.cls = cls, .isVoxel = true, .target = &fastPathVoxelPrograms_[cls - 1u]});
+        }
+    }
+    if (jobs.empty()) { return {}; }
+
+    const auto shaderProgram = compiledPlan_.options.shaderProgram(true);
+    const auto layout = compiledPlan_.resourceLayout();
+    const PathTraceShaderPolicy sourcePolicy{
+        compiledPlan_.options.inlineComputeRoot,
+        compiledPlan_.options.trustedSceneParameters,
+        compiledPlan_.textureFeedbackWave,
+        compiledPlan_.options.textureFeedbackWaveHistogram};
+    const bool indirectBindable = MaterialBinning::supportsDeviceGeneratedCommands(*device_);
+    const uint64_t definitionHash = findMaterialProgram(MaterialProgramId::OpenPBRComposite)->key.definitionHash;
+    const uint32_t qualityProfile = compiledShaderOptions_.deferredFloat16 ? 1u : 0u;
+    auto* inheritedDependencyTracker = ScopedShaderDependencyCapture::current();
+    const auto* inheritedPreparedShaders = ScopedPreparedHotReloadShaders::current();
+
+    auto runJob = [&](SplitJob& job) {
+        ScopedPreparedHotReloadShaders preparedScope(inheritedPreparedShaders);
+        ScopedShaderDependencyCapture dependencyScope(inheritedDependencyTracker);
+        const std::string classStr = std::to_string(job.cls);
+        std::vector<SlangMacroDefine> defines;
+        defines.reserve(16);
+        defines.push_back({"MATERIAL_CLASS", classStr.c_str()});
+        defines.push_back({"METALLIC_DEFERRED_FAST_PATH", "1"});
+        defines.push_back({job.isVoxel ? "METALLIC_DEFERRED_VOXEL_ONLY" : "METALLIC_DEFERRED_TRIANGLE_ONLY", "1"});
+        if (compiledFastPathNoTerrainLayers_ || job.isVoxel) {
+            defines.push_back({"METALLIC_DEFERRED_NO_TERRAIN_LAYERS", "1"});
+        }
+        if (compiledExportLumenReceivers_) {
+            defines.push_back({"METALLIC_DEFERRED_LUMEN_RECEIVERS", "1"});
+            if (!compiledExportLumenPosition_) { defines.push_back({"METALLIC_DEFERRED_LUMEN_POSITION", "0"}); }
+            if (!compiledExportLumenDiffuse_) { defines.push_back({"METALLIC_DEFERRED_LUMEN_DIFFUSE", "0"}); }
+        }
+        if (compiledExportSubsurfaceBuffers_) { defines.push_back({"METALLIC_DEFERRED_SUBSURFACE_BUFFERS", "1"}); }
+        if (compiledRetainEnvironmentDiffuse_) { defines.push_back({"METALLIC_DEFERRED_RETAIN_ENVIRONMENT_DIFFUSE", "1"}); }
+        if (compiledExportLumenPreviousPosition_) { defines.push_back({"METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION", "1"}); }
+        if (compiledExportLumenSpecular_) { defines.push_back({"METALLIC_DEFERRED_LUMEN_SPECULAR", "1"}); }
+        if (compiledExportLumenDiffuseAlbedo_) { defines.push_back({"METALLIC_DEFERRED_LUMEN_AO_ALBEDO", "1"}); }
+
+        ShaderRequest request = makeSceneShaderRequest(shaderProgram, compiledShaderOptions_, defines);
+        const auto specializationConstants = sceneShaderSpecializationConstants(shaderProgram, compiledShaderOptions_, defines);
+        applyPathTraceShaderPolicy(request, sourcePolicy);
+        const auto hasDefine = [&](std::string_view key) {
+            return std::any_of(request.defines.begin(), request.defines.end(),
+                [&](const auto& entry) { return entry.first == key; });
+        };
+        if (!compiledPlan_.physicalAtmosphere && !hasDefine("METALLIC_PHYSICAL_ATMOSPHERE")) {
+            request.defines.emplace_back("METALLIC_PHYSICAL_ATMOSPHERE", "0");
+        }
+        if (std::find(request.capabilities.begin(), request.capabilities.end(), "spvGroupNonUniformArithmetic") ==
+            request.capabilities.end()) {
+            request.capabilities.emplace_back("spvGroupNonUniformArithmetic");
+        }
+        const ShaderRequestView source(request);
+        const std::string debugName = std::string("ScenePathTracePass.FastPath.") +
+            (job.isVoxel ? "Voxel." : "Tri.") + classStr;
+        job.result = compileMaterialExecutable(*device_,
+            source.desc(),
+            {.pushConstantSize = sizeof(ScenePathTracePush),
+                .bindings = compiledBaseBindings_,
+                .debugName = debugName.c_str(),
+                .requiresRayQuery = false,
+                .resourceParameterSize = layout.size,
+                .specializationConstants = specializationConstants,
+                .rootTransport = sourcePolicy.rootTransport(),
+                .indirectBindable = indirectBindable},
+            *job.target, job.artifact, job.diagnostics,
+            {.definitionHash = definitionHash, .qualityProfile = qualityProfile});
+    };
+
+    const size_t hardwareThreads = std::max<size_t>(1, std::thread::hardware_concurrency());
+    const size_t workerCount = std::min<size_t>(jobs.size(), std::clamp<size_t>(hardwareThreads, 1, 6));
+    if (workerCount > 1) {
+        std::atomic<size_t> nextJob{0};
+        std::vector<std::jthread> workers;
+        workers.reserve(workerCount);
+        for (size_t worker = 0; worker < workerCount; ++worker) {
+            workers.emplace_back([&] {
+                for (;;) {
+                    const size_t idx = nextJob.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= jobs.size()) { return; }
+                    runJob(jobs[idx]);
+                }
+            });
+        }
+    } else {
+        for (auto& job : jobs) { runJob(job); }
+    }
+
+    for (auto& job : jobs) {
+        if (!job.diagnostics.empty()) { log += job.diagnostics + '\n'; }
+        if (!job.result) { return job.result; }
+        registerMaterialExecutable(job.target, std::move(job.artifact));
+    }
+    return {};
+}
+
 std::unique_ptr<RenderGraphPass> createScenePathTracePass()
 {
     return std::make_unique<ScenePathTracePass>();

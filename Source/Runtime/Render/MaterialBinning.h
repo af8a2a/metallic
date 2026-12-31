@@ -104,12 +104,14 @@ private:
     struct Allocation;
     struct DGCFrameSlot;
     ComputeKernel resetProgram_;
-    // 0: tile count (mode 1), 1: scalarized pixel count (mode 4).
-    std::array<ComputeKernel, 2> countPrograms_;
+    // 0: tile count (mode 1), 1: scalarized pixel count (mode 4),
+    // 2: scalarized pixel count + voxel/triangle split (mode 7),
+    // 3: scalarized pixel count + trusted 3-bin voxel/triangle split (mode 8).
+    std::array<ComputeKernel, 4> countPrograms_;
     ComputeKernel allocateProgram_;
     // 0: fixed 5-class, 1: two-pass sparse tile (>8 bins), 2: single foreground validated (2 bins),
     // 3: single foreground trusted (2 bins), 4: two-pass scalarized pixel (>64 bins),
-    // 5: single-pass sparse tile (3..8 bins), 6: single-pass sparse tile + voxel/triangle split (3..7 odd bins).
+    // 5: single-pass sparse tile (3..8 bins), 6: single-pass 3-way sparse tile voxel/triangle/mixed split (1+3*fg <= 8).
     std::array<ComputeKernel, 7> classifyPrograms_;
     // 0: tile arguments (1 group/tile), 1: scalarized pixel arguments (ceil(pixels/32) groups).
     std::array<ComputeKernel, 2> argumentsPrograms_;

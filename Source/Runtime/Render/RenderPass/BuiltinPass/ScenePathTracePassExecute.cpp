@@ -1016,6 +1016,9 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
                 environment.source == environment::EnvironmentSource::PhysicalAtmosphere,
                 effectiveAerialVolumeView != nullptr, fastPathAtmosphereCovers);
         }
+        const auto materialGen = sceneResources_.materialGeneration();
+        const bool fastPathTerrainLayersCompatible = !compiledFastPathNoTerrainLayers_ ||
+            (materialGen != nullptr && !anyMaterialsHaveTerrainLayers(materialGen->parameters()));
         if (materialBinningEnabled(context.properties())) {
             CPUProfileScope binningProfile(profiler, "Record material binning");
             auto classificationProfile = context.profileScope("Material classification");
@@ -1026,19 +1029,52 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
             const MaterialBinningMode binningMode = binningModeName == "pixel"
                 ? MaterialBinningMode::ScalarizedPixel
                 : (binningModeName == "tile" ? MaterialBinningMode::Tile : MaterialBinningMode::Auto);
-            // Keep splitVoxelMaterialBins disabled in Tile mode: mixed triangle+voxel
-            // canopy tiles would otherwise be emitted and dispatched twice with half-empty laneMasks.
+            // Keep Auto and Tile modes on non-split 8x4 wave-tile binning (lowest classification cost,
+            // 2D L1 cache locality, and minimal PSO/dispatch count for Forest's 2 foreground classes).
+            // Explicit ScalarizedPixel mode ("pixel") opts into 2-way voxel/triangle pixel compaction (Mode 7/8 + Mode 4).
             splitVoxelMaterialBins = false;
-            const uint32_t requestedBinCount = sparsePrograms
-                ? uint32_t(materialProgramBins_.size())
-                : 0u;
-            // An instance can change its built-in class as a factor crosses 0
-            // or 1. Reserve at most one slot per instance plus the background,
-            // bounded by the built-in classes and standalone Value programs.
-            const uint32_t programBinCapacity = sparsePrograms && dynamicMaterialParameters_
+            const bool splitVoxelTile3Way = false;
+            const bool hasVoxelProxies = deferredStream->voxelVisibleBricksBuffer != nullptr &&
+                deferredStream->voxel.hasDefinitions();
+            const bool terrainOnlyScene = terrainFastPathProgram_.valid() &&
+                materialGen != nullptr && allMaterialsTerrainOnly(materialGen->parameters());
+            const uint32_t baseBinCount = sparsePrograms ? uint32_t(materialProgramBins_.size()) : 0u;
+            const uint32_t baseFgCount = baseBinCount > 1u ? (baseBinCount - 1u) : 0u;
+            uint32_t programBinCapacity = sparsePrograms && dynamicMaterialParameters_
                 ? static_cast<uint32_t>(std::min<size_t>(materialInstanceProgramBins_.size() + 1,
                     kMaterialClassCount + sceneResources_.materialBinding()->values()->programCount()))
                 : 0u;
+            if (hasVoxelProxies && sparsePrograms && fastPathEligiblePreBinning &&
+                fastPathTerrainLayersCompatible && !terrainOnlyScene && !compiledTerrainVirtualTexture_ &&
+                binningMode == MaterialBinningMode::ScalarizedPixel &&
+                push.width <= 65535u && push.height <= 65535u && baseFgCount >= 1u) {
+                uint32_t splitClassMask = 0u;
+                for (size_t i = 1; i < materialProgramBins_.size(); ++i) {
+                    for (uint32_t cls = 1u; cls < classifiedPrograms_.size(); ++cls) {
+                        if (materialProgramBins_[i].program == &classifiedPrograms_[cls] &&
+                            fastPathClassifiedPrograms_[cls - 1u].valid()) {
+                            splitClassMask |= (1u << cls);
+                            break;
+                        }
+                    }
+                }
+                if (splitClassMask != 0u) {
+                    std::string splitLog;
+                    if (auto splitReady = ensureSplitVoxelFastPathPrograms(splitClassMask, splitLog); !splitReady) {
+                        spdlog::error("Split voxel fast-path shader compilation failed: {}", splitLog);
+                        return splitReady;
+                    }
+                    splitVoxelMaterialBins = true;
+                }
+            }
+            const uint32_t requestedBinCount = sparsePrograms
+                ? (splitVoxelMaterialBins
+                    ? (splitVoxelTile3Way ? (1u + 3u * baseFgCount) : (1u + 2u * baseFgCount))
+                    : baseBinCount)
+                : 0u;
+            if (splitVoxelMaterialBins && programBinCapacity != 0u) {
+                programBinCapacity = std::max(programBinCapacity, requestedBinCount);
+            }
             // The frame/view/scene checks above bind the matching VBuffer and
             // GPUScene publication, whose producer guarantees valid hit records.
             result = materialBinning_.record(*device_, context.commandBuffer(), {
@@ -1423,24 +1459,24 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
         }
         bool useFastPath = false;
         bool useTerrainOnlyFastPath = false;
-        const auto materialGen = sceneResources_.materialGeneration();
-        const bool fastPathTerrainLayersCompatible = !compiledFastPathNoTerrainLayers_ ||
-            (materialGen != nullptr && !anyMaterialsHaveTerrainLayers(materialGen->parameters()));
-        if (visibilityDeferred_ && fastPathEligiblePreBinning && fastPathTerrainLayersCompatible &&
+        const auto postBinningMaterialGen = sceneResources_.materialGeneration();
+        const bool postBinningTerrainLayersCompatible = !compiledFastPathNoTerrainLayers_ ||
+            (postBinningMaterialGen != nullptr && !anyMaterialsHaveTerrainLayers(postBinningMaterialGen->parameters()));
+        if (visibilityDeferred_ && fastPathEligiblePreBinning && postBinningTerrainLayersCompatible &&
             materialBins.arguments != nullptr &&
             (!compiledTerrainVirtualTexture_ || (terrainVT != nullptr && (terrainVT->initialized || terrainUpdate.has_value())))) {
             useFastPath = true;
             if (terrainFastPathProgram_.valid() && !splitVoxelMaterialBins) {
-                useTerrainOnlyFastPath = materialGen != nullptr &&
-                    allMaterialsTerrainOnly(materialGen->parameters());
+                useTerrainOnlyFastPath = postBinningMaterialGen != nullptr &&
+                    allMaterialsTerrainOnly(postBinningMaterialGen->parameters());
             }
         }
         const bool fuseAerialInDeferred = useFastPath && !compiledExportLumenReceivers_;
         const uint32_t fastPathMode = useTerrainOnlyFastPath ? 2u : (useFastPath ? (splitVoxelMaterialBins ? 3u : 1u) : 0u);
         if (fastPathMode != lastDeferredFastPathMode_) {
             lastDeferredFastPathMode_ = fastPathMode;
-            spdlog::info("[ScenePathTracePass] Deferred fast-path specialization active={} terrainOnly={} voxelSplit={} fusedAerial={} bins={}",
-                useFastPath, useTerrainOnlyFastPath, splitVoxelMaterialBins, fuseAerialInDeferred, materialBins.binCount);
+            spdlog::info("[ScenePathTracePass] Deferred fast-path specialization active={} terrainOnly={} voxelSplit={} pixelMode={} fusedAerial={} bins={}",
+                useFastPath, useTerrainOnlyFastPath, splitVoxelMaterialBins, materialBins.pixelMode, fuseAerialInDeferred, materialBins.binCount);
         }
         const bool useDeferredDebugView = visibilityDeferred_ && push.debugView != kScenePathTraceDebugViewFinal;
         if (useDeferredDebugView) {
@@ -1471,6 +1507,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
                         std::vector<ScenePathTracePush> binPushes(materialBins.binCount);
                         std::vector<ComputeIndirectDispatch> dispatches(materialBins.binCount);
                         const bool sparsePrograms = boolProperty(context.properties(), "programBinning", true);
+                        const bool splitVoxelThreeWay = splitVoxelMaterialBins && !materialBins.pixelMode;
                         const uint32_t baseBinCount = static_cast<uint32_t>(materialProgramBins_.size());
                         const uint32_t fgCount = baseBinCount > 1u ? baseBinCount - 1u : 0u;
                         for (uint32_t slot = 0; slot < materialBins.binCount; ++slot) {
@@ -1478,8 +1515,11 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
                                 ? materialClosureClassification_.programOrder[slot] : slot;
                             binPushes[bin] = push;
                             binPushes[bin].deferredSettings = (push.deferredSettings & 0xffff0000u) | bin;
-                            const bool isVoxelSplitBin = splitVoxelMaterialBins && bin >= baseBinCount;
-                            const uint32_t sourceBin = isVoxelSplitBin ? (bin - fgCount) : bin;
+                            const bool isVoxelSplitBin = splitVoxelMaterialBins && bin >= baseBinCount &&
+                                (!splitVoxelThreeWay || bin < baseBinCount + fgCount);
+                            const bool isMixedSplitBin = splitVoxelThreeWay && bin >= baseBinCount + fgCount;
+                            const uint32_t sourceBin = isMixedSplitBin ? (bin - fgCount * 2u)
+                                : (isVoxelSplitBin ? (bin - fgCount) : bin);
                             ComputeKernel* executable = sparsePrograms
                                 ? materialProgramBins_[sourceBin].program
                                 : sourceBin < classifiedPrograms_.size() ? &classifiedPrograms_[sourceBin] : renderProgram;
@@ -1490,7 +1530,7 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
                                 } else {
                                     for (uint32_t cls = 1; cls < classifiedPrograms_.size(); ++cls) {
                                         if (executable == &classifiedPrograms_[cls]) {
-                                            if (splitVoxelMaterialBins) {
+                                            if (splitVoxelMaterialBins && !isMixedSplitBin) {
                                                 auto& splitKernel = isVoxelSplitBin
                                                     ? fastPathVoxelPrograms_[cls - 1]
                                                     : fastPathTriPrograms_[cls - 1];

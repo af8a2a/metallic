@@ -134,7 +134,7 @@ void shadeVisibilityPixel(uint2 pixel, ScenePathTracePush push, ViewConstants vi
 #else
     bool isAlphaBlend = false;
     float decodedDepth = -1.0f;
-    bool hasSurface = reconstructVisibilitySurface(pixel, ray, push, hit, previousPosition, isAlphaBlend, decodedDepth);
+    bool hasSurface = reconstructVisibilitySurface(pixel, ray, push, view, hit, previousPosition, isAlphaBlend, decodedDepth);
     if ((push.deferredSettings & kScenePathTraceExportUpscalerGuides) != 0u) {
         float deviceDepth = decodedDepth >= 0.0f ? decodedDepth : gVisibilityDepth.Load(int3(pixel, 0));
         // Upscaler guides retain the standard-depth contract and use previousPosition
@@ -177,7 +177,7 @@ void shadeVisibilityPixel(uint2 pixel, ScenePathTracePush push, ViewConstants vi
         terrainVTProjection.stepX = basis.rightHalfFov * pixelScale.x;
         terrainVTProjection.stepY = basis.upHalfFov * pixelScale.y;
 #endif
-        radiance = shadeVisibilitySurface(ray, hit, pixel, rayPixel, push, seed, receiver, terrainVTProjection,
+        radiance = shadeVisibilitySurface(ray, hit, pixel, rayPixel, push, view, seed, receiver, terrainVTProjection,
 #if METALLIC_DEFERRED_CLASS_SPECIALIZATION
             kDeferredFixedMetalness, kDeferredOpaquePrimary);
 #else

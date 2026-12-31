@@ -93,10 +93,26 @@ Result<MaterialBinningResult> MaterialBinning::record(
     const uint32_t binCount = sparse ? desc.programBinCount : kMaterialClassCount;
     const uint32_t binCapacity = sparse && desc.programBinCapacity != 0 ? desc.programBinCapacity : binCount;
     const uint64_t shadingMaterialBytes = uint64_t(desc.shadingMaterialCount) * sizeof(SceneMaterialData);
+    const bool splitVoxelPixelMode = desc.splitVoxelBins &&
+        desc.mode == MaterialBinningMode::ScalarizedPixel &&
+        desc.width <= 65535u && desc.height <= 65535u;
+    const bool splitVoxelTile3Way = desc.splitVoxelBins &&
+        desc.mode != MaterialBinningMode::ScalarizedPixel;
+    if (desc.splitVoxelBins) {
+        const bool validPixel = splitVoxelPixelMode && binCount >= 3u && ((binCount - 1u) % 2u) == 0u;
+        const bool validTile = splitVoxelTile3Way && binCount >= 4u && ((binCount - 1u) % 3u) == 0u &&
+            binCapacity <= kMaterialBinSinglePassMaxBins;
+        if (!sparse || (!validPixel && !validTile)) {
+            log = "Voxel-split material binning requires sparse bins: 1+2*fg in ScalarizedPixel mode (<=65535px) or 1+3*fg <= 8 in Tile mode";
+            return makeError(Error::InvalidArgument);
+        }
+    }
+    const uint32_t maxProgramBin = !desc.splitVoxelBins ? (binCount - 1u)
+        : (splitVoxelPixelMode ? ((binCount - 1u) / 2u) : ((binCount - 1u) / 3u));
     if (sparse && (binCount > binCapacity || binCapacity > kMaxMaterialProgramBins || desc.materialProgramBins.empty() ||
         desc.materialProgramBins.size() != desc.shadingMaterialCount ||
         std::any_of(desc.materialProgramBins.begin(), desc.materialProgramBins.end(),
-            [binCount](uint32_t bin) { return bin == 0 || bin >= binCount; }))) {
+            [maxProgramBin](uint32_t bin) { return bin == 0 || bin > maxProgramBin; }))) {
         log = "Program binning requires a complete instance-to-active-program table; slot zero is reserved for background";
         return makeError(Error::InvalidArgument);
     }
@@ -108,11 +124,6 @@ Result<MaterialBinningResult> MaterialBinning::record(
         tileCount == 0 || tileCount > UINT32_MAX / (sparse ? 32u : kMaterialClassCount) ||
         uint64_t(desc.width) * desc.height > UINT32_MAX || columns > 65535 || rows > 65535) {
         log = "Material classification requires a recording frame, valid scene materials and bounded non-empty tile dimensions";
-        return makeError(Error::InvalidArgument);
-    }
-    if (desc.splitVoxelBins && (!sparse || binCount < 3u || (binCount & 1u) == 0u ||
-        binCapacity > kMaterialBinSinglePassMaxBins || desc.mode == MaterialBinningMode::ScalarizedPixel)) {
-        log = "Voxel-split material binning requires an odd sparse program bin count in [3, 8] in tile mode";
         return makeError(Error::InvalidArgument);
     }
     const bool needProgramBins = sparse && binCapacity > 2u;
@@ -127,8 +138,22 @@ Result<MaterialBinningResult> MaterialBinning::record(
             : (singlePassSparse ? (desc.splitVoxelBins ? 6u : 5u)
                 : (twoPass ? 1u : (desc.trustVisibilityHits ? 3u : 2u))));
     const size_t pixelVariant = pixelMode ? 1u : 0u;
+    const size_t countVariant = !pixelMode ? 0u
+        : (!desc.splitVoxelBins ? 1u
+            : ((desc.trustVisibilityHits && binCount == 3u) ? 3u : 2u));
     const char* capabilities[] = {"spvGroupNonUniformBallot", "spvGroupNonUniformArithmetic"};
-    const SlangMacroDefine modeOneDefines[] = {{"METALLIC_MATERIAL_BINNING_MODE", "1"}};
+    const SlangMacroDefine countModeDefines[][1] = {
+        {{"METALLIC_MATERIAL_BINNING_MODE", "1"}},
+        {{"METALLIC_MATERIAL_BINNING_MODE", "4"}},
+        {{"METALLIC_MATERIAL_BINNING_MODE", "7"}},
+        {{"METALLIC_MATERIAL_BINNING_MODE", "8"}},
+    };
+    const char* countDebugNames[] = {
+        "materialBinningCountMain",
+        "materialBinningCountPixelMain",
+        "materialBinningCountPixelVoxelSplitMain",
+        "materialBinningCountPixelVoxelSplitTrustedMain",
+    };
     const SlangMacroDefine modeFourDefines[] = {{"METALLIC_MATERIAL_BINNING_MODE", "4"}};
     const SlangMacroDefine classifyModeDefines[][1] = {
         {{"METALLIC_MATERIAL_BINNING_MODE", "0"}},
@@ -162,9 +187,8 @@ Result<MaterialBinningResult> MaterialBinning::record(
     };
     queueKernel(resetProgram_, "materialBinningResetMain", "materialBinningResetMain", {});
     if (twoPass) {
-        queueKernel(countPrograms_[pixelVariant], "materialBinningCountMain",
-            pixelMode ? "materialBinningCountPixelMain" : "materialBinningCountMain",
-            pixelMode ? std::span<const SlangMacroDefine>(modeFourDefines) : std::span<const SlangMacroDefine>(modeOneDefines));
+        queueKernel(countPrograms_[countVariant], "materialBinningCountMain",
+            countDebugNames[countVariant], countModeDefines[countVariant]);
         queueKernel(allocateProgram_, "materialBinningAllocateMain", "materialBinningAllocateMain", {});
     }
     queueKernel(classifyPrograms_[classifyMode], "materialBinningClassifyMain",
@@ -363,7 +387,7 @@ Result<MaterialBinningResult> MaterialBinning::record(
     const uint32_t ctaRows = (static_cast<uint32_t>(rows) + 1u) / 2u;
     if (auto step = dispatchStage(resetProgram_, binGroupsX, 1u); !step) { return makeError(step.error()); }
     if (twoPass) {
-        if (auto step = dispatchStage(countPrograms_[pixelVariant], ctaCols, ctaRows); !step) { return makeError(step.error()); }
+        if (auto step = dispatchStage(countPrograms_[countVariant], ctaCols, ctaRows); !step) { return makeError(step.error()); }
         if (auto step = dispatchStage(allocateProgram_, 1u, 1u); !step) { return makeError(step.error()); }
     }
     if (auto step = dispatchStage(classifyPrograms_[classifyMode], ctaCols, ctaRows); !step) { return makeError(step.error()); }

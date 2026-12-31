@@ -76,7 +76,7 @@ float rasterHandedness(GPUDrivenPreviewInstance instance)
 
 #if METALLIC_REALTIME_DEFERRED && !METALLIC_DEFERRED_TRIANGLE_ONLY
 bool reconstructStreamVoxelSurface(uint2 pixel, uint recordIndex, uint triangleIndex, Ray ray, ScenePathTracePush push,
-    out HitInfo hit, out float3 previousPosition, out bool isAlphaBlend, out float outDeviceDepth)
+    ViewConstants view, out HitInfo hit, out float3 previousPosition, out bool isAlphaBlend, out float outDeviceDepth)
 {
     hit = (HitInfo)0;
     previousPosition = 0.0f;
@@ -141,7 +141,6 @@ bool reconstructStreamVoxelSurface(uint2 pixel, uint recordIndex, uint triangleI
     float3 cw3 = float3(inst.currWorld3[0], inst.currWorld3[1], inst.currWorld3[2]);
 
     outDeviceDepth = gVisDecodeVisibilityDepth.Load(int3(pixel, 0));
-    ViewConstants view = sceneView();
     hit.t = max(rasterRayDistanceFromDepth(outDeviceDepth, ray, view), 0.0);
     hit.position = ray.origin + ray.direction * hit.t;
     previousPosition = hit.position;
@@ -184,21 +183,16 @@ bool reconstructStreamVoxelSurface(uint2 pixel, uint recordIndex, uint triangleI
     }
 
     // Coherence-scaled leaf-scale normal distribution:
-    // 1) World-anchored per-voxel deterministic tilt preserves crisp foliage structure
-    //    across the triangle->voxel boundary without swimming under camera motion.
-    // 2) When TAA/DLSS-SR jitter is active (view.frame.z != 0u), a bounded UE6-style
-    //    SGGX visible-normal (SGGX_Dvis) R2 temporal phase sample integrates the sub-voxel
-    //    microflake cone smoothly over 8-16 frames while guaranteeing dot(N, V) >= 0.
+    // World-anchored per-voxel deterministic tilt preserves crisp foliage structure
+    // across the triangle->voxel boundary without swimming under camera motion.
     uint coherenceU8 = (attrMeta >> 24u) & 0xffu;
     float spreadNorm = (coherenceU8 > 0u && coherenceU8 < 215u)
         ? saturate((215.0 - float(coherenceU8)) * (1.0 / 165.0))
         : 0.0;
-    uint voxelHash = 0u;
     if (spreadNorm > 0.0) {
         int3 gCoord = brick.startPos + int3(int(vx), int(vy), int(vz));
         uint h = uint(gCoord.x * 73856093) ^ uint(gCoord.y * 19349663) ^ uint(gCoord.z * 83492791);
         h = (h ^ (h >> 13u)) * 1274126177u;
-        voxelHash = h;
         float3 jitterN = float3(
             float(h & 255u) * (1.0 / 127.5) - 1.0,
             float((h >> 8u) & 255u) * (1.0 / 127.5) - 1.0,
@@ -224,23 +218,28 @@ bool reconstructStreamVoxelSurface(uint2 pixel, uint recordIndex, uint triangleI
     // Match triangle ray-cone texture MIP footprint using the baked per-cluster local
     // UV-to-world density (0.5 * log2(uvArea / localTriArea)) minus log2(instScale).
     // Legacy/synthetic clusters without baked UV density fall back to voxelSize heuristic.
-    float instScale = max(length(cw0), max(length(cw1), length(cw2)));
-    float worldVoxelSize = max(cluster.voxelSize * instScale, 1e-4);
+    float instScaleSq = max(dot(cw0, cw0), max(dot(cw1, cw1), dot(cw2, cw2)));
     if ((cluster.flags & kStreamVoxelClusterFlagHasUvDensity) != 0u) {
-        hit.rayConeLodConstant = cluster.uvDensityLodConstant - log2(max(instScale, 1e-4));
+        hit.rayConeLodConstant = cluster.uvDensityLodConstant - 0.5 * log2(max(instScaleSq, 1e-8));
     } else {
+        float worldVoxelSize = max(cluster.voxelSize * sqrt(max(instScaleSq, 0.0)), 1e-4);
         hit.rayConeLodConstant = clamp(0.5 + 0.5 * log2(max(worldVoxelSize, 0.05)), -1.0, 1.5);
     }
 
     // Encode voxel marker + sub-voxel normal spread in hit.tangent.w in [0.0, 0.49]
     // (triangle hits always use +/-1.0) so OpenPBRSurface bypasses tangent-space normal
     // maps on voxels and widens macro GGX roughness consistently with normal-mapped leaves.
-    float3 refAxis = abs(worldNormal.z) < 0.999 ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
-    float3 tangent = Metallic::safeNormalize(cross(refAxis, worldNormal), float3(1.0, 0.0, 0.0));
     float voxelCoherence = coherenceU8 > 0u ? (float(coherenceU8) * (1.0 / 255.0)) : 1.0;
     float voxelTangentTag = 0.49 * saturate(1.0 - voxelCoherence);
+#if METALLIC_DEFERRED_VOXEL_ONLY && METALLIC_DEFERRED_FAST_PATH
+    hit.tangent = float4(1.0, 0.0, 0.0, voxelTangentTag);
+    hit.bitangent = float3(0.0, 1.0, 0.0);
+#else
+    float3 refAxis = abs(worldNormal.z) < 0.999 ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
+    float3 tangent = Metallic::safeNormalize(cross(refAxis, worldNormal), float3(1.0, 0.0, 0.0));
     hit.tangent = float4(tangent, voxelTangentTag);
     hit.bitangent = cross(worldNormal, tangent) * push.bitangentFlip;
+#endif
 
     uint matIdx = inst.materialOverrideIndex != kStreamVoxelInvalidIndex
         ? inst.materialOverrideIndex
@@ -254,7 +253,7 @@ bool reconstructStreamVoxelSurface(uint2 pixel, uint recordIndex, uint triangleI
 #endif
 
 public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangleIndex, Ray ray, ScenePathTracePush push,
-    out HitInfo hit, out float3 previousPosition, out bool isAlphaBlend, out float outDeviceDepth,
+    ViewConstants view, out HitInfo hit, out float3 previousPosition, out bool isAlphaBlend, out float outDeviceDepth,
     bool allowDomain = true, bool clampBarycentrics = false)
 {
     hit = (HitInfo)0;
@@ -262,11 +261,11 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
     isAlphaBlend = false;
     outDeviceDepth = -1.0f;
 #if METALLIC_REALTIME_DEFERRED && METALLIC_DEFERRED_VOXEL_ONLY
-    return reconstructStreamVoxelSurface(pixel, recordIndex, triangleIndex, ray, push, hit, previousPosition, isAlphaBlend, outDeviceDepth);
+    return reconstructStreamVoxelSurface(pixel, recordIndex, triangleIndex, ray, push, view, hit, previousPosition, isAlphaBlend, outDeviceDepth);
 #else
 #if METALLIC_REALTIME_DEFERRED && !METALLIC_DEFERRED_TRIANGLE_ONLY
     if (isStreamVoxelRecord(recordIndex)) {
-        return reconstructStreamVoxelSurface(pixel, recordIndex, triangleIndex, ray, push, hit, previousPosition, isAlphaBlend, outDeviceDepth);
+        return reconstructStreamVoxelSurface(pixel, recordIndex, triangleIndex, ray, push, view, hit, previousPosition, isAlphaBlend, outDeviceDepth);
     }
 #endif
     VisibleClusterRecord record;
@@ -286,7 +285,9 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
         (METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION != 0);
     GPUDrivenPreviewInstance instance = (GPUDrivenPreviewInstance)0;
     if (isAssemblyPart) {
+#if !METALLIC_DEFERRED_FAST_PATH
         instance.identity = gVisDecodeRasterInstances[record.instanceIndex].identity;
+#endif
         instance.world0 = activeGroup.world0;
         instance.world1 = activeGroup.world1;
         instance.world2 = activeGroup.world2;
@@ -373,7 +374,7 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
     if (hasDomain) {
         domain = gVisDecodeRasterDomain.Load(int3(pixel, 0));
         outDeviceDepth = gVisDecodeVisibilityDepth.Load(int3(pixel, 0));
-        hit.t = rasterRayDistanceFromDepth(outDeviceDepth, ray, sceneView());
+        hit.t = rasterRayDistanceFromDepth(outDeviceDepth, ray, view);
         hit.position = ray.origin + ray.direction * hit.t;
         hit.geometryNormal = domainNormal(domain.w);
         // The displaced triangle supplies the shading frame in place of base-mesh normals.
@@ -579,10 +580,17 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
 }
 
 public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangleIndex, Ray ray, ScenePathTracePush push,
+    out HitInfo hit, out float3 previousPosition, out bool isAlphaBlend, out float outDeviceDepth,
+    bool allowDomain = true, bool clampBarycentrics = false)
+{
+    return reconstructStreamSurface(pixel, recordIndex, triangleIndex, ray, push, sceneView(), hit, previousPosition, isAlphaBlend, outDeviceDepth, allowDomain, clampBarycentrics);
+}
+
+public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangleIndex, Ray ray, ScenePathTracePush push,
     out HitInfo hit, out float3 previousPosition, out bool isAlphaBlend, bool allowDomain = true, bool clampBarycentrics = false)
 {
     float ignoredDepth;
-    return reconstructStreamSurface(pixel, recordIndex, triangleIndex, ray, push, hit, previousPosition, isAlphaBlend, ignoredDepth, allowDomain, clampBarycentrics);
+    return reconstructStreamSurface(pixel, recordIndex, triangleIndex, ray, push, sceneView(), hit, previousPosition, isAlphaBlend, ignoredDepth, allowDomain, clampBarycentrics);
 }
 
 public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangleIndex, Ray ray, ScenePathTracePush push,
@@ -590,10 +598,10 @@ public bool reconstructStreamSurface(uint2 pixel, uint recordIndex, uint triangl
 {
     bool isAlphaBlend;
     float ignoredDepth;
-    return reconstructStreamSurface(pixel, recordIndex, triangleIndex, ray, push, hit, previousPosition, isAlphaBlend, ignoredDepth);
+    return reconstructStreamSurface(pixel, recordIndex, triangleIndex, ray, push, sceneView(), hit, previousPosition, isAlphaBlend, ignoredDepth);
 }
 
-public bool reconstructVisibilitySurface(uint2 pixel, Ray ray, ScenePathTracePush push, out HitInfo hit,
+public bool reconstructVisibilitySurface(uint2 pixel, Ray ray, ScenePathTracePush push, ViewConstants view, out HitInfo hit,
     out float3 previousPosition, out bool isAlphaBlend, out float outDeviceDepth)
 {
     hit = (HitInfo)0;
@@ -602,7 +610,13 @@ public bool reconstructVisibilitySurface(uint2 pixel, Ray ray, ScenePathTracePus
     outDeviceDepth = -1.0f;
     uint recordIndex, triangleIndex;
     if (!unpackVisibilityId(gVisDecodeVisibility.Load(int3(pixel, 0)), recordIndex, triangleIndex)) { return false; }
-    return reconstructStreamSurface(pixel, recordIndex, triangleIndex, ray, push, hit, previousPosition, isAlphaBlend, outDeviceDepth);
+    return reconstructStreamSurface(pixel, recordIndex, triangleIndex, ray, push, view, hit, previousPosition, isAlphaBlend, outDeviceDepth);
+}
+
+public bool reconstructVisibilitySurface(uint2 pixel, Ray ray, ScenePathTracePush push, out HitInfo hit,
+    out float3 previousPosition, out bool isAlphaBlend, out float outDeviceDepth)
+{
+    return reconstructVisibilitySurface(pixel, ray, push, sceneView(), hit, previousPosition, isAlphaBlend, outDeviceDepth);
 }
 
 public bool reconstructVisibilitySurface(uint2 pixel, Ray ray, ScenePathTracePush push, out HitInfo hit,
