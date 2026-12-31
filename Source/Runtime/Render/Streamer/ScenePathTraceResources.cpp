@@ -246,6 +246,11 @@ public:
         pageByteSize_ = std::clamp(bytes, kMinUploadBatchByteLimit, kMaxUploadBatchByteLimit);
     }
 
+    void setMemoryLocation(MemoryLocation location)
+    {
+        memoryLocation_ = location;
+    }
+
     uint64_t pageByteSize() const noexcept { return pageByteSize_; }
 
     Result<> upload(
@@ -304,7 +309,7 @@ public:
             Result<> result = device.createBuffer(BufferDesc{
                     .size = pageSize,
                     .usage = BufferUsageBits::TransferSource,
-                    .memoryLocation = MemoryLocation::HostUpload,
+                    .memoryLocation = memoryLocation_,
                     .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Copy,
                 }).transform([&](auto rhiValue) { buffer = std::move(rhiValue); });
             if (!result || buffer == nullptr) {
@@ -354,6 +359,19 @@ public:
         completed.pages_.clear();
     }
 
+    void resetCursors(uint64_t maxRetainedBytes = UINT64_MAX)
+    {
+        uint64_t kept = 0;
+        std::erase_if(pages_, [&](const std::unique_ptr<Page>& page) {
+            if (kept + page->capacity <= maxRetainedBytes) {
+                page->cursor = 0;
+                kept += page->capacity;
+                return false;
+            }
+            return true;
+        });
+    }
+
     uint64_t allocatedBytes() const
     {
         uint64_t bytes = 0;
@@ -398,6 +416,7 @@ private:
     }
 
     uint64_t pageByteSize_ = kDefaultPageByteSize;
+    MemoryLocation memoryLocation_ = MemoryLocation::HostUpload;
     std::vector<std::unique_ptr<Page>> pages_;
 };
 
@@ -1299,6 +1318,187 @@ private:
     std::vector<std::jthread> workers_;
 };
 
+// Persistent background decoder for runtime texture mip migrations. Reuses
+// worker thread(s), Ktx2MipReader / ZSTD_DCtx, and cached decode scratch across
+// batches, and copies decoded mip payloads directly into pre-allocated mapped
+// staging memory off the main thread.
+class Ktx2MigrationDecoder {
+public:
+    struct JobRequest {
+        Ktx2TextureInfo info;
+        uint32_t firstMip = 0;
+        uint8_t* stagingMapped = nullptr;
+        std::vector<ScenePathTraceTextureMipUpload> mipUploads;
+    };
+
+    struct JobResult {
+        bool ready = false;
+        std::string error;
+        double workerMs = 0.0;
+    };
+
+    Ktx2MigrationDecoder() = default;
+    Ktx2MigrationDecoder(const Ktx2MigrationDecoder&) = delete;
+    Ktx2MigrationDecoder& operator=(const Ktx2MigrationDecoder&) = delete;
+
+    ~Ktx2MigrationDecoder()
+    {
+        cancelBatch();
+        for (auto& worker : workers_) { worker.request_stop(); }
+        cv_.notify_all();
+        workers_.clear();
+    }
+
+    void startBatch(std::vector<JobRequest> requests, uint32_t maxWorkers)
+    {
+        cancelBatch();
+        if (requests.empty()) { return; }
+        const size_t targetWorkers = std::min<size_t>(
+            requests.size(), std::clamp<uint32_t>(maxWorkers, 1u, 2u));
+        while (workers_.size() < targetWorkers) {
+            workers_.emplace_back([this](std::stop_token stop) { workerLoop(stop); });
+        }
+        auto batch = std::make_shared<Batch>();
+        batch->jobs.reserve(requests.size());
+        for (auto& req : requests) {
+            batch->jobs.push_back(Job{.request = std::move(req)});
+        }
+        {
+            std::lock_guard lock(mutex_);
+            activeBatch_ = std::move(batch);
+        }
+        cv_.notify_all();
+    }
+
+    const JobResult* front() const
+    {
+        std::lock_guard lock(mutex_);
+        if (!activeBatch_ || activeBatch_->consumed >= activeBatch_->jobs.size()) { return nullptr; }
+        const auto& job = activeBatch_->jobs[activeBatch_->consumed];
+        return job.result.ready ? &job.result : nullptr;
+    }
+
+    void pop()
+    {
+        std::lock_guard lock(mutex_);
+        if (activeBatch_ && activeBatch_->consumed < activeBatch_->jobs.size()) {
+            ++activeBatch_->consumed;
+        }
+    }
+
+    void finishBatch()
+    {
+        std::shared_ptr<Batch> remaining;
+        {
+            std::lock_guard lock(mutex_);
+            if (!activeBatch_) { return; }
+            if (activeBatch_->inFlightWorkers == 0 && activeBatch_->consumed >= activeBatch_->jobs.size()) {
+                activeBatch_.reset();
+                return;
+            }
+            remaining = std::move(activeBatch_);
+            remaining->cancelled.store(true, std::memory_order_release);
+        }
+        cv_.notify_all();
+        std::unique_lock lock(mutex_);
+        cv_.wait(lock, [&] { return remaining->inFlightWorkers == 0; });
+    }
+
+    void cancelBatch()
+    {
+        std::shared_ptr<Batch> batch;
+        {
+            std::lock_guard lock(mutex_);
+            batch = std::move(activeBatch_);
+            if (batch) {
+                batch->cancelled.store(true, std::memory_order_release);
+            }
+        }
+        if (!batch) { return; }
+        cv_.notify_all();
+        std::unique_lock lock(mutex_);
+        cv_.wait(lock, [&] { return batch->inFlightWorkers == 0; });
+    }
+
+private:
+    struct Job {
+        JobRequest request;
+        JobResult result;
+    };
+
+    struct Batch {
+        std::vector<Job> jobs;
+        size_t next = 0;
+        size_t consumed = 0;
+        uint32_t inFlightWorkers = 0;
+        std::atomic<bool> cancelled{false};
+    };
+
+    void workerLoop(std::stop_token stop)
+    {
+        Ktx2MipReader reader;
+        std::vector<uint8_t> mipScratch;
+        for (;;) {
+            std::shared_ptr<Batch> batch;
+            size_t index = 0;
+            {
+                std::unique_lock lock(mutex_);
+                cv_.wait(lock, stop, [&] {
+                    return activeBatch_ &&
+                        !activeBatch_->cancelled.load(std::memory_order_relaxed) &&
+                        activeBatch_->next < activeBatch_->jobs.size();
+                });
+                if (stop.stop_requested()) { return; }
+                batch = activeBatch_;
+                index = batch->next++;
+                ++batch->inFlightWorkers;
+            }
+            auto& job = batch->jobs[index];
+            auto& result = job.result;
+            const auto begin = SceneResourceLogClock::now();
+            try {
+                const uint32_t first = job.request.firstMip;
+                if (job.request.stagingMapped == nullptr ||
+                    first >= job.request.info.levels.size() ||
+                    job.request.mipUploads.size() != job.request.info.levels.size() - first) {
+                    result.error = "Invalid KTX2 migration staging target";
+                } else if (reader.open(job.request.info, result.error)) {
+                    const uint32_t mipCount = uint32_t(job.request.info.levels.size()) - first;
+                    for (uint32_t mip = 0; mip < mipCount; ++mip) {
+                        if (stop.stop_requested() || batch->cancelled.load(std::memory_order_acquire)) { break; }
+                        // Decode into cached RAM so Zstd back-references never read write-combined staging.
+                        if (!reader.decode(first + mip, mipScratch, result.error)) { break; }
+                        const auto& upload = job.request.mipUploads[mip];
+                        if (mipScratch.size() != upload.byteSize) {
+                            result.error = "Decoded KTX2 mip size mismatch for migration staging";
+                            break;
+                        }
+                        std::memcpy(job.request.stagingMapped + upload.bufferOffset,
+                            mipScratch.data(), mipScratch.size());
+                    }
+                }
+            } catch (const std::exception& exception) {
+                result.error = exception.what();
+            } catch (...) {
+                result.error = "KTX2 migration decode failed with an unknown exception";
+            }
+            reader.close();
+            result.workerMs = sceneResourceElapsedMilliseconds(begin);
+            {
+                std::lock_guard lock(mutex_);
+                result.ready = true;
+                --batch->inFlightWorkers;
+            }
+            cv_.notify_all();
+        }
+    }
+
+    mutable std::mutex mutex_;
+    std::condition_variable_any cv_;
+    std::shared_ptr<Batch> activeBatch_;
+    std::vector<std::jthread> workers_;
+};
+
 Result<> createMaterialTexture(
     Device& device,
     SceneUploadStagingArena& stagingArena,
@@ -1959,29 +2159,58 @@ struct ScenePathTraceResources::Impl {
     };
     struct RetiredTexture { std::weak_ptr<Texture> texture; uint64_t bytes = 0; };
     struct TextureRequest { uint32_t image = 0, slot = 0, mip = 0; uint64_t bytes = 0; };
-    struct TextureMigration {
-        std::vector<TextureRequest> requests;
-        std::vector<ScenePathTraceMaterialTexture> textures;
-        std::unique_ptr<Ktx2TexturePrefetch> decode;
+    struct StagedMigrationTexture {
+        std::shared_ptr<Buffer> uploadBuffer;
+        uint64_t uploadBufferOffset = 0;
+        uint64_t uploadAllocationSize = 0;
+        std::vector<ScenePathTraceTextureMipUpload> mipUploads;
+    };
+    struct TextureMigrationUploadResources {
+        static constexpr uint64_t kMaxStagingPageBytes = 8ull * 1024 * 1024;
+        static constexpr uint64_t kMaxRetainedStagingBytes = 24ull * 1024 * 1024;
+        static constexpr uint64_t kIdleStagingReleaseFrames = 240;
+
         SceneUploadStagingArena staging;
-        Ktx2MipReader reader;
-        std::vector<uint8_t> scratch;
         std::unique_ptr<CommandPool> pool;
         std::unique_ptr<CommandBuffer> commands;
         RenderFrameContext frame;
         QueueSubmissionTracker tracker;
+        std::unique_ptr<TimestampQueryPool> timestamps;
+        uint64_t idleFrames = 0;
+
+        TextureMigrationUploadResources()
+        {
+            staging.setPageByteSize(kMaxStagingPageBytes);
+            // Keep runtime texture migration staging in host memory rather than
+            // device-local BAR so persistent/reused upload pages never consume
+            // VRAM or trigger WDDM device-local residency stalls.
+            staging.setMemoryLocation(MemoryLocation::HostCached);
+        }
+
+        void reset()
+        {
+            (void)frame.wait();
+            commands.reset();
+            (void)frame.reset();
+            timestamps.reset();
+            (void)tracker.reset();
+            pool.reset();
+            staging.clear();
+            idleFrames = 0;
+        }
+    };
+    struct TextureMigration {
+        std::vector<TextureRequest> requests;
+        std::vector<StagedMigrationTexture> staged;
+        std::vector<ScenePathTraceMaterialTexture> textures;
         bool submitted = false;
         uint64_t requestedFrame = 0, submittedFrame = 0;
         SceneResourceLogClock::time_point submittedAt;
-        std::unique_ptr<TimestampQueryPool> timestamps;
-        ~TextureMigration()
-        {
-            if (submitted) { (void)frame.wait(); }
-            commands.reset();
-            (void)frame.reset();
-        }
     };
+    TextureMigrationUploadResources migrationUpload;
+    std::unique_ptr<Ktx2MigrationDecoder> migrationDecoder;
     std::unique_ptr<TextureMigration> textureMigration;
+    std::vector<std::vector<uint64_t>> ktxMipAllocationBytes;
     std::vector<TextureFeedback> textureFeedback;
     std::vector<TextureFeedbackBuffers> freeTextureFeedback;
     std::vector<RetiredTexture> retiredTextures;
@@ -2029,6 +2258,12 @@ struct ScenePathTraceResources::Impl {
         textureHits.assign(ktxImages.size(), 0);
         textureLastSeen.assign(ktxImages.size(), 0);
         textureLastChanged.assign(ktxImages.size(), 0);
+        ktxMipAllocationBytes.assign(ktxImages.size(), {});
+        const uint64_t migrationPageBytes = std::clamp(
+            textureStats.budgetBytes / 16,
+            kMinUploadBatchByteLimit,
+            TextureMigrationUploadResources::kMaxStagingPageBytes);
+        migrationUpload.staging.setPageByteSize(migrationPageBytes);
         textureMipTransitions.resize(ktxFirstMips.size());
         for (size_t image = 0; image < ktxFirstMips.size(); ++image) {
             textureMipTransitions[image].reset(ktxFirstMips[image]);
@@ -2043,9 +2278,24 @@ struct ScenePathTraceResources::Impl {
         refreshTextureGeneration();
     }
 
+    void abortTextureMigration()
+    {
+        if (migrationDecoder) { migrationDecoder->cancelBatch(); }
+        if (textureMigration && textureMigration->submitted) { (void)migrationUpload.frame.wait(); }
+        textureMigration.reset();
+        migrationUpload.reset();
+        textureStats.pendingImages = 0;
+        textureStats.pendingAllocationBytes = 0;
+    }
+
     void resetTextureStreaming()
     {
-        textureMigration.reset(); // Cancel/join CPU work and wait only during teardown.
+        // Stop/join persistent decode workers before releasing any staging buffers.
+        migrationDecoder.reset();
+        if (textureMigration && textureMigration->submitted) { (void)migrationUpload.frame.wait(); }
+        textureMigration.reset();
+        migrationUpload.reset();
+        ktxMipAllocationBytes.clear();
         textureFeedback.clear(); freeTextureFeedback.clear();
         retiredTextures.clear();
         emptyTextureFeedback = {};
@@ -2061,6 +2311,28 @@ struct ScenePathTraceResources::Impl {
         textureTransitionsFrozen = false;
         waveHistogramStats = {};
         streamingFrame = lastFeedbackFrame = nextTextureRetry = 0;
+    }
+
+    uint64_t cachedKtxMipAllocationBytes(uint32_t image, uint32_t mip)
+    {
+        if (image >= ktxImages.size() || !ktxImages[image] || mip >= ktxImages[image]->levels.size()) {
+            return 0;
+        }
+        if (ktxMipAllocationBytes.size() != ktxImages.size()) {
+            ktxMipAllocationBytes.assign(ktxImages.size(), {});
+        }
+        auto& perMip = ktxMipAllocationBytes[image];
+        if (perMip.empty()) {
+            perMip.assign(ktxImages[image]->levels.size(), 0);
+        }
+        if (perMip[mip] == 0) {
+            uint64_t bytes = 0;
+            if (device->textureAllocationSize(ktxImages[image]->textureDesc(mip))
+                    .transform([&](auto rhiValue) { bytes = std::move(rhiValue); })) {
+                perMip[mip] = bytes;
+            }
+        }
+        return perMip[mip];
     }
 
     void consumeTextureFeedback(bool consumeDemand = true)
@@ -2124,7 +2396,7 @@ struct ScenePathTraceResources::Impl {
         if (!textureMigration) { return {}; }
         auto& migration = *textureMigration;
         if (migration.submitted) {
-            if (!migration.frame.completion().isComplete()) { return {}; }
+            if (!migrationUpload.frame.completion().isComplete()) { return {}; }
             phase.next("Resolve upload timestamps");
             TextureUploadProfile upload;
             upload.sequence = textureStats.lastUpload.sequence + 1;
@@ -2134,17 +2406,17 @@ struct ScenePathTraceResources::Impl {
             upload.images = uint32_t(migration.textures.size());
             for (const auto& image : migration.textures) { upload.bytes += image.byteSize; }
             upload.completionObservedMilliseconds = sceneResourceElapsedMilliseconds(migration.submittedAt);
-            if (migration.timestamps) {
+            if (migrationUpload.timestamps) {
                 TimestampQueryResult values[2];
-                const auto queryResult = migration.timestamps->readResults(0, {values, 2});
+                const auto queryResult = migrationUpload.timestamps->readResults(0, {values, 2});
                 if (queryResult && values[0].available && values[1].available) {
                     upload.gpuTimingAvailable = true;
-                    upload.gpuMilliseconds = migration.timestamps->durationMilliseconds(values[0].value, values[1].value);
+                    upload.gpuMilliseconds = migrationUpload.timestamps->durationMilliseconds(values[0].value, values[1].value);
                 }
             }
             textureStats.lastUpload = upload;
             phase.next("Publish texture generation");
-            texturePublication = migration.frame.completion();
+            texturePublication = migrationUpload.frame.completion();
             for (size_t i = 0; i < migration.requests.size(); ++i) {
                 const auto& request = migration.requests[i];
                 auto& old = materialTextures[request.slot];
@@ -2165,48 +2437,87 @@ struct ScenePathTraceResources::Impl {
                 streamingFrame - migration.requestedFrame);
             refreshTextureGeneration();
             textureMigration.reset();
+            (void)migrationUpload.frame.reset();
+            migrationUpload.staging.resetCursors(TextureMigrationUploadResources::kMaxRetainedStagingBytes);
+            migrationUpload.idleFrames = 0;
             textureStats.pendingImages = 0; textureStats.pendingAllocationBytes = 0;
             return {};
         }
         phase.next("Prepare images and staging");
         const auto prepareStarted = SceneResourceLogClock::now();
         Result<> result;
-        // Consume ready jobs only; cap image count/bytes at scheduling and spend
-        // at most one millisecond preparing a batch per tick (one image may overrun).
+        bool budgetChecked = false;
+        bool budgetEnabled = false;
+        uint64_t remainingAvailableBytes = 0;
+        // Consume ready jobs only; workers already copied decoded payloads into
+        // persistent Host staging, so main-thread prep only creates Device images.
         while (migration.textures.size() != migration.requests.size()) {
-            // Ordered prefetch consumption is nonblocking; at most eight small tails.
-            const auto* decoded = migration.decode->front();
+            const auto* decoded = migrationDecoder ? migrationDecoder->front() : nullptr;
             if (!decoded) { return {}; }
             if (!decoded->error.empty()) { return makeError(Error::Failure); }
-            const auto& request = migration.requests[migration.textures.size()];
-            const auto budget = device->memoryBudget();
-            if (budget.policy.enabled && request.bytes > budget.availableBytes) { return makeError(Error::OutOfMemory); }
+            const size_t textureIndex = migration.textures.size();
+            const auto& request = migration.requests[textureIndex];
+            if (!budgetChecked) {
+                const auto budget = device->memoryBudget();
+                budgetEnabled = budget.policy.enabled;
+                remainingAvailableBytes = budget.availableBytes;
+                budgetChecked = true;
+            }
+            if (budgetEnabled && request.bytes > remainingAvailableBytes) { return makeError(Error::OutOfMemory); }
+            const auto& info = *ktxImages[request.image];
+            const auto desc = info.textureDesc(request.mip);
+            auto& staged = migration.staged[textureIndex];
             ScenePathTraceMaterialTexture texture;
-            SceneTextureLoadTiming timing;
-            std::string log;
-            result = createKtxMaterialTexture(*device, migration.staging, migration.reader, migration.scratch,
-                timing, *ktxImages[request.image], request.mip, texture, log, decoded);
+            texture.width = desc.width;
+            texture.height = desc.height;
+            texture.mipCount = desc.mipCount;
+            texture.sourceWidth = info.width;
+            texture.sourceHeight = info.height;
+            texture.sourceMipCount = uint32_t(info.levels.size());
+            texture.residentFirstMip = request.mip;
+            texture.format = desc.format;
+            texture.byteSize = info.tailBytes(request.mip);
+            texture.mipUploads = std::move(staged.mipUploads);
+            texture.uploadBuffer = std::move(staged.uploadBuffer);
+            texture.uploadBufferOffset = staged.uploadBufferOffset;
+            texture.uploadAllocationSize = staged.uploadAllocationSize;
+            result = createSharedTexture(*device, desc, texture.texture);
+            if (!result) { return result; }
+            result = createSharedTextureView(*device, *texture.texture,
+                {.format = desc.format, .range = {.mipCount = desc.mipCount}, .swizzle = info.swizzle}, texture.view);
             if (!result) { return result; }
             // Validate the actual requirement as well as the pre-allocation estimate.
-            if (texture.texture->allocationSize() > request.bytes) { return makeError(Error::OutOfMemory); }
+            const uint64_t allocatedBytes = texture.texture->allocationSize();
+            if (allocatedBytes > request.bytes) { return makeError(Error::OutOfMemory); }
+            texture.uploadBuffer->flush({texture.uploadBufferOffset, texture.uploadAllocationSize});
+            if (budgetEnabled) {
+                remainingAvailableBytes -= std::min(remainingAvailableBytes, allocatedBytes);
+            }
             migration.textures.push_back(std::move(texture));
-            migration.decode->pop();
+            migrationDecoder->pop();
             if (migration.textures.size() != migration.requests.size() &&
                 sceneResourceElapsedMilliseconds(prepareStarted) >= 1.0) { return {}; }
         }
         phase.next("Release decode workers");
-        migration.decode.reset();
+        if (migrationDecoder) { migrationDecoder->finishBatch(); }
         phase.next("Upload command setup");
-        if (!(result = device->createCommandPool(*graphicsQueue).transform([&](auto rhiValue) { migration.pool = std::move(rhiValue); })) ||
-            !(result = migration.pool->createCommandBuffer().transform([&](auto rhiValue) { migration.commands = std::move(rhiValue); })) ||
-            !(result = migration.tracker.initialize(*device, *graphicsQueue)) ||
-            !(result = migration.frame.begin(streamingFrame)) ||
-            !(result = migration.commands->begin(migration.frame.submissionContext()))) { return result; }
-        if (graphicsQueue->timestampValidBits() != 0) {
-            if (device->createTimestampQueryPool(*graphicsQueue, {.queryCount=2}).transform([&](auto rhiValue) { migration.timestamps = std::move(rhiValue); })) {
-                if (!(result = migration.commands->resetTimestampQueries(*migration.timestamps, 0, 2)) ||
-                    !(result = migration.commands->writeTimestamp(*migration.timestamps, 0, PipelineStageBits::TopOfPipe))) { return result; }
+        if (!migrationUpload.pool) {
+            if (!(result = device->createCommandPool(*graphicsQueue).transform([&](auto rhiValue) { migrationUpload.pool = std::move(rhiValue); })) ||
+                !(result = migrationUpload.pool->createCommandBuffer().transform([&](auto rhiValue) { migrationUpload.commands = std::move(rhiValue); })) ||
+                !(result = migrationUpload.tracker.initialize(*device, *graphicsQueue))) { return result; }
+            if (graphicsQueue->timestampValidBits() != 0) {
+                (void)device->createTimestampQueryPool(*graphicsQueue, {.queryCount = 2}).transform([&](auto rhiValue) {
+                    migrationUpload.timestamps = std::move(rhiValue);
+                });
             }
+        } else {
+            if (!(result = migrationUpload.pool->reset())) { return result; }
+        }
+        if (!(result = migrationUpload.frame.begin(streamingFrame)) ||
+            !(result = migrationUpload.commands->begin(migrationUpload.frame.submissionContext()))) { return result; }
+        if (migrationUpload.timestamps) {
+            if (!(result = migrationUpload.commands->resetTimestampQueries(*migrationUpload.timestamps, 0, 2)) ||
+                !(result = migrationUpload.commands->writeTimestamp(*migrationUpload.timestamps, 0, PipelineStageBits::TopOfPipe))) { return result; }
         }
         phase.next("Record texture copies");
         std::vector<TextureBarrierDesc> toTransferBarriers;
@@ -2225,11 +2536,11 @@ struct ScenePathTraceResources::Impl {
             });
         }
         if (!toTransferBarriers.empty()) {
-            if (auto commandResult = migration.commands->synchronize({.textures = toTransferBarriers}); !commandResult) { return commandResult; }
+            if (auto commandResult = migrationUpload.commands->synchronize({.textures = toTransferBarriers}); !commandResult) { return commandResult; }
         }
         for (auto& image : migration.textures) {
             image.state = ResourceState::TransferDestination;
-            if (!(result = recordTextureCopies(*migration.commands, image))) { return result; }
+            if (!(result = recordTextureCopies(*migrationUpload.commands, image))) { return result; }
         }
         std::vector<TextureBarrierDesc> toShaderReadBarriers;
         toShaderReadBarriers.reserve(migration.textures.size());
@@ -2244,15 +2555,15 @@ struct ScenePathTraceResources::Impl {
             });
         }
         if (!toShaderReadBarriers.empty()) {
-            if (auto commandResult = migration.commands->synchronize({.textures = toShaderReadBarriers}); !commandResult) { return commandResult; }
+            if (auto commandResult = migrationUpload.commands->synchronize({.textures = toShaderReadBarriers}); !commandResult) { return commandResult; }
             for (auto& image : migration.textures) { image.state = ResourceState::ShaderRead; }
         }
-        if (migration.timestamps && !(result = migration.commands->writeTimestamp(
-            *migration.timestamps, 1, PipelineStageBits::BottomOfPipe))) { return result; }
-        if (!(result = migration.commands->end())) { return result; }
+        if (migrationUpload.timestamps && !(result = migrationUpload.commands->writeTimestamp(
+            *migrationUpload.timestamps, 1, PipelineStageBits::BottomOfPipe))) { return result; }
+        if (!(result = migrationUpload.commands->end())) { return result; }
         phase.next("Submit texture upload");
-        CommandBuffer* commands[] = {migration.commands.get()};
-        if (!(result = migration.tracker.submit({.commandBuffers = {commands, 1}}, migration.frame))) { return result; }
+        CommandBuffer* commands[] = {migrationUpload.commands.get()};
+        if (!(result = migrationUpload.tracker.submit({.commandBuffers = {commands, 1}}, migrationUpload.frame))) { return result; }
         migration.submitted = true;
         migration.submittedFrame = streamingFrame;
         migration.submittedAt = SceneResourceLogClock::now();
@@ -2263,6 +2574,13 @@ struct ScenePathTraceResources::Impl {
     void scheduleTextureMigration(CPUProfileRecorder* profiler)
     {
         if (textureMigration || streamingFrame < nextTextureRetry) { return; }
+        const auto releaseIdleStaging = [&]() {
+            if (migrationUpload.staging.allocatedBytes() != 0 &&
+                ++migrationUpload.idleFrames >= TextureMigrationUploadResources::kIdleStagingReleaseFrames) {
+                migrationUpload.staging.clear();
+                migrationUpload.idleFrames = 0;
+            }
+        };
         constexpr uint64_t maxBatchBytes = 8ull * 1024 * 1024;
         // Allow a single 2K/4K BC7/BC5 mip tail (up to ~21.3 MiB) to refine when requested.
         constexpr uint64_t maxSingleImageBytes = 24ull * 1024 * 1024;
@@ -2293,8 +2611,8 @@ struct ScenePathTraceResources::Impl {
             // A separate cooldown prevents refine/evict oscillation around a view cut.
             if (streamingFrame - textureLastChanged[image] < std::min(30u, textureColdFrames)) { continue; }
             const uint32_t target = std::max(desiredTextureMips[image], current - 1);
-            uint64_t bytes = 0;
-            if (!device->textureAllocationSize(ktxImages[image]->textureDesc(target)).transform([&](auto rhiValue) { bytes = std::move(rhiValue); })) { continue; }
+            const uint64_t bytes = cachedKtxMipAllocationBytes(image, target);
+            if (bytes == 0) { continue; }
             if (bytes > maxSingleImageBytes || Ktx2TexturePrefetch::requiredBytes(*ktxImages[image], target) > kTexturePrefetchBytes) { continue; }
             const uint64_t oldBytes = materialTextures[slot].texture->allocationSize();
             // A resident set can be below steadyBudget while the next real
@@ -2315,10 +2633,14 @@ struct ScenePathTraceResources::Impl {
                 const uint64_t coldFrames = std::min(30u, textureColdFrames);
                 if (current >= base || streamingFrame - textureLastSeen[image] < coldFrames ||
                     streamingFrame - textureLastChanged[image] < coldFrames) { continue; }
-                uint64_t bytes = 0;
-                if (!device->textureAllocationSize(ktxImages[image]->textureDesc(base)).transform([&](auto rhiValue) { bytes = std::move(rhiValue); })) { continue; }
+                const uint64_t bytes = cachedKtxMipAllocationBytes(image, base);
+                if (bytes == 0) { continue; }
                 candidates.push_back({{image,slot,base,bytes},1e12 + double(materialTextures[slot].texture->allocationSize())});
             }
+        }
+        if (candidates.empty()) {
+            releaseIdleStaging();
+            return;
         }
         phase.next("Sort and admit candidates");
         std::stable_sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.priority > b.priority; });
@@ -2326,11 +2648,10 @@ struct ScenePathTraceResources::Impl {
         uint64_t bytes = 0, cpuBytes = 0;
         uint64_t projected = textureStats.residentAllocationBytes;
         const uint64_t live = projected + textureStats.retiredAllocationBytes;
-        std::vector<Ktx2PrefetchRequest> decode;
         for (const auto& candidate : candidates) {
             const auto& request = candidate.request;
             const uint64_t workingBytes = Ktx2TexturePrefetch::requiredBytes(*ktxImages[request.image], request.mip);
-            const bool singleOversizedFits = decode.empty() && request.bytes <= maxSingleImageBytes;
+            const bool singleOversizedFits = migration->requests.empty() && request.bytes <= maxSingleImageBytes;
             if ((!singleOversizedFits && (request.bytes > maxBatchBytes || bytes + request.bytes > maxBatchBytes)) ||
                 cpuBytes + workingBytes > kTexturePrefetchBytes) { continue; }
             const uint64_t after = projected - materialTextures[request.slot].texture->allocationSize() + request.bytes;
@@ -2339,12 +2660,54 @@ struct ScenePathTraceResources::Impl {
                 (budget.policy.enabled && bytes + request.bytes > budget.availableBytes)) { ++textureStats.budgetDeferrals; continue; }
             bytes += request.bytes; cpuBytes += workingBytes; projected = after;
             migration->requests.push_back(request);
-            decode.push_back({*ktxImages[request.image],request.mip});
-            if (decode.size() == 8) { break; }
+            if (migration->requests.size() == 8) { break; }
         }
-        if (decode.empty()) { return; }
+        if (migration->requests.empty()) {
+            releaseIdleStaging();
+            return;
+        }
         phase.next("Start decode workers");
-        migration->decode = std::make_unique<Ktx2TexturePrefetch>(std::move(decode), std::min(textureLoadWorkers,2u), kTexturePrefetchBytes);
+        migrationUpload.idleFrames = 0;
+        migrationUpload.staging.resetCursors(TextureMigrationUploadResources::kMaxRetainedStagingBytes);
+        const uint64_t alignment = std::max<uint64_t>(16, device->capabilities().textureUploadBufferOffsetAlignment);
+        migration->staged.reserve(migration->requests.size());
+        std::vector<Ktx2MigrationDecoder::JobRequest> decodeJobs;
+        decodeJobs.reserve(migration->requests.size());
+        for (const auto& request : migration->requests) {
+            const auto& info = *ktxImages[request.image];
+            const auto desc = info.textureDesc(request.mip);
+            StagedMigrationTexture staged;
+            staged.mipUploads.reserve(desc.mipCount);
+            uint64_t totalSize = 0;
+            for (uint32_t mip = 0; mip < desc.mipCount; ++mip) {
+                const uint64_t offset = (totalSize + alignment - 1) / alignment * alignment;
+                const uint64_t mipBytes = info.levels[request.mip + mip].decodedBytes;
+                staged.mipUploads.push_back({offset, std::max(desc.width >> mip, 1u), std::max(desc.height >> mip, 1u), mipBytes});
+                totalSize = offset + mipBytes;
+            }
+            void* mapped = nullptr;
+            std::string stagingLog;
+            const auto stagingResult = migrationUpload.staging.allocate(*device, totalSize, alignment,
+                staged.uploadBuffer, staged.uploadBufferOffset, mapped, stagingLog, "KTX2 mip tail");
+            if (!stagingResult || mapped == nullptr) {
+                migrationUpload.staging.resetCursors(TextureMigrationUploadResources::kMaxRetainedStagingBytes);
+                nextTextureRetry = streamingFrame + 60;
+                ++textureStats.budgetDeferrals;
+                return;
+            }
+            staged.uploadAllocationSize = totalSize;
+            decodeJobs.push_back(Ktx2MigrationDecoder::JobRequest{
+                .info = info,
+                .firstMip = request.mip,
+                .stagingMapped = static_cast<uint8_t*>(mapped),
+                .mipUploads = staged.mipUploads,
+            });
+            migration->staged.push_back(std::move(staged));
+        }
+        if (!migrationDecoder) {
+            migrationDecoder = std::make_unique<Ktx2MigrationDecoder>();
+        }
+        migrationDecoder->startBatch(std::move(decodeJobs), std::min(textureLoadWorkers, 2u));
         migration->requestedFrame = streamingFrame;
         textureStats.pendingImages = uint32_t(migration->requests.size());
         textureStats.pendingAllocationBytes = bytes;
@@ -2459,8 +2822,7 @@ struct ScenePathTraceResources::Impl {
             result = pumpTextureMigration(profiler);
             if (!result) {
                 spdlog::warn("[TextureStreaming] Migration deferred: {}", resultToString(result));
-                textureMigration.reset();
-                textureStats.pendingImages = 0; textureStats.pendingAllocationBytes = 0;
+                abortTextureMigration();
                 nextTextureRetry = streamingFrame + 60;
                 ++textureStats.budgetDeferrals;
                 if (hasError(result,Error::DeviceLost)) { return result; }
@@ -4587,7 +4949,7 @@ SceneMaterialData::TextureInfo ScenePathTraceResources::decalTextureInfo(
 bool ScenePathTraceResources::gpuWorkComplete()
 {
     const bool migrationComplete = !impl_->textureMigration || !impl_->textureMigration->submitted ||
-        impl_->textureMigration->frame.completion().isComplete();
+        impl_->migrationUpload.frame.completion().isComplete();
     return migrationComplete && impl_->textureUploadsReady();
 }
 
