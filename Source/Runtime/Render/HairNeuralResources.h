@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -23,6 +24,8 @@ inline constexpr uint32_t kHairNeuralMlpMinHiddenLayers = 2u;
 inline constexpr uint32_t kHairNeuralMlpMaxHiddenLayers = 4u;
 inline constexpr uint32_t kHairNeuralMlpMaxLayers = 8u; // Fits weightOffsets0 + weightOffsets1.
 inline constexpr uint32_t kHairNeuralFeatureSchemaV2 = 2u;
+inline constexpr uint32_t kHairNeuralFeatureSchemaV3 = 3u;
+inline constexpr uint32_t kHairNeuralFeatureSchemaV4 = 4u;
 inline constexpr uint32_t kHairNeuralOutputModeExp3 = 2u; // HairMultiScatterExp3
 inline constexpr uint32_t kHairNeuralFlagFullGamut = 1u;  // Trained across full RGB dyed + achromatic + white-furnace gamut
 
@@ -120,6 +123,7 @@ struct HairNeuralBackendResources {
 struct HairNeuralResources {
     HairNeuralMlpSpec spec;
     HairNeuralMlpMetadata metadata;
+    HairNeuralMlpData sourceData;
     HairNeuralBackendResources portable;
     HairNeuralBackendResources coopVec;
     // Device-static 96 B GPUHairNeuralBindings buffers (one per valid backend).
@@ -136,6 +140,11 @@ struct HairNeuralResources {
     const std::filesystem::path& path,
     std::string& log);
 
+[[nodiscard]] Result<> saveHairNeuralMlpFile(
+    const std::filesystem::path& path,
+    const HairNeuralMlpData& data,
+    std::string& log);
+
 [[nodiscard]] Result<std::shared_ptr<const HairNeuralResources>> hairNeuralResources(
     Device& device,
     ResourceRegistry& registry,
@@ -147,5 +156,62 @@ struct HairNeuralResources {
     ResourceRegistry& registry,
     const std::filesystem::path& path,
     std::string& log);
+
+enum class HairCoopVecComponentType : uint8_t {
+    Float16 = 0u,
+    Float32 = 1u,
+};
+
+enum class HairCoopVecLayout : uint8_t {
+    RowMajor = 0u,
+    InferencingOptimal = 1u,
+    TrainingOptimal = 2u,
+};
+
+struct HairCoopVecMatrixConvertItem {
+    uint64_t srcAddr = 0ull;
+    size_t srcSize = 0u;
+    uint32_t srcStride = 0u;
+    HairCoopVecComponentType srcType = HairCoopVecComponentType::Float32;
+    HairCoopVecLayout srcLayout = HairCoopVecLayout::RowMajor;
+
+    uint64_t dstAddr = 0ull;
+    size_t dstSize = 0u;
+    uint32_t dstStride = 0u;
+    HairCoopVecComponentType dstType = HairCoopVecComponentType::Float16;
+    HairCoopVecLayout dstLayout = HairCoopVecLayout::InferencingOptimal;
+
+    uint32_t numRows = 0u;
+    uint32_t numCols = 0u;
+};
+
+[[nodiscard]] Result<size_t> queryHairCoopVecMatrixSize(
+    Device& device,
+    uint32_t rows,
+    uint32_t cols,
+    HairCoopVecComponentType compType,
+    HairCoopVecLayout layout,
+    std::string& log);
+
+[[nodiscard]] Result<std::vector<uint8_t>> convertHairCoopVecMatrixHost(
+    Device& device,
+    uint32_t rows,
+    uint32_t cols,
+    const void* srcData,
+    size_t srcSize,
+    uint32_t srcStride,
+    HairCoopVecComponentType srcType,
+    HairCoopVecLayout srcLayout,
+    HairCoopVecComponentType dstType,
+    HairCoopVecLayout dstLayout,
+    std::string& log);
+
+[[nodiscard]] Result<> cmdConvertHairCoopVecMatrices(
+    CommandBuffer& commands,
+    std::span<const HairCoopVecMatrixConvertItem> items);
+
+[[nodiscard]] Result<> cmdHairCoopVecConvertBarrier(
+    CommandBuffer& commands,
+    bool computeWriteToConvertRead);
 
 } // namespace metallic::render

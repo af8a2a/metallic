@@ -12,23 +12,23 @@ HFMA2 backends via `Shaders/Modules/NeuralMlp16x8.slang`).
   (Woodcock delta tracking + ratio tracking over `8x8x8` local-majorant DDA macro-grids on `64^3`
   hair volumes, exact Chiang et al. 2016 fiber BCSDF importance sampling with $\eta = 1.55$,
   cuticle tilt $\alpha = 2^\circ$, deterministic Lebedev-14 degree-5 spherical optical context
-  $(\tau_{\text{up}}, \tau_{\text{down}}, \tau_{\text{avg}})$, and $S_3$-symmetric mean-throughput
-  environment ratios). Supports dual-mode compilation (VS2026 MSVC + CUDA NVRTC Driver API, or
-  standard `nvcc`) and runs 5 mandatory physics self-tests before writing any dataset:
+  $(\tau_{\text{up}}, \tau_{\text{down}}, \tau_{\text{avg}})$, **Schema v4.2** signed back-ray
+  transmittance (`f3`), damped total light optical depth (`f5`), non-vanishing skull-umbra margin
+  (`f6`), hair-only near-field fraction (`f7`), and $S_3$-symmetric bounce-1 environment ratios).
+  Supports dual-mode compilation (VS2026 MSVC + CUDA NVRTC Driver API, or standard `nvcc`) and
+  runs 5 mandatory physics self-tests before writing any dataset:
   1. White-furnace conservation ($\sigma_a = 0$ at $\tau \in \{1, 4, 16\} \implies \Psi_{\text{env}} = (1, 1, 1)$)
   2. Optically thin limit ($\tau = 0.01 \implies \Phi_{\text{ms}} \to 0,\; r_{\text{env,ss}} > 0.95$)
   3. Melanin monotonicity (`Silver > Blonde > Auburn > Brown > Black`)
   4. High-$\tau$ achromatic neutrality ($\tau = 10$, equal RGB transmittance $\implies$ zero channel spread)
   5. Exact $S_3$ RGB channel-permutation equivariance on the 8D target vector (`maxErr < 1e-3`)
 
-  Synthesizes `80` procedural 3D hair volumes across 3 geometric archetypes (`60%` Scalp Shell with
-  opaque head ellipsoid up to $\tau_{\text{target}} \in [1, 55]$, `25%` Flowing Curtain
-  $\tau_{\text{target}} \in [0.2, 16]$, `15%` Clump Bundles / Calibration Slabs
-  $\tau_{\text{target}} \in [0.1, 18]$) with stratified query sampling (`75%` camera-visible first
-  hits, `18%` deep dense interior covering $\tau_{\text{avg}} \in [4, 12]$, `7%` wispy outer tips)
-  and 10 full-gamut material categories (`--gamut full`, default; WhiteFurnace capped to `8%` on
-  headless scenes so high-albedo $\tau_{\text{down}} = 12$ scalp-shell queries stay unambiguously
-  anchored to head-collider absorption):
+  Synthesizes `80` procedural 3D hair volumes across 4 geometric archetypes (`45%` Scalp Shell
+  with solid head+neck+shoulders bust, 50% downward drape + 50% swept-back ponytail scalp; `25%`
+  Flowing Curtain; `15%` Compact Dense Ponytail Cylinder; `15%` Clump Bundles / Calibration Slabs)
+  with stratified query sampling (`82%` camera-visible first hits, `12%` deep dense interior, `6%`
+  wispy tips), `35%` backlit rim light cone enrichment, and 10 full-gamut material categories
+  (`--gamut full`, default):
   - `0..4`: 5 natural melanin presets (`Blonde`, `Auburn`, `Brown`, `Black`, `Silver`)
   - `5`: Continuous natural melanin (`50%` Chiang/d'Eon + `50%` Metallic RTXCR normalized melanin)
   - `6`: Exact white-furnace lossless hair ($\sigma_a = 0$, up to 256 bounces without RR bias)
@@ -96,8 +96,8 @@ cl /nologo /TP /O2 /EHsc /std:c++17 /wd4819 /I"%CUDA_PATH%\include" ^
 
 "%SCRATCH%\GenerateHairDataset.exe" ^
     --kernel-src Tools\HairNeural\GenerateHairDataset.cu ^
-    --gamut full --scenes 80 --queries 4096 --paths 1024 ^
-    --out "%SCRATCH%\hair_ms_fullgamut.bin"
+    --gamut full --scenes 80 --queries-per-scene 4096 --paths 1024 ^
+    --out "%SCRATCH%\hair_ms_v4_fullgamut.bin"
 ```
 
 Alternatively, with `nvcc` on supported host compilers:
@@ -141,7 +141,7 @@ a 96-byte header (`32 B` prefix + `64 B` metadata):
    - `uint32 layerCount = hiddenLayerCount + 1`
    - `uint32 metadataBytes = 64`
 2. **`HairNeuralMlpMetadataV1` (`64` bytes, offset `32..95`)**:
-   - `uint32 featureSchemaVersion = 2`, `uint32 outputMode = 2` (`HairMultiScatterExp3`),
+   - `uint32 featureSchemaVersion = 4` (Schema v4.2; runtime loader remains backward-compatible with `v2` & `v3`), `uint32 outputMode = 2` (`HairMultiScatterExp3`),
      `uint32 activationType = 0` (ReLU), `uint32 flags = 1` (`kHairNeuralFlagFullGamut`)
    - `float outputScale = 1.05` (`whiteFurnaceCap`), `float outputBias = 3.0` (`expShift`),
      `float logitMin = -10.0`, `float logitMax = 6.0`
@@ -155,33 +155,39 @@ a 96-byte header (`32 B` prefix + `64 B` metadata):
 Loaded at runtime by `Source/Runtime/Render/HairNeuralResources.cpp` into both Portable packed-FP16
 and `VK_NV_cooperative_vector` (`INFERENCING_OPTIMAL_NV` FP16) GPU buffers.
 
-## Shipped 3-Tier Full-Gamut Pareto Quality Profiles
+## Shipped 3-Tier Full-Gamut Schema v4.2 Pareto Quality Profiles
 
 All three profiles were trained identically on the `327,680`-sample 64-bounce CUDA Monte Carlo
-full-gamut dataset (`80` procedural hair volumes x `4,096` queries x `1,024` paths/query; split-half
-MC noise floor `0.00312` in `log1p(lum(Phi_ms))`; `wfPsiMax = 1.0000`; `0` non-finite), for `120`
-epochs (`90` FP32 + `30` STE-FP16 QAT, AdamW `lr=4e-3 -> 1e-5` cosine, batch size `4096`), and
-evaluated on `10` completely unseen hair volumes (`scenes [70..79]`, `40,960` queries).
+Schema v4.2 full-gamut dataset (`80` procedural hair volumes across 4 archetypes x `4,096` queries
+x `1,024` paths/query; `f3` headBacked `30.0%`, `f6` headLitBlocked `15.3%`; split-half MC noise
+floor `0.00319` in `log1p(lum(Phi_ms))`; `wfPsiMax = 1.0000`; `0` non-finite; 50% pure-LSS Poisson
+augmentation + light-invariance regularizer + outlier-robust skull-umbra loss), for `120` epochs
+(`90` FP32 + `30` STE-FP16 QAT, AdamW `lr=4e-3 -> 1e-5` cosine, batch size `4096`), and evaluated
+on `12` completely unseen hair volumes (`scenes [68..79]`, `49,152` queries).
 
-| Profile | Asset (`Asset/Strands/HairNeural/`) | Topology (`3K+S`) | Unique / Exported Params | File Bytes | Unseen Joint PSNR (CoopVec FP16) | `Phi_ms` PSNR | `Psi_env` PSNR | Unseen HDR PSNR | FP16 Δ vs FP32 | CoopVec vs Portable | `wfRawMax` | `S3` Sym MAE | Collider OOD `maxPhi` |
-|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`Perf`** | `HairMs_Perf.nmmlp.bin` | `2x16` (`3x4+4`) | `208` / `680` | `2,864 B` | `22.23 dB` | `30.17 dB` | `19.59 dB` | `28.34 dB` | `+0.0012 dB` | `73.87 dB` | `1.0583` (`p99=1.0177`) | `0.00000` | `0.0646` |
-| **`Balanced`** *(Default)* | `HairMs_Balanced.nmmlp.bin` | `2x32` (`3x8+8`) | `508` / `1,864` | `7,600 B` | `23.50 dB` | `32.68 dB` | `20.76 dB` | `30.11 dB` | `+0.0014 dB` | `73.76 dB` | `1.1178` (`p99=1.0197`) | `0.00000` | `0.1257` |
-| **`Quality`** | `HairMs_Quality.nmmlp.bin` | `4x64` (`3x16+16`) | `2,996` / `14,088` | `56,528 B` | `24.95 dB` | `34.29 dB` | `22.20 dB` | `31.64 dB` | `-0.0000 dB` | `73.85 dB` | `1.0378` (`p99=0.9980`) | `0.00000` | `0.1111` |
+| Profile | Asset (`Asset/Strands/HairNeural/`) | Topology (`3K+S`) | Unique / Exported Params | File Bytes | Unseen Joint PSNR (CoopVec FP16) | `Phi_ms` PSNR | `Psi_env` PSNR | Unseen HDR PSNR | Pure-LSS Val PSNR | FP16 Δ vs FP32 | CoopVec vs Portable | `wfRawMax` | `S3` Sym MAE | Collider OOD `maxPhi` |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`Perf`** | `HairMs_Perf.nmmlp.bin` | `2x16` (`3x4+4`) | `208` / `680` | `2,864 B` | `22.23 dB` | `28.62 dB` | `19.75 dB` | `28.00 dB` | `22.20 dB` | `-0.0014 dB` | `73.77 dB` | `1.0217` | `0.00000` | `0.1156` |
+| **`Balanced`** *(Default)* | `HairMs_Balanced.nmmlp.bin` | `2x32` (`3x8+8`) | `508` / `1,864` | `7,600 B` | `24.62 dB` | `30.13 dB` | `22.27 dB` | `30.27 dB` | `24.56 dB` | `+0.0021 dB` | `73.70 dB` | `1.0217` | `0.00000` | `0.1193` |
+| **`Quality`** | `HairMs_Quality.nmmlp.bin` | `4x64` (`3x16+16`) | `2,996` / `14,088` | `56,528 B` | `27.02 dB` | `33.68 dB` | `24.50 dB` | `32.95 dB` | `26.85 dB` | `+0.0014 dB` | `73.68 dB` | `1.0277` | `0.00000` | `0.1612` |
 
-### Per-Category Unseen HDR PSNR & Achromatic Neutrality (CoopVec FP16)
+### Per-Category Unseen HDR PSNR & Achromatic Neutrality (CoopVec FP16, Schema v4.2)
 
 | Profile | Blonde | Auburn | Brown | Black | Silver | Continuous | WhiteFurnace (`maxSpread`) | Achromatic (`maxSpread`) | MetallicDyed | IndependentRGB |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`Perf` (`2x16`)** | `28.94 dB` | `29.01 dB` | `30.53 dB` | `30.68 dB` | `26.69 dB` | `29.57 dB` | `27.43 dB` (`0.0000`) | `27.20 dB` (`0.0000`) | `26.82 dB` | `28.98 dB` |
-| **`Balanced` (`2x32`)** | `30.56 dB` | `28.75 dB` | `29.50 dB` | `28.27 dB` | `29.20 dB` | `30.74 dB` | `29.91 dB` (`0.0000`) | `28.97 dB` (`0.0000`) | `29.02 dB` | `30.63 dB` |
-| **`Quality` (`4x64`)** | `31.73 dB` | `31.22 dB` | `32.77 dB` | `33.63 dB` | `30.34 dB` | `32.62 dB` | `31.35 dB` (`0.0000`) | `30.30 dB` (`0.0000`) | `30.54 dB` | `31.92 dB` |
+| **`Perf` (`2x16`)** | `30.82 dB` | `31.38 dB` | `30.90 dB` | `31.31 dB` | `26.88 dB` | `30.18 dB` | `23.93 dB` (`0.0000`) | `26.64 dB` (`0.0000`) | `27.00 dB` | `28.01 dB` |
+| **`Balanced` (`2x32`)** | `32.08 dB` | `32.43 dB` | `31.94 dB` | `31.79 dB` | `29.24 dB` | `31.75 dB` | `26.85 dB` (`0.0000`) | `29.11 dB` (`0.0000`) | `29.11 dB` | `30.48 dB` |
+| **`Quality` (`4x64`)** | `35.32 dB` | `34.71 dB` | `34.02 dB` | `33.06 dB` | `30.92 dB` | `34.64 dB` | `30.76 dB` (`0.0000`) | `31.74 dB` (`0.0000`) | `31.78 dB` | `32.94 dB` |
 
-### 1080p Real-Time GPU & Hardware LSS Path Tracing Verification (RTX 5060)
+### Real-Time GPU & Vulkan Validation Verification (RTX 5060)
 
-Measured on `1920x1080` `BisquePortrait + ChestnutLob` (`15K` strands, live 3-pass `48^3` Lebedev-14
-optical context LUT bake = `0.38 ms`, Vulkan validation test `native_strand_neural_multiple_scattering`
-`PASS` with `splitErr = 0.000000` and HDR CoopVec/Portable parity `80.51 / 72.35 / 75.68 dB`):
+- **Vulkan Validation RHI Tests** (`MetallicRHITestsGroomFur.exe --rhi-validation --rhi-require-all`):
+  - `native_strand_neural_multiple_scattering`: **PASS** (Schema v4.2 + legacy v2 roundtrip, `signedBack`, warp-uniform Rim Neural MS, `splitErr = 0.000000`, HDR CoopVec/Portable parity **`78.15 / 75.84 / 74.25 dB`**)
+  - `native_strand_lss_soft_shadows`: **PASS** (Blackwell hardware LSS soft-sun shadows + spatio-temporal edge-stopping filter + dynamic camera anti-ghosting + `lssShadow` debug view)
+  - `native_strand_neural_online_finetune`: **PASS** (`VK_NV_cooperative_vector` training enabled, 8-step full-GPU zero-readback Bounce-0 LSS PT online adaptation + Voronoi replay + hot weight swap + `.nmmlp.bin` export/reload)
+- Interactive showcase: `MetallicGroomSample --neural-lss` (`groom-realtime-strands-neural-lss`); offline 1080p verification: `MetallicGroomSample --test-neural-online <dir>`.
+
+> *Note: The 1080p throughput & PT comparison tables below were captured on the prior Schema v2 baseline; re-run `--benchmark-neural` / `--compare-neural-pt` / `--test-neural-online` to refresh 1080p timings for Schema v4.2.*
 
 #### 1. Backend Throughput (`MetallicGroomSample --benchmark-neural`)
 

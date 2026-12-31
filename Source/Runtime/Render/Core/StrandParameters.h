@@ -301,17 +301,23 @@ struct StrandParameters
     StrandUInt hasOpticalContext;       // 1 when opticalContextLut is bound and valid
     StrandUInt neuralMode;              // 0: DualScattering, 1: NeuralMS, 2: SplitCompare (Dual | Neural)
     StrandUInt neuralLayerStrategy;     // 0: Cached (8mm/tangent), 1: AllLayers, 2: FrontLayerOnly
-    StrandUInt neuralDebugView;         // 0: None, 1: TauLight, 2: TauNear, 3: TauAvg, 4: PhiMs, 5: PsiEnv, 6: DiffHeatmap
-    StrandUInt neuralFlags;             // bit 0: neural weights valid, bit 1: coopVec active, bit 2: full-gamut weights (1-pass dyed/silver)
+    StrandUInt neuralDebugView;         // 0: None, 1: TauLight, 2: TauNear, 3: TauAvg, 4: PhiMs, 5: PsiEnv, 6: DiffHeatmap, 7: SignedBack, 8: LssShadow
+    StrandUInt neuralFlags;             // bit0:weights, bit1:coopVec, bit2:fullGamut, bit3:rimNeural, bits4..7:schema(2|3|4), bit8:volMask, bit9:lssShadow, bit10:lssAuxRim, bit11:lssAuxSun, bit12:hdriPeakSplit
     STRAND_UINT4(neuralWeightOffsets0); // layers 0..3 weight byte offsets
     STRAND_UINT4(neuralWeightOffsets1); // layers 4..7 weight byte offsets
     STRAND_UINT4(neuralBiasOffsets0);   // layers 0..3 bias byte offsets
     STRAND_UINT4(neuralBiasOffsets1);   // layers 4..7 bias byte offsets
     STRAND_FLOAT4(neuralDecodeParams);  // x: logitMin (-10), y: logitMax (6), z: expShift (3), w: whiteFurnaceCap (1.05)
     STRAND_FLOAT4(neuralParams);        // x: splitPos [0..1], y: domTauScale, z: contextDensityScale, w: diffGain
+    StrandSampled3D opticalVolumeMask;  // Optional 48^3 RGBA16F (.r=smoothed localSigmaT [m^-1], .g=headSolidMask [0|1])
+    StrandSampledArray lssKeyTex;       // Optional P1-4B filtered LSS Key RGBA8_UNORM array (L0=frontHair, L1=deepHair, L2=opaqueVis)
+    StrandSampledArray lssAuxTex;       // Optional P1-4B filtered LSS Aux RGBA8_UNORM array (L0=hairRim, L1=hairExtraSun)
+    StrandUInt lssShadowMeta;           // bits[0..7]=auxLayers, bits[8..15]=filterMode, bits[16..23]=lssActiveLayers
+    STRAND_FLOAT4(hdriSunDirPeak);      // xyz: rotated dominant HDRI peak dir, w: hasSunPeak (0|1)
+    STRAND_FLOAT4(hdriSunIrradianceCap);// xyz: extracted excess E_sun (W/m^2, scaled by envIntensity), w: hdriPeakCap
 };
 #ifdef __cplusplus
-inline constexpr uint64_t kStrandABI = 0x535452414e440016ull;
+inline constexpr uint64_t kStrandABI = 0x535452414e440017ull;
 inline constexpr uint64_t kStrandDomResolveABI = 0x535452414e445201ull;
 inline constexpr uint64_t kStrandOpaqueDepthABI = 0x535452414e444401ull;
 inline constexpr uint64_t kStrandTemporalResolveABI = 0x535452414e445407ull;
@@ -344,9 +350,11 @@ static_assert(sizeof(StrandTemporalResolveParams) == 176 && offsetof(StrandTempo
               offsetof(StrandTemporalResolveParams, strandIdentity) == 144 &&
               offsetof(StrandTemporalResolveParams, hdrPreExposure) == 160);
 static_assert(sizeof(StrandDomResolveParams) == 48);
-static_assert(sizeof(StrandParameters) == 768 && offsetof(StrandParameters, light) == 432 &&
+static_assert(sizeof(StrandParameters) == 816 && offsetof(StrandParameters, light) == 432 &&
               offsetof(StrandParameters, opticalContextLut) == 640 &&
-              offsetof(StrandParameters, neuralWeightOffsets0) == 672);
+              offsetof(StrandParameters, neuralWeightOffsets0) == 672 &&
+              offsetof(StrandParameters, opticalVolumeMask) == 768 &&
+              offsetof(StrandParameters, hdriSunDirPeak) == 784);
 #else
 // A DOM view can shadow only the part of the receiver lit from that direction.
 float strandOpaqueShadowWeight(float lightWeight, float NoL)

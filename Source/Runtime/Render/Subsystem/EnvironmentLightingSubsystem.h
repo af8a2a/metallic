@@ -32,6 +32,15 @@ enum class EnvironmentLightingStatus : uint8_t {
     Degraded,
 };
 
+struct EnvironmentDominantPeakInfo {
+    std::array<float, 3> dominantDir{0.0f, 1.0f, 0.0f};
+    std::array<float, 3> sunIrradiance{0.0f, 0.0f, 0.0f};
+    float peakCap = 1.5f;
+    float sunCoreRmsDeg = 0.75f;
+    float meanLuminance = 0.0f;
+    bool hasSunPeak = false;
+};
+
 struct EnvironmentLightingSnapshot {
     EnvironmentSettings settings;
     EnvironmentLightingStatus status = EnvironmentLightingStatus::Uninitialized;
@@ -55,6 +64,7 @@ struct EnvironmentLightingSnapshot {
     TextureView* cloudShadowView = nullptr;
     TextureView* cloudNeuralEnvLutView = nullptr;
     uint32_t cloudNeuralProfile = 1u;
+    EnvironmentDominantPeakInfo dominantPeak{};
     environment::EnvironmentSource source = environment::EnvironmentSource::HDRI;
     // A resolved provider snapshot owns its immutable publication, independently
     // of later source switches and cache eviction.

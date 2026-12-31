@@ -176,9 +176,153 @@ struct EnvironmentLightingSubsystem::DecodedEnvironment {
     std::vector<size_t> mipOffsets{0};
     uint32_t width = 1;
     uint32_t height = 1;
+    EnvironmentDominantPeakInfo dominantPeak{};
     bool mapAvailable = false;
     bool placeholder = false;
     std::string error;
+
+    // §9.3 & §10.2 CPU energy-conserving 22-deg dominant HDRI peak & solar-core RMS angular radius analysis.
+    void analyzeDominantPeak(std::span<const float> basePixels)
+    {
+        dominantPeak = {};
+        if (width < 2u || height < 2u || basePixels.size() < size_t(width) * height * 4u) {
+            return;
+        }
+        const double dPhi = (2.0 * std::numbers::pi) / double(width);
+        const double dTheta = std::numbers::pi / double(height);
+        double lumSolidSum = 0.0;
+        double solidSum = 0.0;
+        double bestLum = -1.0;
+        uint32_t bestX = 0u;
+        uint32_t bestY = 0u;
+
+        // Pass 1: spherical mean luminance and peak pixel (matching strandEnvDirToUv equirect convention).
+        for (uint32_t y = 0u; y < height; ++y) {
+            const double theta = (double(y) + 0.5) * dTheta;
+            const double sinTheta = std::max(std::sin(theta), 1e-6);
+            const double dOmega = dPhi * dTheta * sinTheta;
+            for (uint32_t x = 0u; x < width; ++x) {
+                const size_t idx = (size_t(y) * width + x) * 4u;
+                const float r = basePixels[idx + 0u];
+                const float g = basePixels[idx + 1u];
+                const float b = basePixels[idx + 2u];
+                const double lum = double(color::luminance({r, g, b}));
+                lumSolidSum += lum * dOmega;
+                solidSum += dOmega;
+                if (lum > bestLum) {
+                    bestLum = lum;
+                    bestX = x;
+                    bestY = y;
+                }
+            }
+        }
+
+        const double meanLum = (solidSum > 1e-8) ? (lumSolidSum / solidSum) : 0.0;
+        const double peakCap = std::max(3.5 * meanLum, 1.5);
+        dominantPeak.meanLuminance = static_cast<float>(meanLum);
+        dominantPeak.peakCap = static_cast<float>(peakCap);
+
+        auto dirForTexel = [&](uint32_t x, uint32_t y) -> std::array<double, 3> {
+            const double u = (double(x) + 0.5) / double(width);
+            const double v = (double(y) + 0.5) / double(height);
+            const double phi = (u - 0.5) * (2.0 * std::numbers::pi);
+            const double theta = v * std::numbers::pi;
+            const double sinT = std::sin(theta);
+            return {sinT * std::cos(phi), std::cos(theta), sinT * std::sin(phi)};
+        };
+
+        const auto peakDir = dirForTexel(bestX, bestY);
+        if (bestLum <= peakCap) {
+            dominantPeak.dominantDir = {
+                static_cast<float>(peakDir[0]),
+                static_cast<float>(peakDir[1]),
+                static_cast<float>(peakDir[2]),
+            };
+            dominantPeak.sunCoreRmsDeg = 0.75f;
+            dominantPeak.hasSunPeak = false;
+            return;
+        }
+
+        // Pass 2: refine centroid and integrate excess irradiance inside the 22-deg cone (cos >= 0.927).
+        double dirSum[3]{0.0, 0.0, 0.0};
+        double sunIrr[3]{0.0, 0.0, 0.0};
+        double excessWeightSum = 0.0;
+        for (uint32_t y = 0u; y < height; ++y) {
+            const double theta = (double(y) + 0.5) * dTheta;
+            const double sinTheta = std::max(std::sin(theta), 1e-6);
+            const double dOmega = dPhi * dTheta * sinTheta;
+            for (uint32_t x = 0u; x < width; ++x) {
+                const auto d = dirForTexel(x, y);
+                const double cosA = d[0] * peakDir[0] + d[1] * peakDir[1] + d[2] * peakDir[2];
+                if (cosA < 0.927) { continue; }
+                const size_t idx = (size_t(y) * width + x) * 4u;
+                const double r = double(basePixels[idx + 0u]);
+                const double g = double(basePixels[idx + 1u]);
+                const double b = double(basePixels[idx + 2u]);
+                const double lum = double(color::luminance({float(r), float(g), float(b)}));
+                if (lum <= peakCap) { continue; }
+                const double alpha = (lum - peakCap) / std::max(lum, 1e-6);
+                const double w = (lum - peakCap) * dOmega;
+                sunIrr[0] += alpha * r * dOmega;
+                sunIrr[1] += alpha * g * dOmega;
+                sunIrr[2] += alpha * b * dOmega;
+                dirSum[0] += d[0] * w;
+                dirSum[1] += d[1] * w;
+                dirSum[2] += d[2] * w;
+                excessWeightSum += w;
+            }
+        }
+
+        double dLen = std::sqrt(dirSum[0] * dirSum[0] + dirSum[1] * dirSum[1] + dirSum[2] * dirSum[2]);
+        std::array<double, 3> domDir = peakDir;
+        if (dLen > 1e-8) {
+            domDir = {dirSum[0] / dLen, dirSum[1] / dLen, dirSum[2] / dLen};
+        }
+
+        // Pass 3: flux-weighted RMS angular radius of the bright solar core (lum > max(10*meanLum, 5.0)).
+        const double coreThresh = std::max(10.0 * meanLum, 5.0);
+        double coreAng2Sum = 0.0, coreWSum = 0.0;
+        double allAng2Sum = 0.0, allWSum = 0.0;
+        for (uint32_t y = 0u; y < height; ++y) {
+            const double theta = (double(y) + 0.5) * dTheta;
+            const double sinTheta = std::max(std::sin(theta), 1e-6);
+            const double dOmega = dPhi * dTheta * sinTheta;
+            for (uint32_t x = 0u; x < width; ++x) {
+                const auto d = dirForTexel(x, y);
+                const double cosA = std::clamp(d[0] * domDir[0] + d[1] * domDir[1] + d[2] * domDir[2], -1.0, 1.0);
+                if (cosA < 0.927) { continue; }
+                const size_t idx = (size_t(y) * width + x) * 4u;
+                const double lum = double(color::luminance({basePixels[idx + 0u], basePixels[idx + 1u], basePixels[idx + 2u]}));
+                if (lum <= peakCap) { continue; }
+                const double ang = std::acos(cosA);
+                const double w = (lum - peakCap) * dOmega;
+                allAng2Sum += w * ang * ang;
+                allWSum += w;
+                if (lum > coreThresh) {
+                    coreAng2Sum += w * ang * ang;
+                    coreWSum += w;
+                }
+            }
+        }
+        const double rmsRad = (coreWSum > 1e-8)
+            ? std::sqrt(coreAng2Sum / coreWSum)
+            : ((allWSum > 1e-8) ? std::sqrt(allAng2Sum / allWSum) : 0.01309);
+        const float rmsDeg = std::clamp(static_cast<float>(rmsRad * (180.0 / std::numbers::pi)), 0.25f, 15.0f);
+
+        dominantPeak.dominantDir = {
+            static_cast<float>(domDir[0]),
+            static_cast<float>(domDir[1]),
+            static_cast<float>(domDir[2]),
+        };
+        dominantPeak.sunIrradiance = {
+            static_cast<float>(sunIrr[0]),
+            static_cast<float>(sunIrr[1]),
+            static_cast<float>(sunIrr[2]),
+        };
+        dominantPeak.sunCoreRmsDeg = rmsDeg;
+        dominantPeak.hasSunPeak = (excessWeightSum > 1e-4) &&
+            (color::luminance({dominantPeak.sunIrradiance[0], dominantPeak.sunIrradiance[1], dominantPeak.sunIrradiance[2]}) > 0.02f);
+    }
 
     void buildMipChain(std::span<float> pixels)
     {
@@ -421,6 +565,7 @@ struct EnvironmentLightingSubsystem::Resources {
     FilteredEnvironmentSpecular filteredSpecular;
     uint32_t width = 1;
     uint32_t height = 1;
+    EnvironmentDominantPeakInfo dominantPeak{};
     bool mapAvailable = false;
 };
 
@@ -800,7 +945,10 @@ void EnvironmentLightingSubsystem::startDecodeJob(
                     std::copy(rgb.begin(), rgb.end(), output.begin() + index);
                     output[index + 3] = 1.0f;
                 }
-                if (!stop.stop_requested()) { decoded.buildMipChain(output); }
+                if (!stop.stop_requested()) {
+                    decoded.analyzeDominantPeak(output);
+                    decoded.buildMipChain(output);
+                }
             });
             decoded.mapAvailable = true;
         };
@@ -1073,6 +1221,7 @@ Result<> EnvironmentLightingSubsystem::publishDecoded(
     auto next = std::make_shared<Resources>();
     next->width = std::max(decoded.width, 1u);
     next->height = std::max(decoded.height, 1u);
+    next->dominantPeak = decoded.dominantPeak;
     next->mapAvailable = decoded.mapAvailable;
     const auto mipCount = static_cast<uint32_t>(decoded.mipOffsets.size());
 
@@ -3325,6 +3474,7 @@ void EnvironmentLightingSubsystem::refreshSnapshot()
         snapshot_.prefilteredSpecularSampler = nullptr;
         snapshot_.width = 1;
         snapshot_.height = 1;
+        snapshot_.dominantPeak = {};
         snapshot_.mapAvailable = false;
         return;
     }
@@ -3336,6 +3486,7 @@ void EnvironmentLightingSubsystem::refreshSnapshot()
     snapshot_.prefilteredSpecularSampler = snapshot_.prefilteredSpecularView ? &resources_->filteredSpecular.sampler : nullptr;
     snapshot_.width = resources_->width;
     snapshot_.height = resources_->height;
+    snapshot_.dominantPeak = resources_->dominantPeak;
     snapshot_.mapAvailable = resources_->mapAvailable;
 }
 

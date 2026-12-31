@@ -2979,7 +2979,8 @@ Result<std::unique_ptr<Device>> createDevice(const DeviceDesc& desc)
             "NVIDIA Nsight Aftermath initialized, but the selected Vulkan device is missing required diagnostics support.");
     }
     if (selectedFeatures.cooperativeVector) {
-        spdlog::info("[Vulkan] VK_NV_cooperative_vector enabled");
+        spdlog::info("[Vulkan] VK_NV_cooperative_vector enabled (training={})",
+            selectedFeatures.cooperativeVectorTraining);
     }
 
     auto device = std::unique_ptr<Device>(new Device(std::move(deviceImpl)));

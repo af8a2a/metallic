@@ -7,12 +7,14 @@
 #include "Runtime/Render/Core/ScreenSpaceSubsurfaceParameters.h"
 #include "Runtime/Render/Core/ToonFaceCompositeParameters.h"
 #include "Runtime/Render/Core/StylizedOutlineParameters.h"
+#include "Runtime/Render/Core/StrandLssShadowParameters.h"
 #include "Runtime/Render/Core/StrandMeshRasterParameters.h"
 #include "Runtime/Render/Core/StrandOpticalContextParameters.h"
 #include "Runtime/Render/Core/StrandParameters.h"
 #include "Runtime/Render/Core/ShaderRequests.h"
 #include "Runtime/Render/Environment/CelestialLighting.h"
 #include "Runtime/Render/HairNeuralResources.h"
+#include "Runtime/Render/StrandNeuralOnlineTrainer.h"
 #include "Runtime/Render/Material/MaterialRuntime.h"
 #include "Runtime/Render/Material/SceneMaterialData.h"
 #include "Runtime/Render/RenderPass/BuiltinPass/BuiltinPassCommon.h"
@@ -989,6 +991,11 @@ public:
             r.addBufferInput("domDepth").storageRead().setOptional();
             r.addBufferInput("domOpacity").storageRead().setOptional();
             r.addTextureInput("opaqueDomDepth").sampledRead().setOptional().matchOutputExtent = false;
+            r.addAccelerationStructureInput(
+                 "accelerationStructure",
+                 "Optional Scene TLAS (with Groom Curve BLAS) for Blackwell LSS RayQuery soft shadows & online fine-tuning")
+                .accelerationStructureRead()
+                .setOptional();
             auto& optContextIn = r.addTextureInput(
                                       "opticalContextLut",
                                       "Optional external 48^3 RGBA16F Lebedev-14 optical context LUT")
@@ -1119,7 +1126,16 @@ public:
                     runtimeEnumSetting("shadowMode", "Shadow Mode", "auto",
                                        {{"Auto (DOM > 64 segs)", "auto"},
                                         {"Deep Opacity Map (DOM)", "deepOpacityMap"},
-                                        {"Analytic Ray-Cylinder", "analytic"}}),
+                                        {"Analytic Ray-Cylinder", "analytic"},
+                                        {"Blackwell LSS RayQuery (Soft-Sun ST)", "lssRayQuery"}}),
+                    runtimeEnumSetting("lssFilterMode", "LSS Shadow Filter", "spatiotemporal",
+                                       {{"Off (Raw 1-Ray)", "off"},
+                                        {"Spatial 3x3 Bilateral", "spatial"},
+                                        {"Temporal Reprojection", "temporal"},
+                                        {"Spatio-Temporal (Recommended)", "spatiotemporal"}}),
+                    runtimeBoolSetting("lssSunAngleAuto", "LSS Auto Soft-Sun Cone from HDRI", true, true),
+                    runtimeFloatSetting("lssSunAngleDeg", "LSS Manual Soft-Sun Half-Angle (deg)", 1.5f, 0.0f, 8.0f),
+                    runtimeIntSetting("lssMaxHistLen", "LSS Temporal Max History Frames", 32, 1, 63),
                     runtimeEnumSetting("bcsdfMode", "Hair BCSDF Mode", "adaptive",
                                        {{"Adaptive (FarField subpixel)", "adaptive"},
                                         {"Near-Field Chiang (4-pt)", "chiang"},
@@ -1176,7 +1192,19 @@ public:
                                         {"3D LUT Tau Avg", "tauAvg"},
                                         {"Neural Phi MS (RGB)", "phiMs"},
                                         {"Neural Psi Env (RGB)", "psiEnv"},
-                                        {"Diff Heatmap (Neural vs Dual)", "diffHeatmap"}}),
+                                        {"Diff Heatmap (Neural vs Dual)", "diffHeatmap"},
+                                        {"Signed Back Transmittance (-wo)", "signedBack"},
+                                        {"LSS Shadow & Penumbra", "lssShadow"}}),
+                    runtimeBoolSetting("neuralRimMs", "Neural 2nd Pass for Rim/Secondary Light", false, true),
+                    runtimeBoolSetting("neuralOnlineTrain", "Online GPU Fine-Tuning (CoopVec + LSS PT)", false, true),
+                    runtimeBoolSetting("neuralOnlinePaused", "Online Fine-Tuning Pause", false, true),
+                    runtimeBoolSetting("neuralOnlineUseAdapted", "Use Adapted Weights (Base vs Adapted A/B)", true, true),
+                    runtimeIntSetting("neuralOnlineSamples", "Online PT Samples / Step", 4096, 1024, 8192),
+                    runtimeIntSetting("neuralOnlineMaxBounces", "Online PT Max Bounces", 20, 8, 32),
+                    runtimeIntSetting("neuralOnlineSteps", "Online Step Budget (0 = Continuous)", 0, 0, 10000),
+                    runtimeFloatSetting("neuralOnlineLearningRate", "Online AdamW Base LR", 3e-4f, 1e-5f, 1e-2f),
+                    runtimeFloatSetting("neuralOnlineAnchorLambda", "Online Base Anchor Lambda", 1e-3f, 0.0f, 0.1f),
+                    runtimeActionCounterSetting("neuralOnlineResetSerial", "Reset Adapted Weights to Base", true),
                     runtimeFloatSetting("neuralSplitPos", "Neural Split Position", 0.50f, 0.0f, 1.0f),
                     runtimeFloatSetting("neuralDomTauScale", "Neural DOM Tau Scale", 1.0f, 0.1f, 4.0f),
                     runtimeFloatSetting("neuralContextDensityScale", "Neural 3D Context Scale", 1.0f, 0.1f, 4.0f),
@@ -1507,6 +1535,8 @@ public:
             domOpacityTex_.reset();
             domOpacityTexView_.reset();
             domTexResolution_ = 0u;
+            resetLssResources();
+            onlineTrainer_.reset();
         }
         if (!device_) {
             return makeError(Error::InvalidArgument);
@@ -2626,7 +2656,9 @@ public:
             context.properties().value("overflowPolicy", std::string("diagnostic")) == "nearest" ? 1u : 0u;
         p.shadows = context.properties().value("shadows", true) ? 1u : 0u;
         const std::string shadowModeStr = context.properties().value("shadowMode", std::string("auto"));
-        p.shadowMode = shadowModeStr == "deepOpacityMap" ? 1u : (shadowModeStr == "analytic" ? 2u : 0u);
+        p.shadowMode = shadowModeStr == "deepOpacityMap"
+            ? 1u
+            : (shadowModeStr == "analytic" ? 2u : (shadowModeStr == "lssRayQuery" ? 3u : 0u));
         const std::string bcsdfModeStr = context.properties().value("bcsdfMode", std::string("adaptive"));
         p.bcsdfMode = bcsdfModeStr == "chiang" ? 1u : (bcsdfModeStr == "farField" ? 2u : 0u);
 
@@ -2754,6 +2786,13 @@ public:
             }
         }
 
+        float hdriSunCoreRmsDeg = 1.5f;
+        Buffer* activeEnvShBuf = nullptr;
+        Buffer* activeEnvPrefilteredBuf = nullptr;
+        TextureView* activeEnvRadianceView = nullptr;
+        TextureView* activeEnvPrefilteredView = nullptr;
+        SamplerDesc activeEnvPrefilteredSampler{};
+        bool hasActiveEnvPrefilteredSampler = false;
         if (context.properties().value("useEnvironmentLighting", false)) {
             if (const auto* envRes = context.resources<EnvironmentResourceSet>()) {
                 const auto& env = envRes->lighting;
@@ -2767,19 +2806,41 @@ public:
                     if (env.sphericalHarmonicsBuffer && env.prefilteredSpecularBuffer) {
                         p.envIrradianceSH = writer.bufferSpan<float[4]>(env.sphericalHarmonicsBuffer);
                         p.envPrefiltered = writer.bufferSpan<float[4]>(env.prefilteredSpecularBuffer);
+                        activeEnvShBuf = env.sphericalHarmonicsBuffer;
+                        activeEnvPrefilteredBuf = env.prefilteredSpecularBuffer;
                         p.hasEnvIBL = 1u;
                         if (env.prefilteredSpecularView != nullptr && env.prefilteredSpecularSampler != nullptr) {
                             p.envPrefilteredTex = writer.sampledImageHandle(env.prefilteredSpecularView);
                             p.envPrefilteredSampler = writer.samplerHandle(*env.prefilteredSpecularSampler);
+                            activeEnvPrefilteredView = env.prefilteredSpecularView;
+                            activeEnvPrefilteredSampler = *env.prefilteredSpecularSampler;
+                            hasActiveEnvPrefilteredSampler = true;
                             p.hasEnvPrefilteredTex = 1u;
                         }
                     }
                     if (env.mapAvailable && env.radianceView) {
                         p.envRadiance = writer.sampledImageHandle(env.radianceView);
                         p.envSampler = writer.samplerHandle({.addressU = SamplerAddressMode::Repeat});
+                        activeEnvRadianceView = env.radianceView;
                         p.hasEnvRadiance = 1u;
                         p.envBackground =
                             (env.settings.visible && context.properties().value("envBackground", true)) ? 1u : 0u;
+                    }
+                    if (env.dominantPeak.hasSunPeak) {
+                        const float rotRad = p.envParams[1];
+                        const float c = std::cos(rotRad);
+                        const float s = std::sin(rotRad);
+                        const auto& d = env.dominantPeak.dominantDir;
+                        // Inverse of strandRotateEnvDir(worldDir, rotRad) maps HDRI local -> world.
+                        p.hdriSunDirPeak[0] = c * d[0] + s * d[2];
+                        p.hdriSunDirPeak[1] = d[1];
+                        p.hdriSunDirPeak[2] = -s * d[0] + c * d[2];
+                        p.hdriSunDirPeak[3] = 1.0f;
+                        p.hdriSunIrradianceCap[0] = env.dominantPeak.sunIrradiance[0] * p.envParams[0];
+                        p.hdriSunIrradianceCap[1] = env.dominantPeak.sunIrradiance[1] * p.envParams[0];
+                        p.hdriSunIrradianceCap[2] = env.dominantPeak.sunIrradiance[2] * p.envParams[0];
+                        p.hdriSunIrradianceCap[3] = env.dominantPeak.peakCap;
+                        hdriSunCoreRmsDeg = std::clamp(env.dominantPeak.sunCoreRmsDeg, 0.35f, 8.0f);
                     }
                 }
             }
@@ -2827,6 +2888,8 @@ public:
         else if (debugViewStr == "phiMs") { neuralDebugViewVal = 4u; }
         else if (debugViewStr == "psiEnv") { neuralDebugViewVal = 5u; }
         else if (debugViewStr == "diffHeatmap") { neuralDebugViewVal = 6u; }
+        else if (debugViewStr == "signedBack") { neuralDebugViewVal = 7u; }
+        else if (debugViewStr == "lssShadow") { neuralDebugViewVal = 8u; }
 
         const std::string layerStrategyStr = context.properties().value("neuralLayerStrategy", std::string("cached"));
         uint32_t neuralLayerStrategyVal = 0u;
@@ -2837,6 +2900,11 @@ public:
         bool neuralUseCoopVec = false;
         uint32_t neuralHiddenDim = 32u;
         uint32_t neuralHiddenLayers = 2u;
+        std::shared_ptr<const HairNeuralResources> activeNeuralResources;
+        TextureView* activeOptContextView = nullptr;
+        TextureView* activeOptVolumeMaskView = nullptr;
+        TextureView* activeLssKeyView = nullptr;
+        TextureView* activeLssAuxView = nullptr;
         p.neuralMode = neuralModeVal;
         p.neuralLayerStrategy = neuralLayerStrategyVal;
         p.neuralDebugView = neuralDebugViewVal;
@@ -2852,12 +2920,16 @@ public:
             else if (profileStr == "quality") { profile = HairNeuralProfile::Quality; }
 
             std::string neuralLog;
-            auto neuralRes = hairNeuralResources(*device_, **registry, profile, neuralLog);
+            const std::string modelPathOverride = context.properties().value("neuralModelPath", std::string{});
+            auto neuralRes = !modelPathOverride.empty()
+                ? hairNeuralResourcesFromPath(*device_, **registry, std::filesystem::path(modelPathOverride), neuralLog)
+                : hairNeuralResources(*device_, **registry, profile, neuralLog);
             if (!neuralRes) {
                 spdlog::error("[StrandLightingPass] {}", neuralLog);
                 return makeError(neuralRes.error());
             }
-            const auto& res = **neuralRes;
+            activeNeuralResources = *neuralRes;
+            const auto& res = *activeNeuralResources;
             const std::string backendStr = context.properties().value("neuralBackend", std::string("auto"));
             if (backendStr == "coopVec") {
                 if (!device_->capabilities().cooperativeVector || !res.coopVec.valid()) {
@@ -2889,12 +2961,16 @@ public:
             p.neuralDecodeParams[2] = res.metadata.outputBias;
             p.neuralDecodeParams[3] = res.metadata.outputScale;
             const bool neuralFullGamut = (res.metadata.flags & kHairNeuralFlagFullGamut) != 0u;
-            p.neuralFlags = 1u | (neuralUseCoopVec ? 2u : 0u) | (neuralFullGamut ? 4u : 0u);
+            const bool neuralRimMs = context.properties().value("neuralRimMs", false);
+            const uint32_t schemaVer = std::clamp(res.spec.featureSchemaVersion, kHairNeuralFeatureSchemaV2, kHairNeuralFeatureSchemaV4);
+            p.neuralFlags = 1u | (neuralUseCoopVec ? 2u : 0u) | (neuralFullGamut ? 4u : 0u) |
+                            (neuralRimMs ? 8u : 0u) | ((schemaVer & 0xFu) << 4u);
 
             auto externalOptLut = context.inputTexture("opticalContextLut");
             if (externalOptLut.valid()) {
                 p.opticalContextLut = writer.sampledImageHandle(externalOptLut.view());
                 p.opticalContextSampler = writer.samplerHandle({});
+                activeOptContextView = externalOptLut.view();
                 p.hasOpticalContext = 1u;
             } else if (hasPublishedFrame && publishedFrame.segmentCount > 0u &&
                        publishedFrame.optBoundsInvExtentFlag[3] > 0.5f) {
@@ -2926,7 +3002,8 @@ public:
                     }
                     opticalDensityBuffer_ = std::move(*created);
                 }
-                if (!opticalContextTexture_ || !opticalContextView_) {
+                if (!opticalContextTexture_ || !opticalContextView_ ||
+                    !opticalVolumeMaskTexture_ || !opticalVolumeMaskView_) {
                     auto createdTex = device_->createTexture(TextureDesc{
                         .type = TextureType::Texture3D,
                         .usage = TextureUsageBits::Storage | TextureUsageBits::Sampled,
@@ -2942,8 +3019,25 @@ public:
                     if (!createdView || !*createdView) {
                         return makeError(createdView ? Error::Failure : createdView.error());
                     }
+                    auto createdVolMask = device_->createTexture(TextureDesc{
+                        .type = TextureType::Texture3D,
+                        .usage = TextureUsageBits::Storage | TextureUsageBits::Sampled,
+                        .format = Format::RGBA16Sfloat,
+                        .width = kStrandOpticalContextDim,
+                        .height = kStrandOpticalContextDim,
+                        .depth = kStrandOpticalContextDim,
+                    });
+                    if (!createdVolMask || !*createdVolMask) {
+                        return makeError(createdVolMask ? Error::Failure : createdVolMask.error());
+                    }
+                    auto createdVolMaskView = device_->createTextureView(**createdVolMask, {});
+                    if (!createdVolMaskView || !*createdVolMaskView) {
+                        return makeError(createdVolMaskView ? Error::Failure : createdVolMaskView.error());
+                    }
                     opticalContextTexture_ = std::move(*createdTex);
                     opticalContextView_ = std::move(*createdView);
+                    opticalVolumeMaskTexture_ = std::move(*createdVolMask);
+                    opticalVolumeMaskView_ = std::move(*createdVolMaskView);
                     opticalContextLayout_ = TextureLayout::Undefined;
                     opticalContextBaked_ = false;
                 }
@@ -2951,6 +3045,8 @@ public:
                     frameCtx->retain(opticalDensityBuffer_);
                     frameCtx->retain(opticalContextTexture_);
                     frameCtx->retain(opticalContextView_);
+                    frameCtx->retain(opticalVolumeMaskTexture_);
+                    frameCtx->retain(opticalVolumeMaskView_);
                 }
 
                 const scene::Scene* activeScene =
@@ -2980,6 +3076,8 @@ public:
                     op.frame = optWriter.bufferSpan<StrandFrame>(frame.buffer());
                     op.densityGrid = optWriter.bufferSpan<uint32_t>(opticalDensityBuffer_.get());
                     op.outOpticalContextLut = optWriter.storageImageHandle(opticalContextView_.get());
+                    op.outOpticalVolumeMask = optWriter.storageImageHandle(opticalVolumeMaskView_.get());
+                    op.hasVolumeMask = 1u;
                     op.segmentCount = publishedFrame.segmentCount;
 
                     const float3 optMin{
@@ -3123,16 +3221,27 @@ public:
                     }
                     if (auto r = computeBarrier(commands); !r) { return r; }
 
-                    TextureBarrierDesc toGeneral{
-                        .texture = opticalContextTexture_.get(),
-                        .oldLayout = opticalContextLayout_,
-                        .newLayout = TextureLayout::General,
-                        .before = {PipelineStageBits::ComputeShader,
-                                   opticalContextLayout_ == TextureLayout::Undefined
-                                       ? AccessBits::None : AccessBits::ShaderRead},
-                        .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                    TextureBarrierDesc toGeneral[2]{
+                        {
+                            .texture = opticalContextTexture_.get(),
+                            .oldLayout = opticalContextLayout_,
+                            .newLayout = TextureLayout::General,
+                            .before = {PipelineStageBits::ComputeShader,
+                                       opticalContextLayout_ == TextureLayout::Undefined
+                                           ? AccessBits::None : AccessBits::ShaderRead},
+                            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                        },
+                        {
+                            .texture = opticalVolumeMaskTexture_.get(),
+                            .oldLayout = opticalContextLayout_,
+                            .newLayout = TextureLayout::General,
+                            .before = {PipelineStageBits::ComputeShader,
+                                       opticalContextLayout_ == TextureLayout::Undefined
+                                           ? AccessBits::None : AccessBits::ShaderRead},
+                            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                        },
                     };
-                    if (auto r = commands.synchronize(BarrierDesc{.textures = {&toGeneral, 1}}); !r) { return r; }
+                    if (auto r = commands.synchronize(BarrierDesc{.textures = {toGeneral, 2}}); !r) { return r; }
 
                     const uint32_t lutGroups = (kStrandOpticalContextDim + 7u) / 8u;
                     if (auto r = optContextIntegrateProgram_.dispatch(
@@ -3141,14 +3250,23 @@ public:
                         return r;
                     }
 
-                    TextureBarrierDesc toRead{
-                        .texture = opticalContextTexture_.get(),
-                        .oldLayout = TextureLayout::General,
-                        .newLayout = TextureLayout::ShaderRead,
-                        .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
-                        .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead},
+                    TextureBarrierDesc toRead[2]{
+                        {
+                            .texture = opticalContextTexture_.get(),
+                            .oldLayout = TextureLayout::General,
+                            .newLayout = TextureLayout::ShaderRead,
+                            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead},
+                        },
+                        {
+                            .texture = opticalVolumeMaskTexture_.get(),
+                            .oldLayout = TextureLayout::General,
+                            .newLayout = TextureLayout::ShaderRead,
+                            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+                            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead},
+                        },
                     };
-                    if (auto r = commands.synchronize(BarrierDesc{.textures = {&toRead, 1}}); !r) { return r; }
+                    if (auto r = commands.synchronize(BarrierDesc{.textures = {toRead, 2}}); !r) { return r; }
                     opticalContextLayout_ = TextureLayout::ShaderRead;
                     opticalContextBaked_ = true;
                     lastOptSegmentsBuffer_ = segments.buffer();
@@ -3162,8 +3280,12 @@ public:
                 }
 
                 p.opticalContextLut = writer.sampledImageHandle(opticalContextView_.get());
+                p.opticalVolumeMask = writer.sampledImageHandle(opticalVolumeMaskView_.get());
                 p.opticalContextSampler = writer.samplerHandle({});
+                activeOptContextView = opticalContextView_.get();
+                activeOptVolumeMaskView = opticalVolumeMaskView_.get();
                 p.hasOpticalContext = 1u;
+                p.neuralFlags |= 256u;
             }
         }
 
@@ -3207,7 +3329,375 @@ public:
             }
         }
         p.materialCount = activeMaterialCount;
-        const bool specUseDom = (p.hasDomInputs != 0u) && hasPublishedFrame && (publishedFrame.hasDom != 0u) &&
+        // P1-4B Real-Time Blackwell LSS RayQuery Soft-Sun Shadows + Decoupled Spatio-Temporal Filter.
+        // Strictly lazy-allocated ONLY when shadowMode == "lssRayQuery" and Scene TLAS is bound (0 MB / 0 ms in DOM mode).
+        auto* sceneTlas = context.inputAccelerationStructure("accelerationStructure");
+        const bool useLssRayQuery = (p.shadows != 0u) && (p.shadowMode == 3u) &&
+            (sceneTlas != nullptr) && device_->capabilities().rayQuery &&
+            hasPublishedFrame && (publishedFrame.segmentCount > 0u);
+        if (useLssRayQuery) {
+            const uint32_t width = context.width();
+            const uint32_t height = context.height();
+            const std::string lssFilterStr = context.properties().value("lssFilterMode", std::string("spatiotemporal"));
+            uint32_t lssFilterMode = kStrandLssFilterSpatiotemporal;
+            if (lssFilterStr == "off") { lssFilterMode = kStrandLssFilterOff; }
+            else if (lssFilterStr == "spatial") { lssFilterMode = kStrandLssFilterSpatial; }
+            else if (lssFilterStr == "temporal") { lssFilterMode = kStrandLssFilterTemporal; }
+
+            // Resolve primary key, secondary/rim, and optional unaligned HDRI sun directions matching NativeStrands.slang.
+            auto normalizeVec3 = [](float x, float y, float z, float3 fallback) {
+                const float l2 = x * x + y * y + z * z;
+                if (l2 <= 1e-12f) { return fallback; }
+                const float inv = 1.0f / std::sqrt(l2);
+                return float3{x * inv, y * inv, z * inv};
+            };
+            const float3 groomCenter{
+                publishedFrame.domViews[0].originSlab[0],
+                publishedFrame.domViews[0].originSlab[1],
+                publishedFrame.domViews[0].originSlab[2],
+            };
+            auto resolveSceneLightDir = [&](const StrandSceneLight& sl) -> float3 {
+                if (sl.directionType[3] < 0.5f) {
+                    return normalizeVec3(-sl.directionType[0], -sl.directionType[1], -sl.directionType[2], {0.0f, 1.0f, 0.0f});
+                }
+                return normalizeVec3(
+                    sl.positionRange[0] - groomCenter.x,
+                    sl.positionRange[1] - groomCenter.y,
+                    sl.positionRange[2] - groomCenter.z,
+                    {0.0f, 1.0f, 0.0f});
+            };
+
+            float3 wiKey = normalizeVec3(p.light[0], p.light[1], p.light[2], {0.0f, 0.0f, 1.0f});
+            float3 wiRim = normalizeVec3(p.rimLight[0], p.rimLight[1], p.rimLight[2], {-0.55f, 0.45f, -0.70f});
+            bool hasKeyLight = (p.light[3] > 1e-4f);
+            bool hasRimLight = (p.rimLight[3] > 1e-4f);
+            if (p.useSceneLights != 0u && !uploadedSceneLights_.empty() && p.envScatterParams[1] > 0.0f) {
+                uint32_t primaryIdx = UINT32_MAX;
+                uint32_t secondaryIdx = UINT32_MAX;
+                for (uint32_t li = 0u; li < uint32_t(uploadedSceneLights_.size()); ++li) {
+                    const uint32_t slot = uint32_t(std::lround(uploadedSceneLights_[li].spotOrHalfWidth[3]));
+                    if (slot == 1u && primaryIdx == UINT32_MAX) { primaryIdx = li; }
+                    else if (slot == 2u && secondaryIdx == UINT32_MAX) { secondaryIdx = li; }
+                }
+                if (primaryIdx == UINT32_MAX) { primaryIdx = 0u; }
+                if (secondaryIdx == UINT32_MAX && uploadedSceneLights_.size() > 1u) {
+                    for (uint32_t li = 0u; li < uint32_t(uploadedSceneLights_.size()); ++li) {
+                        if (li != primaryIdx) { secondaryIdx = li; break; }
+                    }
+                }
+                if (primaryIdx < uploadedSceneLights_.size()) {
+                    const auto& sl = uploadedSceneLights_[primaryIdx];
+                    wiKey = resolveSceneLightDir(sl);
+                    hasKeyLight = (sl.colorShadow[0] + sl.colorShadow[1] + sl.colorShadow[2]) > 1e-4f;
+                }
+                if (secondaryIdx < uploadedSceneLights_.size()) {
+                    const auto& sl = uploadedSceneLights_[secondaryIdx];
+                    wiRim = resolveSceneLightDir(sl);
+                    hasRimLight = (sl.colorShadow[0] + sl.colorShadow[1] + sl.colorShadow[2]) > 1e-4f;
+                } else {
+                    hasRimLight = false;
+                }
+            }
+
+            const bool hasHdriSun = (p.hdriSunDirPeak[3] >= 0.5f) &&
+                ((p.hdriSunIrradianceCap[0] + p.hdriSunIrradianceCap[1] + p.hdriSunIrradianceCap[2]) > 1e-4f);
+            const float3 wiSun = hasHdriSun
+                ? normalizeVec3(p.hdriSunDirPeak[0], p.hdriSunDirPeak[1], p.hdriSunDirPeak[2], {0.0f, 1.0f, 0.0f})
+                : float3{0.0f, 1.0f, 0.0f};
+            const bool hasSeparateSun = hasHdriSun && (dot(wiKey, wiSun) < 0.985f);
+            const uint32_t auxLayers = hasSeparateSun ? 2u : (hasRimLight ? 1u : 0u);
+
+            // Lazy compile LSS kernels
+            if (!lssTraceProgram_.valid() || !lssTemporalProgram_.valid() || !lssSpatialProgram_.valid()) {
+                auto compileLss = [&](const ShaderRequest& req, const char* dbg, ComputeKernel& out) -> Result<> {
+                    ShaderRequestView view(req);
+                    std::string lssLog;
+                    auto r = ShaderRegistry::instance().getComputeKernel(
+                        *device_, view.desc(),
+                        {.parameters = parameterAbi<StrandLssShadowParams>(kStrandLssShadowABI), .debugName = dbg},
+                        out, lssLog);
+                    if (!r) {
+                        spdlog::error("[StrandLightingPass] Failed to compile {}: {}", dbg, lssLog);
+                    }
+                    return r;
+                };
+                if (auto r = compileLss(makeStrandLssShadowTraceShaderRequest(), "StrandLssShadowTrace", lssTraceProgram_); !r) { return r; }
+                if (auto r = compileLss(makeStrandLssTemporalShaderRequest(), "StrandLssTemporal", lssTemporalProgram_); !r) { return r; }
+                if (auto r = compileLss(makeStrandLssSpatialShaderRequest(), "StrandLssSpatial", lssSpatialProgram_); !r) { return r; }
+            }
+
+            if (auto r = ensureLssTextures(width, height, auxLayers); !r) {
+                return r;
+            }
+            if (auto* frameCtx = RenderFrameContext::from(commands)) {
+                frameCtx->retain(lssKeyRawTex_);
+                frameCtx->retain(lssKeyRawView_);
+                frameCtx->retain(lssKeyFilteredTex_);
+                frameCtx->retain(lssKeyFilteredView_);
+                for (uint32_t s = 0u; s < 2u; ++s) {
+                    frameCtx->retain(lssHistKeyTex_[s]);
+                    frameCtx->retain(lssHistKeyView_[s]);
+                    frameCtx->retain(lssHistMetaTex_[s]);
+                    frameCtx->retain(lssHistMetaView_[s]);
+                }
+                if (auxLayers > 0u) {
+                    frameCtx->retain(lssAuxRawTex_);
+                    frameCtx->retain(lssAuxRawView_);
+                    frameCtx->retain(lssAuxFilteredTex_);
+                    frameCtx->retain(lssAuxFilteredView_);
+                    for (uint32_t s = 0u; s < 2u; ++s) {
+                        frameCtx->retain(lssHistAuxTex_[s]);
+                        frameCtx->retain(lssHistAuxView_[s]);
+                    }
+                }
+            }
+
+            const float3 curEye{publishedFrame.camera.eyeNear[0], publishedFrame.camera.eyeNear[1], publishedFrame.camera.eyeNear[2]};
+            const float3 prevEye{publishedFrame.previousCamera.eyeNear[0], publishedFrame.previousCamera.eyeNear[1], publishedFrame.previousCamera.eyeNear[2]};
+            const float3 curFwd{publishedFrame.camera.forwardFar[0], publishedFrame.camera.forwardFar[1], publishedFrame.camera.forwardFar[2]};
+            const float3 prevFwd{publishedFrame.previousCamera.forwardFar[0], publishedFrame.previousCamera.forwardFar[1], publishedFrame.previousCamera.forwardFar[2]};
+            const float eyeDelta = length(curEye - prevEye);
+            const float fwdDot = std::clamp(dot(curFwd, prevFwd), -1.0f, 1.0f);
+            const bool cameraMoved = (eyeDelta > 1e-4f) || (fwdDot < 0.99998f);
+            const float charD = std::max(publishedFrame.optBoundsMinCharD[3], 0.1f);
+            const float camMotion = std::clamp(eyeDelta / std::max(0.05f * charD, 1e-3f) + (1.0f - fwdDot) * 500.0f, 0.0f, 1.0f);
+
+            const auto* groomSub = context.subsystem<GroomSubsystem>();
+            const bool hasDynamicSim = (groomSub != nullptr) &&
+                (groomSub->snapshot().hasSimulationData() || groomSub->snapshot().hasScalpDeformData());
+            const float phaseDelta = std::abs(publishedFrame.phase - publishedFrame.previousPhase);
+            const float windMotion = hasDynamicSim
+                ? 0.015f
+                : (phaseDelta * std::max(publishedFrame.amplitude, 0.0f));
+
+            const bool lightChanged = !lssHistoryValid_ ||
+                dot(wiKey, lssLastKeyDir_) < 0.9998f ||
+                (hasRimLight && dot(wiRim, lssLastRimDir_) < 0.9998f) ||
+                (hasSeparateSun && dot(wiSun, lssLastSunDir_) < 0.9998f);
+            const bool historyReset = !lssHistoryValid_ || lightChanged ||
+                (publishedFrame.historyValid == 0u) || (lssLastFilterMode_ != lssFilterMode) ||
+                (lssLastSegmentCount_ != publishedFrame.segmentCount);
+
+            const bool sunAuto = context.properties().value("lssSunAngleAuto", true);
+            const float manualDeg = strandNumber(context.properties(), "lssSunAngleDeg", 1.5f, 0.0f, 8.0f);
+            const float keyAngleDeg = sunAuto ? (hasHdriSun ? hdriSunCoreRmsDeg : 1.5f) : manualDeg;
+            const float rimAngleDeg = std::clamp(keyAngleDeg * 1.25f, 0.75f, 8.0f);
+            const float extraSunDeg = hasHdriSun ? hdriSunCoreRmsDeg : keyAngleDeg;
+            constexpr float kDegToRad = std::numbers::pi_v<float> / 180.0f;
+            const uint32_t maxHistLen = uint32_t(std::clamp(context.properties().value("lssMaxHistLen", 32), 1, 63));
+            const uint32_t prevSlot = lssHistParity_ & 1u;
+            const uint32_t currSlot = (lssHistParity_ ^ 1u) & 1u;
+
+            uint32_t dynFlags = 0u;
+            if (historyReset) { dynFlags |= kStrandLssDynFlagHistoryReset; }
+            if (cameraMoved) { dynFlags |= kStrandLssDynFlagCameraMoved; }
+            if (p.hasOpaqueDepth != 0u) { dynFlags |= kStrandLssDynFlagHasOpaqueDepth; }
+            if ((p.neuralFlags & 256u) != 0u && opticalVolumeMaskView_) { dynFlags |= kStrandLssDynFlagHasVolumeMask; }
+            if ((p.neuralFlags & 8u) != 0u) { dynFlags |= kStrandLssDynFlagEnableRimNeural; }
+            if (device_->capabilities().rayTracingLinearSweptSpheres) { dynFlags |= kStrandLssDynFlagUseLssHardware; }
+            if (hasRimLight) { dynFlags |= kStrandLssDynFlagHasSecondary; }
+            if (hasSeparateSun) { dynFlags |= kStrandLssDynFlagHasSeparateSun; }
+            if (p.opaqueDepthMode == 0u) { dynFlags |= kStrandLssDynFlagOpaqueDepthLinear; }
+
+            const uint32_t gx = (width + 7u) / 8u;
+            const uint32_t gy = (height + 7u) / 8u;
+
+            auto fillLssBase = [&](ParameterWriter& w) {
+                StrandLssShadowParams lp{};
+                lp.segmentsHot = w.bufferSpan<StrandSegmentHot>(segments.buffer(), BufferRange{0, hotRegionBytes});
+                lp.frame = w.bufferSpan<StrandFrame>(frame.buffer());
+                lp.records = w.bufferSpan<StrandVisibilityRecord>(records.buffer());
+                lp.counts = w.storageImageHandle(context.inputTexture("counts").view());
+                lp.sceneTlas = w.accelerationStructure(sceneTlas).value;
+                if (p.hasOpaqueDepth != 0u && lightingOpaqueDepth.valid()) {
+                    lp.opaqueDepth = w.sampledImageHandle(lightingOpaqueDepth.view());
+                }
+                if ((dynFlags & kStrandLssDynFlagHasVolumeMask) != 0u && opticalVolumeMaskView_) {
+                    lp.opticalVolumeMask = w.sampledImageHandle(opticalVolumeMaskView_.get());
+                }
+                lp.linearSampler = w.samplerHandle({});
+                lp.keyDirIntensity[0] = wiKey.x;
+                lp.keyDirIntensity[1] = wiKey.y;
+                lp.keyDirIntensity[2] = wiKey.z;
+                lp.keyDirIntensity[3] = hasKeyLight ? 1.0f : 0.0f;
+                lp.rimDirIntensity[0] = wiRim.x;
+                lp.rimDirIntensity[1] = wiRim.y;
+                lp.rimDirIntensity[2] = wiRim.z;
+                lp.rimDirIntensity[3] = hasRimLight ? 1.0f : 0.0f;
+                lp.sunDirIntensity[0] = wiSun.x;
+                lp.sunDirIntensity[1] = wiSun.y;
+                lp.sunDirIntensity[2] = wiSun.z;
+                lp.sunDirIntensity[3] = hasSeparateSun ? 1.0f : 0.0f;
+                lp.sunAngleParams[0] = keyAngleDeg * kDegToRad;
+                lp.sunAngleParams[1] = rimAngleDeg * kDegToRad;
+                lp.sunAngleParams[2] = extraSunDeg * kDegToRad;
+                lp.sunAngleParams[3] = windMotion;
+                lp.filterParams[0] = camMotion;
+                lp.filterParams[1] = std::max(p.neuralParams[1], 0.05f);
+                lp.filterParams[2] = 8.0f;
+                lp.filterParams[3] = p.contactShadowParams[1];
+                lp.flags[0] = uint32_t(context.frameIndex());
+                lp.flags[1] = lssFilterMode;
+                lp.flags[2] = dynFlags;
+                lp.flags[3] = (maxHistLen & 0xFFu) | ((auxLayers & 3u) << 8u);
+                return lp;
+            };
+
+            auto transitionLssTex = [&](Texture* tex, TextureLayout& layout, uint32_t layers, TextureLayout target,
+                                        AccessBits dstAccess) -> Result<> {
+                if (!tex) { return {}; }
+                const AccessBits srcAccess =
+                    layout == TextureLayout::Undefined ? AccessBits::None
+                    : (layout == TextureLayout::General ? AccessBits::ShaderWrite : AccessBits::ShaderRead);
+                TextureBarrierDesc b{
+                    .texture = tex,
+                    .oldLayout = layout,
+                    .newLayout = target,
+                    .before = {PipelineStageBits::ComputeShader, srcAccess},
+                    .after = {PipelineStageBits::ComputeShader, dstAccess},
+                    .range = {.baseMip = 0u, .mipCount = 1u, .baseLayer = 0u, .layerCount = layers},
+                };
+                if (auto r = commands.synchronize(BarrierDesc{.textures = {&b, 1}}); !r) { return r; }
+                layout = target;
+                return {};
+            };
+
+            // Pass 1: StrandLssShadowTrace -> lssKeyRaw (+ lssAuxRaw)
+            if (auto r = transitionLssTex(lssKeyRawTex_.get(), lssKeyRawLayout_, 3u, TextureLayout::General, AccessBits::ShaderWrite); !r) { return r; }
+            if (auxLayers > 0u) {
+                if (auto r = transitionLssTex(lssAuxRawTex_.get(), lssAuxRawLayout_, 2u, TextureLayout::General, AccessBits::ShaderWrite); !r) { return r; }
+            }
+            {
+                auto scope = context.profileScope(commands, "StrandLssShadowTrace");
+                ParameterWriter tw(*device_, **registry, RenderFrameContext::from(commands));
+                StrandLssShadowParams tp = fillLssBase(tw);
+                tp.outLssKey = tw.storageImageHandle(lssKeyRawView_.get());
+                if (auxLayers > 0u) {
+                    tp.outLssAux = tw.storageImageHandle(lssAuxRawView_.get());
+                }
+                auto tEnc = tw.encode(tp, kStrandLssShadowABI);
+                if (!tEnc) { return makeError(tEnc.error()); }
+                if (auto r = lssTraceProgram_.dispatch(commands, *tEnc, gx, gy, 1u); !r) { return r; }
+            }
+
+            TextureView* finalKeyView = lssKeyRawView_.get();
+            TextureView* finalAuxView = (auxLayers > 0u) ? lssAuxRawView_.get() : nullptr;
+
+            if (lssFilterMode == kStrandLssFilterOff) {
+                if (auto r = transitionLssTex(lssKeyRawTex_.get(), lssKeyRawLayout_, 3u, TextureLayout::ShaderRead, AccessBits::ShaderRead); !r) { return r; }
+                if (auxLayers > 0u) {
+                    if (auto r = transitionLssTex(lssAuxRawTex_.get(), lssAuxRawLayout_, 2u, TextureLayout::ShaderRead, AccessBits::ShaderRead); !r) { return r; }
+                }
+                lssHistoryValid_ = false;
+            } else {
+                // Pass 2: StrandLssTemporal -> lssKeyFiltered (+ lssAuxFiltered) & lssHist*Curr
+                if (auto r = transitionLssTex(lssKeyRawTex_.get(), lssKeyRawLayout_, 3u, TextureLayout::ShaderRead, AccessBits::ShaderRead); !r) { return r; }
+                if (auto r = transitionLssTex(lssKeyFilteredTex_.get(), lssKeyFilteredLayout_, 3u, TextureLayout::General, AccessBits::ShaderWrite); !r) { return r; }
+                if (auto r = transitionLssTex(lssHistKeyTex_[currSlot].get(), lssHistKeyLayout_[currSlot], 2u, TextureLayout::General, AccessBits::ShaderWrite); !r) { return r; }
+                if (auto r = transitionLssTex(lssHistMetaTex_[currSlot].get(), lssHistMetaLayout_[currSlot], 2u, TextureLayout::General, AccessBits::ShaderWrite); !r) { return r; }
+                if (lssHistKeyLayout_[prevSlot] != TextureLayout::ShaderRead) {
+                    if (auto r = transitionLssTex(lssHistKeyTex_[prevSlot].get(), lssHistKeyLayout_[prevSlot], 2u, TextureLayout::ShaderRead, AccessBits::ShaderRead); !r) { return r; }
+                }
+                if (lssHistMetaLayout_[prevSlot] != TextureLayout::ShaderRead) {
+                    if (auto r = transitionLssTex(lssHistMetaTex_[prevSlot].get(), lssHistMetaLayout_[prevSlot], 2u, TextureLayout::ShaderRead, AccessBits::ShaderRead); !r) { return r; }
+                }
+                if (auxLayers > 0u) {
+                    if (auto r = transitionLssTex(lssAuxRawTex_.get(), lssAuxRawLayout_, 2u, TextureLayout::ShaderRead, AccessBits::ShaderRead); !r) { return r; }
+                    if (auto r = transitionLssTex(lssAuxFilteredTex_.get(), lssAuxFilteredLayout_, 2u, TextureLayout::General, AccessBits::ShaderWrite); !r) { return r; }
+                    if (auto r = transitionLssTex(lssHistAuxTex_[currSlot].get(), lssHistAuxLayout_[currSlot], 2u, TextureLayout::General, AccessBits::ShaderWrite); !r) { return r; }
+                    if (lssHistAuxLayout_[prevSlot] != TextureLayout::ShaderRead) {
+                        if (auto r = transitionLssTex(lssHistAuxTex_[prevSlot].get(), lssHistAuxLayout_[prevSlot], 2u, TextureLayout::ShaderRead, AccessBits::ShaderRead); !r) { return r; }
+                    }
+                }
+                {
+                    auto scope = context.profileScope(commands, "StrandLssTemporal");
+                    ParameterWriter mw(*device_, **registry, RenderFrameContext::from(commands));
+                    StrandLssShadowParams mp = fillLssBase(mw);
+                    mp.lssKeyIn = mw.sampledImageHandle(lssKeyRawView_.get());
+                    mp.lssHistKeyPrev = mw.sampledImageHandle(lssHistKeyView_[prevSlot].get());
+                    mp.lssHistMetaPrev = mw.sampledImageHandle(lssHistMetaView_[prevSlot].get());
+                    mp.outLssKey = mw.storageImageHandle(lssKeyFilteredView_.get());
+                    mp.outLssHistKeyCurr = mw.storageImageHandle(lssHistKeyView_[currSlot].get());
+                    mp.outLssHistMetaCurr = mw.storageImageHandle(lssHistMetaView_[currSlot].get());
+                    if (auxLayers > 0u) {
+                        mp.lssAuxIn = mw.sampledImageHandle(lssAuxRawView_.get());
+                        mp.lssHistAuxPrev = mw.sampledImageHandle(lssHistAuxView_[prevSlot].get());
+                        mp.outLssAux = mw.storageImageHandle(lssAuxFilteredView_.get());
+                        mp.outLssHistAuxCurr = mw.storageImageHandle(lssHistAuxView_[currSlot].get());
+                    }
+                    auto mEnc = mw.encode(mp, kStrandLssShadowABI);
+                    if (!mEnc) { return makeError(mEnc.error()); }
+                    if (auto r = lssTemporalProgram_.dispatch(commands, *mEnc, gx, gy, 1u); !r) { return r; }
+                }
+
+                if (auto r = transitionLssTex(lssKeyFilteredTex_.get(), lssKeyFilteredLayout_, 3u, TextureLayout::ShaderRead, AccessBits::ShaderRead); !r) { return r; }
+                if (auto r = transitionLssTex(lssHistKeyTex_[currSlot].get(), lssHistKeyLayout_[currSlot], 2u, TextureLayout::ShaderRead, AccessBits::ShaderRead); !r) { return r; }
+                if (auto r = transitionLssTex(lssHistMetaTex_[currSlot].get(), lssHistMetaLayout_[currSlot], 2u, TextureLayout::ShaderRead, AccessBits::ShaderRead); !r) { return r; }
+                if (auxLayers > 0u) {
+                    if (auto r = transitionLssTex(lssAuxFilteredTex_.get(), lssAuxFilteredLayout_, 2u, TextureLayout::ShaderRead, AccessBits::ShaderRead); !r) { return r; }
+                    if (auto r = transitionLssTex(lssHistAuxTex_[currSlot].get(), lssHistAuxLayout_[currSlot], 2u, TextureLayout::ShaderRead, AccessBits::ShaderRead); !r) { return r; }
+                }
+
+                finalKeyView = lssKeyFilteredView_.get();
+                finalAuxView = (auxLayers > 0u) ? lssAuxFilteredView_.get() : nullptr;
+
+                // Pass 3 (Spatial / Spatiotemporal): 3x3 edge-stopping bilateral filter reading lssKeyFiltered + lssHist*Curr -> writing lssKeyRaw (zero extra VRAM!)
+                if (lssFilterMode == kStrandLssFilterSpatial || lssFilterMode == kStrandLssFilterSpatiotemporal) {
+                    if (auto r = transitionLssTex(lssKeyRawTex_.get(), lssKeyRawLayout_, 3u, TextureLayout::General, AccessBits::ShaderWrite); !r) { return r; }
+                    if (auxLayers > 0u) {
+                        if (auto r = transitionLssTex(lssAuxRawTex_.get(), lssAuxRawLayout_, 2u, TextureLayout::General, AccessBits::ShaderWrite); !r) { return r; }
+                    }
+                    {
+                        auto scope = context.profileScope(commands, "StrandLssSpatial");
+                        ParameterWriter sw(*device_, **registry, RenderFrameContext::from(commands));
+                        StrandLssShadowParams sp = fillLssBase(sw);
+                        sp.lssKeyIn = sw.sampledImageHandle(lssKeyFilteredView_.get());
+                        sp.lssHistKeyPrev = sw.sampledImageHandle(lssHistKeyView_[currSlot].get());
+                        sp.lssHistMetaPrev = sw.sampledImageHandle(lssHistMetaView_[currSlot].get());
+                        sp.outLssKey = sw.storageImageHandle(lssKeyRawView_.get());
+                        if (auxLayers > 0u) {
+                            sp.lssAuxIn = sw.sampledImageHandle(lssAuxFilteredView_.get());
+                            sp.lssHistAuxPrev = sw.sampledImageHandle(lssHistAuxView_[currSlot].get());
+                            sp.outLssAux = sw.storageImageHandle(lssAuxRawView_.get());
+                        }
+                        auto sEnc = sw.encode(sp, kStrandLssShadowABI);
+                        if (!sEnc) { return makeError(sEnc.error()); }
+                        if (auto r = lssSpatialProgram_.dispatch(commands, *sEnc, gx, gy, 1u); !r) { return r; }
+                    }
+                    if (auto r = transitionLssTex(lssKeyRawTex_.get(), lssKeyRawLayout_, 3u, TextureLayout::ShaderRead, AccessBits::ShaderRead); !r) { return r; }
+                    if (auxLayers > 0u) {
+                        if (auto r = transitionLssTex(lssAuxRawTex_.get(), lssAuxRawLayout_, 2u, TextureLayout::ShaderRead, AccessBits::ShaderRead); !r) { return r; }
+                    }
+                    finalKeyView = lssKeyRawView_.get();
+                    finalAuxView = (auxLayers > 0u) ? lssAuxRawView_.get() : nullptr;
+                }
+
+                lssHistParity_ = currSlot;
+                lssHistoryValid_ = (lssFilterMode == kStrandLssFilterTemporal || lssFilterMode == kStrandLssFilterSpatiotemporal);
+            }
+
+            lssLastKeyDir_ = wiKey;
+            lssLastRimDir_ = wiRim;
+            lssLastSunDir_ = wiSun;
+            lssLastFilterMode_ = lssFilterMode;
+            lssLastSegmentCount_ = publishedFrame.segmentCount;
+
+            p.lssKeyTex = writer.sampledImageHandle(finalKeyView);
+            activeLssKeyView = finalKeyView;
+            p.neuralFlags |= 512u;
+            if (auxLayers >= 1u && finalAuxView != nullptr) {
+                p.lssAuxTex = writer.sampledImageHandle(finalAuxView);
+                activeLssAuxView = finalAuxView;
+                p.neuralFlags |= 1024u;
+                if (auxLayers >= 2u) {
+                    p.neuralFlags |= 2048u;
+                }
+            }
+        } else {
+            lssHistoryValid_ = false;
+        }
+
+        const bool specUseDom = !useLssRayQuery && (p.hasDomInputs != 0u) && hasPublishedFrame && (publishedFrame.hasDom != 0u) &&
             (p.shadowMode == 1u || (p.shadowMode == 0u && publishedFrame.segmentCount > 64u));
         const bool specHasFixedLights = (p.light[3] > 0.0f) || (p.ambientTop[3] > 0.0f) || (p.rimLight[3] > 0.0f);
         const bool specHasSceneLights = (p.useSceneLights != 0u) && (p.envScatterParams[1] > 0.0f) && (p.sceneLightCount > 0u);
@@ -3343,6 +3833,211 @@ public:
             p.hasDomTex = 1u;
         }
 
+        // §11 Full-GPU Zero-Readback Online Fine-Tuning (CoopVec Training + Stratified LSS PT Sampler).
+        // Strictly lazy-allocated: 0 MB VRAM / 0.000 ms GPU time when neuralOnlineTrain == false.
+        const bool wantOnlineTrain = context.properties().value("neuralOnlineTrain", false);
+        if (!wantOnlineTrain) {
+            if (onlineTrainer_) {
+                onlineTrainer_.reset();
+                onlineResetSerial_ = 0;
+            }
+        } else if (neuralEnabled && activeNeuralResources && sceneTlas != nullptr &&
+                   hasPublishedFrame && publishedFrame.segmentCount > 0u &&
+                   device_->capabilities().cooperativeVectorTraining && device_->capabilities().rayQuery) {
+            if (!onlineTrainer_) {
+                onlineTrainer_ = std::make_unique<StrandNeuralOnlineTrainer>();
+            }
+            const int curResetSerial = context.properties().value("neuralOnlineResetSerial", 0);
+            const bool resetRequested = (curResetSerial != onlineResetSerial_);
+            onlineResetSerial_ = curResetSerial;
+
+            StrandNeuralOnlineTrainConfig trainCfg{};
+            trainCfg.enabled = true;
+            trainCfg.paused = context.properties().value("neuralOnlinePaused", false);
+            trainCfg.useAdaptedWeights = context.properties().value("neuralOnlineUseAdapted", true);
+            trainCfg.resetRequested = resetRequested;
+            trainCfg.samplesPerStep = uint32_t(std::clamp(context.properties().value("neuralOnlineSamples", 4096), 1024, 8192));
+            trainCfg.maxBounces = uint32_t(std::clamp(context.properties().value("neuralOnlineMaxBounces", 20), 8, 32));
+            trainCfg.targetSteps = uint32_t(std::max(context.properties().value("neuralOnlineSteps", 0), 0));
+            trainCfg.learningRate = strandNumber(context.properties(), "neuralOnlineLearningRate", 3e-4f, 1e-5f, 1e-2f);
+            trainCfg.anchorLambda = strandNumber(context.properties(), "neuralOnlineAnchorLambda", 1e-3f, 0.0f, 0.1f);
+            trainCfg.exportPath = context.properties().value("neuralOnlineExportPath", std::string{});
+
+            auto normalizeV3 = [](float x, float y, float z, float3 fb) {
+                const float l2 = x * x + y * y + z * z;
+                if (l2 <= 1e-12f) { return fb; }
+                const float inv = 1.0f / std::sqrt(l2);
+                return float3{x * inv, y * inv, z * inv};
+            };
+            float3 trWiKey = normalizeV3(p.light[0], p.light[1], p.light[2], {0.0f, 0.0f, 1.0f});
+            float3 trKeyRad{p.light[3], p.light[3], p.light[3]};
+            float3 trWiRim = normalizeV3(p.rimLight[0], p.rimLight[1], p.rimLight[2], {-0.55f, 0.45f, -0.70f});
+            float3 trRimRad{p.rimLight[3], p.rimLight[3], p.rimLight[3]};
+            bool trHasKey = (p.light[3] > 1e-4f);
+            bool trHasRim = (p.rimLight[3] > 1e-4f);
+            if (p.useSceneLights != 0u && !uploadedSceneLights_.empty() && p.envScatterParams[1] > 0.0f) {
+                const float3 groomCenter{
+                    publishedFrame.domViews[0].originSlab[0],
+                    publishedFrame.domViews[0].originSlab[1],
+                    publishedFrame.domViews[0].originSlab[2],
+                };
+                uint32_t primaryIdx = UINT32_MAX;
+                uint32_t secondaryIdx = UINT32_MAX;
+                for (uint32_t li = 0u; li < uint32_t(uploadedSceneLights_.size()); ++li) {
+                    const uint32_t slot = uint32_t(std::lround(uploadedSceneLights_[li].spotOrHalfWidth[3]));
+                    if (slot == 1u && primaryIdx == UINT32_MAX) { primaryIdx = li; }
+                    else if (slot == 2u && secondaryIdx == UINT32_MAX) { secondaryIdx = li; }
+                }
+                if (primaryIdx == UINT32_MAX) { primaryIdx = 0u; }
+                if (secondaryIdx == UINT32_MAX && uploadedSceneLights_.size() > 1u) {
+                    for (uint32_t li = 0u; li < uint32_t(uploadedSceneLights_.size()); ++li) {
+                        if (li != primaryIdx) { secondaryIdx = li; break; }
+                    }
+                }
+                const float slScale = p.envScatterParams[1];
+                auto resolveSl = [&](const StrandSceneLight& sl, float3& outDir, float3& outRad) {
+                    if (sl.directionType[3] < 0.5f) {
+                        outDir = normalizeV3(-sl.directionType[0], -sl.directionType[1], -sl.directionType[2], {0.0f, 1.0f, 0.0f});
+                        outRad = {sl.colorShadow[0] * slScale, sl.colorShadow[1] * slScale, sl.colorShadow[2] * slScale};
+                    } else {
+                        const float3 d{sl.positionRange[0] - groomCenter.x, sl.positionRange[1] - groomCenter.y, sl.positionRange[2] - groomCenter.z};
+                        const float d2 = std::max(dot(d, d), 1e-4f);
+                        outDir = normalizeV3(d.x, d.y, d.z, {0.0f, 1.0f, 0.0f});
+                        const float att = 1.0f / d2;
+                        outRad = {sl.colorShadow[0] * slScale * att, sl.colorShadow[1] * slScale * att, sl.colorShadow[2] * slScale * att};
+                    }
+                };
+                if (primaryIdx < uploadedSceneLights_.size()) {
+                    resolveSl(uploadedSceneLights_[primaryIdx], trWiKey, trKeyRad);
+                    trHasKey = (trKeyRad.x + trKeyRad.y + trKeyRad.z) > 1e-4f;
+                }
+                if (secondaryIdx < uploadedSceneLights_.size()) {
+                    resolveSl(uploadedSceneLights_[secondaryIdx], trWiRim, trRimRad);
+                    trHasRim = (trRimRad.x + trRimRad.y + trRimRad.z) > 1e-4f;
+                } else {
+                    trHasRim = false;
+                    trRimRad = {0.0f, 0.0f, 0.0f};
+                }
+            }
+
+            uint32_t ptFlags = kStrandPtTrainFlagEmitSecondary;
+            if (device_->capabilities().rayTracingLinearSweptSpheres) { ptFlags |= kStrandPtTrainFlagUseHwLss; }
+            if (p.hasEnvRadiance != 0u) { ptFlags |= kStrandPtTrainFlagHasEnvRadiance; }
+            if ((p.neuralFlags & 512u) != 0u) { ptFlags |= kStrandPtTrainFlagUseLssShadow; }
+            if (p.hasDomInputs != 0u) { ptFlags |= kStrandPtTrainFlagHasDom; }
+            if (p.hasOpaqueDom != 0u) { ptFlags |= kStrandPtTrainFlagHasOpaqueDom; }
+            if (p.hasOpticalContext != 0u) { ptFlags |= kStrandPtTrainFlagHasOptContext; }
+            if ((p.neuralFlags & 256u) != 0u) { ptFlags |= kStrandPtTrainFlagHasVolumeMask; }
+            if (p.hasEnvIBL != 0u) { ptFlags |= kStrandPtTrainFlagHasEnvIBL; }
+            if (p.hasEnvPrefilteredTex != 0u) { ptFlags |= kStrandPtTrainFlagHasEnvPrefilteredTex; }
+            if ((p.neuralFlags & 8u) != 0u) { ptFlags |= kStrandPtTrainFlagEnableRimNeural; }
+            if ((p.neuralFlags & 1024u) != 0u) { ptFlags |= kStrandPtTrainFlagHasLssAuxRim; }
+            if ((p.neuralFlags & 2048u) != 0u) { ptFlags |= kStrandPtTrainFlagHasLssAuxSun; }
+
+            StrandNeuralPtSampleParams ptUniforms{};
+            ptUniforms.keyDirFlag[0] = trWiKey.x; ptUniforms.keyDirFlag[1] = trWiKey.y; ptUniforms.keyDirFlag[2] = trWiKey.z;
+            ptUniforms.keyDirFlag[3] = trHasKey ? 1.0f : 0.0f;
+            ptUniforms.keyRad[0] = trKeyRad.x; ptUniforms.keyRad[1] = trKeyRad.y; ptUniforms.keyRad[2] = trKeyRad.z;
+            ptUniforms.rimDirFlag[0] = trWiRim.x; ptUniforms.rimDirFlag[1] = trWiRim.y; ptUniforms.rimDirFlag[2] = trWiRim.z;
+            ptUniforms.rimDirFlag[3] = trHasRim ? 1.0f : 0.0f;
+            ptUniforms.rimRad[0] = trRimRad.x; ptUniforms.rimRad[1] = trRimRad.y; ptUniforms.rimRad[2] = trRimRad.z;
+            for (int k = 0; k < 4; ++k) {
+                ptUniforms.sunDirPeak[k] = p.hdriSunDirPeak[k];
+                ptUniforms.sunRadCap[k] = p.hdriSunIrradianceCap[k];
+            }
+            ptUniforms.envParams[0] = p.envParams[0];
+            ptUniforms.envParams[1] = p.envParams[1];
+            ptUniforms.envParams[2] = p.envParams[2];
+            ptUniforms.envParams[3] = p.envScatterParams[0];
+            ptUniforms.shadingParams[0] = p.groomShading[3];
+            ptUniforms.shadingParams[1] = p.neuralParams[1];
+            ptUniforms.shadingParams[2] = p.neuralParams[2];
+            ptUniforms.shadingParams[3] = p.contactShadowParams[0];
+            ptUniforms.miscParams[0] = p.contactShadowParams[3];
+            ptUniforms.miscParams[1] = p.groomShading[2];
+            ptUniforms.miscParams[2] = (p.ambientTop[0] + p.ambientTop[1] + p.ambientTop[2]) * (p.ambientTop[3] / 3.0f);
+            ptUniforms.miscParams[3] = (p.ambientBottom[0] + p.ambientBottom[1] + p.ambientBottom[2]) * (1.0f / 3.0f);
+            ptUniforms.ptCounts[3] = ptFlags;
+            ptUniforms.ptMeta[2] = (p.neuralFlags >> 4u) & 0xFu;
+            ptUniforms.ptMeta[3] = activeMaterialCount;
+
+            auto hashMix = [](uint64_t h, uint64_t v) {
+                h ^= v + 0x9e3779b97f4a7c15ull + (h << 6u) + (h >> 2u);
+                return h;
+            };
+            const auto* groomSubTr = context.subsystem<GroomSubsystem>();
+            uint64_t resetSig = hashMix(publishedFrame.segmentCount, activeNeuralResources->spec.hiddenDim);
+            resetSig = hashMix(resetSig, activeNeuralResources->spec.hiddenLayerCount);
+            resetSig = hashMix(resetSig, activeNeuralResources->spec.featureSchemaVersion);
+            if (groomSubTr != nullptr) {
+                resetSig = hashMix(resetSig, groomSubTr->snapshot().materialRevision);
+            }
+            auto quantF = [](float v) { return static_cast<uint64_t>(std::llround(v * 1000.0f)); };
+            uint64_t lightSig = hashMix(quantF(trWiKey.x), quantF(trWiKey.y));
+            lightSig = hashMix(lightSig, quantF(trWiKey.z));
+            lightSig = hashMix(lightSig, quantF(trKeyRad.x + trKeyRad.y + trKeyRad.z));
+            lightSig = hashMix(lightSig, quantF(p.envParams[0]));
+            lightSig = hashMix(lightSig, quantF(p.envParams[1]));
+
+            StrandNeuralOnlineTrainFrameInputs trainInputs{};
+            trainInputs.device = device_;
+            trainInputs.registry = registry->get();
+            trainInputs.commands = &commands;
+            trainInputs.baseResources = activeNeuralResources.get();
+            trainInputs.resetSignature = resetSig;
+            trainInputs.lightingSignature = lightSig;
+            trainInputs.cameraForward = {
+                publishedFrame.camera.forwardFar[0],
+                publishedFrame.camera.forwardFar[1],
+                publishedFrame.camera.forwardFar[2],
+            };
+            trainInputs.keyLightDir = {trWiKey.x, trWiKey.y, trWiKey.z};
+            trainInputs.frameIndex = uint32_t(context.frameIndex());
+            trainInputs.segmentsBuf = segments.buffer();
+            trainInputs.hotRegionBytes = hotRegionBytes;
+            trainInputs.materialsBuf = materials.buffer();
+            trainInputs.frameBuf = frame.buffer();
+            trainInputs.recordsBuf = records.buffer();
+            trainInputs.domDepthBuf = domDepth.valid() ? domDepth.buffer() : nullptr;
+            trainInputs.domOpacityBuf = domOpacity.valid() ? domOpacity.buffer() : nullptr;
+            trainInputs.envIrradianceShBuf = activeEnvShBuf;
+            trainInputs.envPrefilteredBuf = activeEnvPrefilteredBuf;
+            trainInputs.sceneTlas = sceneTlas;
+            trainInputs.countsView = context.inputTexture("counts").view();
+            trainInputs.lssKeyView = activeLssKeyView;
+            trainInputs.lssAuxView = activeLssAuxView;
+            trainInputs.opaqueDomDepthView = opaqueDomDepth.valid() ? opaqueDomDepth.view() : nullptr;
+            trainInputs.opticalContextView = activeOptContextView;
+            trainInputs.opticalVolumeMaskView = activeOptVolumeMaskView;
+            trainInputs.envRadianceView = activeEnvRadianceView;
+            trainInputs.envPrefilteredView = activeEnvPrefilteredView;
+            trainInputs.envPrefilteredSampler = activeEnvPrefilteredSampler;
+            trainInputs.hasEnvPrefilteredSampler = hasActiveEnvPrefilteredSampler;
+            trainInputs.ptUniforms = ptUniforms;
+
+            std::string trainLog;
+            {
+                auto scope = context.profileScope(commands, "StrandNeuralOnlineTrain");
+                if (auto r = onlineTrainer_->execute(trainCfg, trainInputs, trainLog); !r) {
+                    spdlog::error("[StrandLightingPass] Online fine-tuning failed: {}", trainLog);
+                    return r;
+                }
+            }
+            if (trainCfg.useAdaptedWeights && neuralUseCoopVec && onlineTrainer_->hasAdaptedWeights()) {
+                p.neuralWeightBuffer = writer.buffer(onlineTrainer_->adaptedInferWeightBuffer());
+                const auto& w0 = onlineTrainer_->inferWeightOffsets0();
+                const auto& w1 = onlineTrainer_->inferWeightOffsets1();
+                const auto& b0 = onlineTrainer_->inferBiasOffsets0();
+                const auto& b1 = onlineTrainer_->inferBiasOffsets1();
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    p.neuralWeightOffsets0[i] = w0[i];
+                    p.neuralWeightOffsets1[i] = w1[i];
+                    p.neuralBiasOffsets0[i] = b0[i];
+                    p.neuralBiasOffsets1[i] = b1[i];
+                }
+            }
+        }
+
         auto encoded = writer.encode(p, kStrandABI);
         if (!encoded) {
             return makeError(encoded.error());
@@ -3461,6 +4156,101 @@ private:
         const auto it = properties().find("preExposedHdr");
         return it != properties().end() && *it == true;
     }
+    void resetLssResources()
+    {
+        lssTraceProgram_ = {};
+        lssTemporalProgram_ = {};
+        lssSpatialProgram_ = {};
+        lssKeyRawTex_.reset();
+        lssKeyRawView_.reset();
+        lssKeyFilteredTex_.reset();
+        lssKeyFilteredView_.reset();
+        lssAuxRawTex_.reset();
+        lssAuxRawView_.reset();
+        lssAuxFilteredTex_.reset();
+        lssAuxFilteredView_.reset();
+        for (uint32_t s = 0u; s < 2u; ++s) {
+            lssHistKeyTex_[s].reset();
+            lssHistKeyView_[s].reset();
+            lssHistAuxTex_[s].reset();
+            lssHistAuxView_[s].reset();
+            lssHistMetaTex_[s].reset();
+            lssHistMetaView_[s].reset();
+            lssHistKeyLayout_[s] = TextureLayout::Undefined;
+            lssHistAuxLayout_[s] = TextureLayout::Undefined;
+            lssHistMetaLayout_[s] = TextureLayout::Undefined;
+        }
+        lssKeyRawLayout_ = TextureLayout::Undefined;
+        lssKeyFilteredLayout_ = TextureLayout::Undefined;
+        lssAuxRawLayout_ = TextureLayout::Undefined;
+        lssAuxFilteredLayout_ = TextureLayout::Undefined;
+        lssWidth_ = 0u;
+        lssHeight_ = 0u;
+        lssAuxAllocated_ = false;
+        lssHistoryValid_ = false;
+        lssHistParity_ = 0u;
+    }
+    Result<> ensureLssTextures(uint32_t width, uint32_t height, uint32_t auxLayers)
+    {
+        const bool needAux = (auxLayers > 0u);
+        if (lssKeyRawTex_ && lssWidth_ == width && lssHeight_ == height && (!needAux || lssAuxAllocated_)) {
+            return {};
+        }
+        auto createArr = [&](Format fmt, uint32_t layers, std::shared_ptr<Texture>& outTex,
+                             std::shared_ptr<TextureView>& outView, TextureLayout& outLayout) -> Result<> {
+            auto texRes = device_->createTexture(TextureDesc{
+                .type = TextureType::Texture2D,
+                .usage = TextureUsageBits::Storage | TextureUsageBits::Sampled,
+                .format = fmt,
+                .width = width,
+                .height = height,
+                .depth = 1u,
+                .mipCount = 1u,
+                .layerCount = layers,
+                .memoryLocation = MemoryLocation::Device,
+                .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute,
+            });
+            if (!texRes || !*texRes) {
+                return makeError(texRes ? Error::Failure : texRes.error());
+            }
+            auto viewRes = device_->createTextureView(**texRes, TextureViewDesc{
+                .format = fmt,
+                .range = {.baseMip = 0u, .mipCount = 1u, .baseLayer = 0u, .layerCount = layers},
+                .forceArray = true,
+            });
+            if (!viewRes || !*viewRes) {
+                return makeError(viewRes ? Error::Failure : viewRes.error());
+            }
+            outTex = std::shared_ptr<Texture>(std::move(*texRes));
+            outView = std::shared_ptr<TextureView>(std::move(*viewRes));
+            outLayout = TextureLayout::Undefined;
+            return {};
+        };
+
+        const bool sizeChanged = (!lssKeyRawTex_ || lssWidth_ != width || lssHeight_ != height);
+        if (sizeChanged) {
+            if (auto r = createArr(Format::RGBA8Unorm, 3u, lssKeyRawTex_, lssKeyRawView_, lssKeyRawLayout_); !r) { return r; }
+            if (auto r = createArr(Format::RGBA8Unorm, 3u, lssKeyFilteredTex_, lssKeyFilteredView_, lssKeyFilteredLayout_); !r) { return r; }
+            for (uint32_t s = 0u; s < 2u; ++s) {
+                if (auto r = createArr(Format::RGBA8Unorm, 2u, lssHistKeyTex_[s], lssHistKeyView_[s], lssHistKeyLayout_[s]); !r) { return r; }
+                if (auto r = createArr(Format::RG32Uint, 2u, lssHistMetaTex_[s], lssHistMetaView_[s], lssHistMetaLayout_[s]); !r) { return r; }
+            }
+            lssAuxAllocated_ = false;
+            lssHistoryValid_ = false;
+            lssWidth_ = width;
+            lssHeight_ = height;
+        }
+        if (needAux && !lssAuxAllocated_) {
+            if (auto r = createArr(Format::RGBA8Unorm, 2u, lssAuxRawTex_, lssAuxRawView_, lssAuxRawLayout_); !r) { return r; }
+            if (auto r = createArr(Format::RGBA8Unorm, 2u, lssAuxFilteredTex_, lssAuxFilteredView_, lssAuxFilteredLayout_); !r) { return r; }
+            for (uint32_t s = 0u; s < 2u; ++s) {
+                if (auto r = createArr(Format::RGBA8Unorm, 2u, lssHistAuxTex_[s], lssHistAuxView_[s], lssHistAuxLayout_[s]); !r) { return r; }
+            }
+            lssAuxAllocated_ = true;
+            lssHistoryValid_ = false;
+        }
+        return {};
+    }
     struct History
     {
         StrandCamera camera{};
@@ -3508,8 +4298,44 @@ private:
     ComputeKernel optContextClearProgram_;
     ComputeKernel optContextSplatProgram_;
     ComputeKernel optContextIntegrateProgram_;
+    ComputeKernel lssTraceProgram_;
+    ComputeKernel lssTemporalProgram_;
+    ComputeKernel lssSpatialProgram_;
     ComputeKernel program_;
     std::unordered_map<uint32_t, ComputeKernel> lightingVariants_;
+    std::shared_ptr<Texture> lssKeyRawTex_;
+    std::shared_ptr<TextureView> lssKeyRawView_;
+    TextureLayout lssKeyRawLayout_ = TextureLayout::Undefined;
+    std::shared_ptr<Texture> lssKeyFilteredTex_;
+    std::shared_ptr<TextureView> lssKeyFilteredView_;
+    TextureLayout lssKeyFilteredLayout_ = TextureLayout::Undefined;
+    std::shared_ptr<Texture> lssAuxRawTex_;
+    std::shared_ptr<TextureView> lssAuxRawView_;
+    TextureLayout lssAuxRawLayout_ = TextureLayout::Undefined;
+    std::shared_ptr<Texture> lssAuxFilteredTex_;
+    std::shared_ptr<TextureView> lssAuxFilteredView_;
+    TextureLayout lssAuxFilteredLayout_ = TextureLayout::Undefined;
+    std::shared_ptr<Texture> lssHistKeyTex_[2];
+    std::shared_ptr<TextureView> lssHistKeyView_[2];
+    TextureLayout lssHistKeyLayout_[2]{TextureLayout::Undefined, TextureLayout::Undefined};
+    std::shared_ptr<Texture> lssHistAuxTex_[2];
+    std::shared_ptr<TextureView> lssHistAuxView_[2];
+    TextureLayout lssHistAuxLayout_[2]{TextureLayout::Undefined, TextureLayout::Undefined};
+    std::shared_ptr<Texture> lssHistMetaTex_[2];
+    std::shared_ptr<TextureView> lssHistMetaView_[2];
+    TextureLayout lssHistMetaLayout_[2]{TextureLayout::Undefined, TextureLayout::Undefined};
+    uint32_t lssWidth_ = 0u;
+    uint32_t lssHeight_ = 0u;
+    bool lssAuxAllocated_ = false;
+    bool lssHistoryValid_ = false;
+    uint32_t lssHistParity_ = 0u;
+    float3 lssLastKeyDir_{0.0f, 1.0f, 0.0f};
+    float3 lssLastRimDir_{0.0f, 1.0f, 0.0f};
+    float3 lssLastSunDir_{0.0f, 1.0f, 0.0f};
+    uint32_t lssLastFilterMode_ = kStrandLssFilterSpatiotemporal;
+    uint32_t lssLastSegmentCount_ = 0u;
+    std::unique_ptr<StrandNeuralOnlineTrainer> onlineTrainer_;
+    int onlineResetSerial_ = 0;
     std::shared_ptr<Texture> domDepthTex_;
     std::shared_ptr<TextureView> domDepthTexView_;
     std::shared_ptr<Texture> domOpacityTex_;
@@ -3518,6 +4344,8 @@ private:
     std::shared_ptr<Buffer> opticalDensityBuffer_;
     std::shared_ptr<Texture> opticalContextTexture_;
     std::shared_ptr<TextureView> opticalContextView_;
+    std::shared_ptr<Texture> opticalVolumeMaskTexture_;
+    std::shared_ptr<TextureView> opticalVolumeMaskView_;
     TextureLayout opticalContextLayout_ = TextureLayout::Undefined;
     bool opticalContextBaked_ = false;
     Buffer* lastOptSegmentsBuffer_ = nullptr;

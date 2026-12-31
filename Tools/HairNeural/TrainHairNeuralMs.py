@@ -53,10 +53,12 @@ NMMLP_LAYER_HEADER_BYTES = 16
 
 INPUT_DIM = 16
 OUTPUT_DIM = 8
-FEATURE_SCHEMA_VERSION = 2
+SUPPORTED_FEATURE_SCHEMAS = (2, 3, 4)
+DEFAULT_FEATURE_SCHEMA_VERSION = 4
 OUTPUT_MODE_HAIR_MS_EXP3 = 2
 ACTIVATION_RELU = 0
 FLAG_FULL_GAMUT = 1
+LIGHT_FEATURE_INDICES = (1, 2, 5, 6, 7)
 
 EXP_SHIFT = 3.0
 LOGIT_MIN = -10.0
@@ -139,7 +141,7 @@ def verify_nmmlp_bin_stdlib(path: Path) -> dict[str, Any]:
     schema, out_mode, act, flags, out_scale, out_bias, lmin, lmax, tag_raw = struct.unpack_from(
         NMMLP_META_FMT, raw, NMMLP_HEADER_BYTES
     )
-    if schema != FEATURE_SCHEMA_VERSION or out_mode != OUTPUT_MODE_HAIR_MS_EXP3 or act != ACTIVATION_RELU:
+    if schema not in SUPPORTED_FEATURE_SCHEMAS or out_mode != OUTPUT_MODE_HAIR_MS_EXP3 or act != ACTIVATION_RELU:
         raise ValueError(f"Metadata mismatch in {path}: schema={schema}, outMode={out_mode}, act={act}")
     if (flags & ~FLAG_FULL_GAMUT) != 0:
         raise ValueError(f"Unsupported metadata flags 0x{flags:X} in {path}")
@@ -244,6 +246,16 @@ def run_training(args: argparse.Namespace) -> None:
         if np.any(targets < 0.0):
             raise ValueError("Dataset contains negative targets!")
 
+        raw_schema = int(reserved) & 0xFF
+        if raw_schema in SUPPORTED_FEATURE_SCHEMAS:
+            feature_schema_version = raw_schema
+            gamut_flag = (int(reserved) >> 8) & 1
+        elif int(reserved) in (0, 1):
+            feature_schema_version = 2
+            gamut_flag = int(reserved)
+        else:
+            raise ValueError(f"Unsupported NHMS reserved/schema word: {reserved}")
+
         return {
             "features": features,
             "targets": targets,
@@ -253,7 +265,8 @@ def run_training(args: argparse.Namespace) -> None:
             "num_samples": int(num_samples),
             "paths_per_query": int(paths_per_query),
             "scene_count": int(scene_count),
-            "gamut_flag": int(reserved),
+            "feature_schema_version": feature_schema_version,
+            "gamut_flag": gamut_flag,
         }
 
     class HairNeuralMsMlp(nn.Module):
@@ -513,8 +526,69 @@ def run_training(args: argparse.Namespace) -> None:
         yp[:, 3:6] = torch.gather(yb[:, 3:6], 1, p)
         return xp, yp, p
 
+    def apply_lss_poisson_aug_v4(
+        xb: torch.Tensor,
+        preset_b: torch.Tensor,
+        aug_prob: float = 0.50,
+        generator: torch.Generator | None = None,
+    ) -> torch.Tensor:
+        """Schema v4.2 Matched Pure-LSS Poisson augmentation on (f5, f6, f7). Skips White-Furnace (presetId==6)."""
+        if aug_prob <= 0.0:
+            return xb
+        n = xb.shape[0]
+        if aug_prob >= 1.0:
+            mask = preset_b != 6
+        else:
+            mask = (torch.rand(n, device=xb.device, generator=generator) < aug_prob) & (preset_b != 6)
+        if not bool(mask.any()):
+            return xb
+
+        out = xb.clone()
+        sub = out[mask]
+        hit_head = sub[:, 6] < -0.25
+        tau_total = torch.expm1(torch.clamp(sub[:, 5], 0.0, 1.5) * 4.0)
+        tau_hair = torch.clamp(tau_total - torch.where(hit_head, 12.0, 0.0), min=0.0)
+        tau_near = -torch.log(torch.clamp(1.0 - sub[:, 7], min=1e-6))
+        tau_near = torch.minimum(tau_near, tau_hair)
+        tau_far = torch.clamp(tau_hair - tau_near, min=0.0)
+
+        k_near = torch.poisson(torch.clamp(tau_near, min=0.0, max=12.0), generator=generator)
+        k_far = torch.poisson(torch.clamp(tau_far, min=0.0, max=24.0), generator=generator)
+        k_sum = k_near + k_far
+
+        tau_eff = torch.clamp(k_sum, max=8.0) + torch.where(
+            k_sum >= 8.0, torch.clamp(tau_hair - 8.0, min=0.0), torch.zeros_like(tau_hair)
+        )
+        tau_near_eff = torch.minimum(torch.clamp(k_near, max=12.0), tau_eff)
+        tau_total_eff = torch.clamp(tau_eff + torch.where(hit_head, 12.0, 0.0), max=24.0)
+
+        t_exp = torch.exp(-torch.clamp(tau_eff, max=12.0))
+        sub[:, 5] = torch.clamp(torch.log1p(tau_total_eff) * 0.25, max=1.5)
+        sub[:, 6] = torch.where(hit_head, -(0.5 + 0.5 * t_exp), t_exp)
+        sub[:, 7] = 1.0 - torch.exp(-tau_near_eff)
+        out[mask] = sub
+        return out
+
+    def permute_light_features_v4(
+        xb: torch.Tensor,
+        generator: torch.Generator | None = None,
+    ) -> torch.Tensor:
+        """Permute ONLY the 5 key-light features [1, 2, 5, 6, 7] within matched (f3 < 0) head-presence class."""
+        out = xb.clone()
+        head_mask = xb[:, 3] < 0.0
+        for grp_mask in (head_mask, ~head_mask):
+            idx = torch.nonzero(grp_mask, as_tuple=False).squeeze(1)
+            m = int(idx.numel())
+            if m > 1:
+                p = idx[torch.randperm(m, device=xb.device, generator=generator)]
+                src = xb[p]
+                for c in LIGHT_FEATURE_INDICES:
+                    out[idx, c] = src[:, c]
+        return out
+
     def sample_ood_boundary_probes(
         device: torch.device,
+        schema_ver: int = 4,
         n_glob: int = 128,
         n_col: int = 128,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -542,9 +616,18 @@ def run_training(args: argparse.Namespace) -> None:
         tau_u_g = torch.rand((n_glob,), device=device) * 12.0
         tau_d_g = torch.rand((n_glob,), device=device) * 12.0
         tau_a_g = torch.rand((n_glob,), device=device) * 12.0
-        x_glob[:, 5] = enc_tau(tau_l_g)
-        x_glob[:, 6] = 1.0 - torch.exp(-tau_l_g)
-        x_glob[:, 7] = 1.0 - torch.exp(-tau_n_g)
+        if schema_ver >= 4:
+            hit_g = torch.rand((n_glob,), device=device) < 0.35
+            tau_h_g = torch.rand((n_glob,), device=device) * 12.0
+            tau_tot_g = torch.clamp(tau_h_g + torch.where(hit_g, 12.0, 0.0), max=24.0)
+            t_exp_g = torch.exp(-tau_h_g)
+            x_glob[:, 5] = enc_tau(tau_tot_g)
+            x_glob[:, 6] = torch.where(hit_g, -(0.5 + 0.5 * t_exp_g), t_exp_g)
+            x_glob[:, 7] = 1.0 - torch.exp(-torch.minimum(tau_n_g, tau_h_g))
+        else:
+            x_glob[:, 5] = enc_tau(tau_l_g)
+            x_glob[:, 6] = 1.0 - torch.exp(-tau_l_g)
+            x_glob[:, 7] = 1.0 - torch.exp(-tau_n_g)
         x_glob[:, 8] = enc_tau(tau_u_g)
         x_glob[:, 9] = enc_tau(tau_d_g)
         x_glob[:, 10] = enc_tau(tau_a_g)
@@ -555,10 +638,7 @@ def run_training(args: argparse.Namespace) -> None:
         tau_u_c = tau_a_c + (12.0 - tau_a_c) * torch.rand((n_col,), device=device)
         tau_d_c = tau_a_c + (12.0 - tau_a_c) * torch.rand((n_col,), device=device)
         tau_l_low = torch.rand((n_col,), device=device) * 4.0
-        tau_n_low = torch.rand((n_col,), device=device) * 6.0
-        x_ood[:, 5] = enc_tau(tau_l_low)
-        x_ood[:, 6] = 1.0 - torch.exp(-tau_l_low)
-        x_ood[:, 7] = 1.0 - torch.exp(-tau_n_low)
+        tau_n_low = torch.minimum(tau_l_low, torch.rand((n_col,), device=device) * 4.0)
         x_ood[:, 8] = enc_tau(tau_u_c)
         x_ood[:, 9] = enc_tau(tau_d_c)
         x_ood[:, 10] = enc_tau(tau_a_c)
@@ -566,9 +646,21 @@ def run_training(args: argparse.Namespace) -> None:
         x_cons = x_ood.clone()
         tau_l_cons = torch.maximum(tau_l_low, tau_a_c)
         tau_n_cons = torch.minimum(tau_l_cons, torch.maximum(tau_n_low, 0.5 * tau_a_c))
-        x_cons[:, 5] = enc_tau(tau_l_cons)
-        x_cons[:, 6] = 1.0 - torch.exp(-tau_l_cons)
-        x_cons[:, 7] = 1.0 - torch.exp(-tau_n_cons)
+        if schema_ver >= 4:
+            x_ood[:, 5] = enc_tau(tau_l_low)
+            x_ood[:, 6] = torch.exp(-tau_l_low)
+            x_ood[:, 7] = 1.0 - torch.exp(-tau_n_low)
+            t_exp_c = torch.exp(-torch.clamp(tau_l_cons, max=12.0))
+            x_cons[:, 5] = enc_tau(tau_l_cons)
+            x_cons[:, 6] = t_exp_c
+            x_cons[:, 7] = 1.0 - torch.exp(-tau_n_cons)
+        else:
+            x_ood[:, 5] = enc_tau(tau_l_low)
+            x_ood[:, 6] = 1.0 - torch.exp(-tau_l_low)
+            x_ood[:, 7] = 1.0 - torch.exp(-tau_n_low)
+            x_cons[:, 5] = enc_tau(tau_l_cons)
+            x_cons[:, 6] = 1.0 - torch.exp(-tau_l_cons)
+            x_cons[:, 7] = 1.0 - torch.exp(-tau_n_cons)
 
         return x_glob, x_ood, x_cons
 
@@ -577,23 +669,39 @@ def run_training(args: argparse.Namespace) -> None:
         xb: torch.Tensor,
         targets: torch.Tensor,
         use_qat: bool,
+        schema_ver: int,
         sym_weight: float,
         achrom_weight: float,
         ood_weight: float,
+        xb_perm: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         n_b = xb.shape[0]
+        chunks: list[torch.Tensor] = [xb]
+        n_perm = 0
+        if xb_perm is not None:
+            chunks.append(xb_perm)
+            n_perm = xb_perm.shape[0]
+        n_g = 0
+        x_cons = None
         if ood_weight > 0.0:
-            x_glob, x_ood, x_cons = sample_ood_boundary_probes(xb.device)
+            x_glob, x_ood, x_cons = sample_ood_boundary_probes(xb.device, schema_ver=schema_ver)
+            chunks.extend([x_glob, x_ood])
             n_g = x_glob.shape[0]
-            z_all = model(torch.cat([xb, x_glob, x_ood], dim=0), quantize_ste=use_qat)
-            logits = z_all[:n_b]
-            z_glob = z_all[n_b : n_b + n_g]
-            z_ood = z_all[n_b + n_g :]
-        else:
-            logits = model(xb, quantize_ste=use_qat)
-            z_glob = None
-            z_ood = None
-            x_cons = None
+
+        z_all = model(torch.cat(chunks, dim=0), quantize_ste=use_qat) if len(chunks) > 1 else model(xb, quantize_ste=use_qat)
+        cur = 0
+        logits = z_all[cur : cur + n_b]
+        cur += n_b
+        logits_perm = None
+        if n_perm > 0:
+            logits_perm = z_all[cur : cur + n_perm]
+            cur += n_perm
+        z_glob = None
+        z_ood = None
+        if ood_weight > 0.0:
+            z_glob = z_all[cur : cur + n_g]
+            cur += n_g
+            z_ood = z_all[cur:]
 
         gt_phi = targets[:, 0:3]
         gt_psi = targets[:, 3:6]
@@ -604,32 +712,68 @@ def run_training(args: argparse.Namespace) -> None:
         pred_phi = torch.clamp(pred["phi_ms"], max=PHI_MS_CAP)
         pred_psi = pred["psi_env"]
 
+        # Schema v4.2 outlier-robust skull-blocked Phi_ms supervision (f6 < -0.25):
+        # heavy-tailed grazing-edge outliers must never lift deep umbra!
+        if schema_ver >= 4:
+            is_skull = xb[:, 6] < -0.25
+            skull_log_w = torch.where(is_skull, 1.5, 1.0).unsqueeze(1)
+            phi_lin_w = torch.where(is_skull, 0.20, 1.0).unsqueeze(1)
+            phi_mse_w = torch.where(is_skull, 0.0, 1.0).unsqueeze(1)
+        else:
+            skull_log_w = 1.0
+            phi_lin_w = 1.0
+            phi_mse_w = 1.0
+
         # 1. Log-space relative loss
         tgt_log_phi = torch.log(torch.clamp(gt_phi, min=1e-4)) + EXP_SHIFT
         tgt_log_psi = torch.log(torch.clamp(gt_psi, min=1e-3)) + EXP_SHIFT
-        l_log = (
-            0.50 * F.smooth_l1_loss(logits[:, 0:3], tgt_log_phi, beta=0.25)
-            + 0.75 * F.smooth_l1_loss(logits[:, 3:6], tgt_log_psi, beta=0.25)
-        )
+        l_log_phi = torch.mean(skull_log_w * F.smooth_l1_loss(logits[:, 0:3], tgt_log_phi, beta=0.25, reduction="none"))
+        l_log_psi = F.smooth_l1_loss(logits[:, 3:6], tgt_log_psi, beta=0.25)
+        l_log = (0.80 if schema_ver >= 4 else 0.50) * l_log_phi + 0.75 * l_log_psi
 
         # 2. Linear radiance-space L1 + MSE loss
         l_lin = (
-            2.5 * F.l1_loss(pred_phi, gt_phi)
+            2.5 * torch.mean(phi_lin_w * torch.abs(pred_phi - gt_phi))
             + 3.5 * F.l1_loss(pred_psi, gt_psi)
-            + 4.0 * F.mse_loss(pred_phi, gt_phi)
-            + 6.0 * F.mse_loss(pred_psi, gt_psi)
+            + (4.5 if schema_ver >= 4 else 4.0) * torch.mean(phi_mse_w * (pred_phi - gt_phi) ** 2)
+            + (6.5 if schema_ver >= 4 else 6.0) * F.mse_loss(pred_psi, gt_psi)
         )
 
-        # 3. Environment ratio loss weighted by S3-symmetric mean environment transfer
+        # 3. Environment ratio loss (strictly S3-symmetric mean(Psi_env) with non-vanishing low-albedo floor)
         psi_mean = gt_psi.mean(dim=1)
-        l_ratio = torch.mean(
-            psi_mean * (torch.abs(pred["r_up"] - gt_rup) + torch.abs(pred["r_env_ss"] - gt_renv))
-        )
+        if schema_ver >= 4:
+            w_rup = 0.25 + 0.75 * psi_mean
+            w_renv = 1.50 * (0.40 + 0.60 * psi_mean)
+            l_ratio = torch.mean(
+                w_rup * torch.abs(pred["r_up"] - gt_rup)
+                + w_renv * torch.abs(pred["r_env_ss"] - gt_renv)
+            )
+        else:
+            l_ratio = torch.mean(
+                psi_mean * (torch.abs(pred["r_up"] - gt_rup) + torch.abs(pred["r_env_ss"] - gt_renv))
+            )
 
         # 4. White-furnace energy conservation penalty (tight peak <= 1.05 across all profiles)
         wf_excess = F.relu(pred_psi - 1.005)
-        wf_peak_excess = F.relu(pred_psi - 1.022)
-        l_wf = 12.0 * torch.mean(torch.sum(wf_excess ** 2, dim=1)) + 6.0 * torch.max(wf_peak_excess ** 2)
+        wf_peak_excess = F.relu(pred_psi - 1.018)
+        l_wf = 12.0 * torch.mean(torch.sum(wf_excess ** 2, dim=1)) + 8.0 * torch.max(wf_peak_excess ** 2)
+
+        # 4b. Schema v4.2 Light-Invariance Regularizer on (Psi_env, r_up, r_env_ss)
+        l_inv = torch.zeros((), device=xb.device)
+        if logits_perm is not None:
+            pred_perm = decode_hair_outputs(logits_perm, apply_caps=False)
+            perm_psi = pred_perm["psi_env"]
+            l_inv = (
+                1.0 * F.mse_loss(perm_psi, gt_psi)
+                + 0.3 * F.l1_loss(pred_perm["r_up"], gt_rup)
+                + 0.3 * F.l1_loss(pred_perm["r_env_ss"], gt_renv)
+                + 0.15 * F.smooth_l1_loss(logits_perm[:, 3:6], tgt_log_psi, beta=0.25)
+            )
+            l_wf = (
+                l_wf
+                + 4.0 * torch.mean(torch.sum(F.relu(perm_psi - 1.005) ** 2, dim=1))
+                + 4.0 * torch.max(F.relu(perm_psi - 1.018) ** 2)
+            )
 
         # 5. Achromatic neutrality regularizer (only needed for unconstrained dense arch)
         l_achrom = torch.zeros((), device=xb.device)
@@ -653,23 +797,22 @@ def run_training(args: argparse.Namespace) -> None:
             xb_sub = xb[:sub_n]
             logits_sub = logits[:sub_n]
             xp_sub, _, perm = apply_random_s3_permutation(xb_sub, targets[:sub_n], non_identity_only=True)
-            logits_perm = model(xp_sub, quantize_ste=use_qat)
+            logits_perm_s3 = model(xp_sub, quantize_ste=use_qat)
             expected_phi_l = torch.gather(logits_sub[:, 0:3], 1, perm)
             expected_psi_l = torch.gather(logits_sub[:, 3:6], 1, perm)
             l_sym = sym_weight * (
-                F.mse_loss(logits_perm[:, 0:3], expected_phi_l)
-                + F.mse_loss(logits_perm[:, 3:6], expected_psi_l)
-                + 0.5 * F.mse_loss(logits_perm[:, 6:8], logits_sub[:, 6:8])
+                F.mse_loss(logits_perm_s3[:, 0:3], expected_phi_l)
+                + F.mse_loss(logits_perm_s3[:, 3:6], expected_psi_l)
+                + 0.5 * F.mse_loss(logits_perm_s3[:, 6:8], logits_sub[:, 6:8])
             )
 
         # 7. Global energy cap & deep-occlusion / collider-mismatch OOD consistency regularizer
-        # Strictly evaluated in bounded decoded radiance space (never unclamped logits) to prevent runaway.
         l_ood = torch.zeros((), device=xb.device)
         if ood_weight > 0.0 and z_glob is not None and z_ood is not None and x_cons is not None:
             p_glob = decode_hair_outputs(z_glob, apply_caps=False)
             l_glob_wf = (
                 8.0 * torch.mean(F.relu(p_glob["psi_env"] - 1.008) ** 2)
-                + 4.0 * torch.max(F.relu(p_glob["psi_env"] - 1.025) ** 2)
+                + 4.0 * torch.max(F.relu(p_glob["psi_env"] - 1.022) ** 2)
                 + 2.0 * torch.mean(F.relu(torch.clamp(p_glob["phi_ms"], max=PHI_MS_CAP) - 1.80) ** 2)
             )
             with torch.no_grad():
@@ -684,13 +827,14 @@ def run_training(args: argparse.Namespace) -> None:
             )
             l_ood = ood_weight * (l_glob_wf + l_col_phi + l_col_psi)
 
-        total = l_log + l_lin + l_ratio + l_wf + l_achrom + l_sym + l_ood
+        total = l_log + l_lin + l_ratio + l_wf + l_inv + l_achrom + l_sym + l_ood
         return total, {
             "total": float(total.item()),
             "log": float(l_log.item()),
             "lin": float(l_lin.item()),
             "ratio": float(l_ratio.item()),
             "wf": float(l_wf.item()),
+            "inv": float(l_inv.item()),
             "achrom": float(l_achrom.item()),
             "sym": float(l_sym.item()),
             "ood": float(l_ood.item()),
@@ -703,6 +847,7 @@ def run_training(args: argparse.Namespace) -> None:
         y_val: torch.Tensor,
         phi_ss_val: torch.Tensor,
         mode: str = "fp32",
+        schema_ver: int = 4,
         batch_size: int = 32768,
     ) -> dict[str, float]:
         model.eval()
@@ -749,16 +894,24 @@ def run_training(args: argparse.Namespace) -> None:
         e_up = 0.35 + 0.45 * torch.rand((n, 1), device=x_val.device, generator=gen)
         e_lo = 0.10 + 0.25 * torch.rand((n, 1), device=x_val.device, generator=gen)
         e_sp = 0.50 + 0.60 * torch.rand((n, 1), device=x_val.device, generator=gen)
+        e_bk = 0.30 + 0.70 * torch.rand((n, 1), device=x_val.device, generator=gen)
+
+        e_diff_pred = pred["r_up"].unsqueeze(1) * e_up + (1.0 - pred["r_up"].unsqueeze(1)) * e_lo
+        e_diff_gt = gt_rup.unsqueeze(1) * e_up + (1.0 - gt_rup.unsqueeze(1)) * e_lo
+        if schema_ver >= 3:
+            s_back_pos = torch.clamp(x_val[:, 3], min=0.0)
+            w_back = (0.25 * s_back_pos * s_back_pos).unsqueeze(1)
+            e_trans_pred = e_diff_pred * (1.0 - w_back) + e_bk * w_back
+            e_trans_gt = e_diff_gt * (1.0 - w_back) + e_bk * w_back
+        else:
+            e_trans_pred = e_diff_pred
+            e_trans_gt = e_diff_gt
 
         env_pred = pred["psi_env"] * (
-            pred["r_env_ss"].unsqueeze(1) * e_sp
-            + (1.0 - pred["r_env_ss"].unsqueeze(1))
-            * (pred["r_up"].unsqueeze(1) * e_up + (1.0 - pred["r_up"].unsqueeze(1)) * e_lo)
+            pred["r_env_ss"].unsqueeze(1) * e_sp + (1.0 - pred["r_env_ss"].unsqueeze(1)) * e_trans_pred
         )
         env_gt = gt_psi * (
-            gt_renv.unsqueeze(1) * e_sp
-            + (1.0 - gt_renv.unsqueeze(1))
-            * (gt_rup.unsqueeze(1) * e_up + (1.0 - gt_rup.unsqueeze(1)) * e_lo)
+            gt_renv.unsqueeze(1) * e_sp + (1.0 - gt_renv.unsqueeze(1)) * e_trans_gt
         )
         l_pred = e_key * (phi_ss_val + pred["phi_ms"]) + env_pred
         l_gt = e_key * (phi_ss_val + gt_phi) + env_gt
@@ -816,7 +969,7 @@ def run_training(args: argparse.Namespace) -> None:
         }
 
     @torch.no_grad()
-    def evaluate_collider_corner(model: HairNeuralMsMlp, device: torch.device) -> dict[str, float]:
+    def evaluate_collider_corner(model: HairNeuralMsMlp, device: torch.device, schema_ver: int = 4) -> dict[str, float]:
         """Stress-test the collider-interior mismatch corner (tauU=tauD=tauA=12, tauL in [0..4])."""
         model.eval()
         gen = torch.Generator(device=device)
@@ -825,10 +978,10 @@ def run_training(args: argparse.Namespace) -> None:
         x = torch.empty((n, INPUT_DIM), device=device, dtype=torch.float32)
         x[:, 0:5] = torch.rand((n, 5), device=device, generator=gen) * 2.0 - 1.0
         tau_l = torch.rand((n,), device=device, generator=gen) * 4.0
-        tau_n = torch.rand((n,), device=device, generator=gen) * 6.0
+        tau_n = torch.minimum(tau_l, torch.rand((n,), device=device, generator=gen) * 4.0)
         e12 = math.log1p(12.0) * 0.25
         x[:, 5] = torch.clamp(torch.log1p(tau_l) * 0.25, max=1.5)
-        x[:, 6] = 1.0 - torch.exp(-tau_l)
+        x[:, 6] = torch.exp(-tau_l) if schema_ver >= 4 else (1.0 - torch.exp(-tau_l))
         x[:, 7] = 1.0 - torch.exp(-tau_n)
         x[:, 8] = e12
         x[:, 9] = e12
@@ -855,7 +1008,10 @@ def run_training(args: argparse.Namespace) -> None:
         out_path: Path,
         material_tag: str,
         metadata_flags: int,
+        feature_schema_version: int = DEFAULT_FEATURE_SCHEMA_VERSION,
     ) -> dict[str, Any]:
+        if feature_schema_version not in SUPPORTED_FEATURE_SCHEMAS:
+            raise ValueError(f"Unsupported feature_schema_version={feature_schema_version}")
         tag_bytes = material_tag.encode("ascii", errors="strict")
         if len(tag_bytes) >= 32:
             raise ValueError(f"materialTag too long: {material_tag!r}")
@@ -878,7 +1034,7 @@ def run_training(args: argparse.Namespace) -> None:
         buf.extend(
             struct.pack(
                 NMMLP_META_FMT,
-                FEATURE_SCHEMA_VERSION,
+                feature_schema_version,
                 OUTPUT_MODE_HAIR_MS_EXP3,
                 ACTIVATION_RELU,
                 metadata_flags,
@@ -958,10 +1114,14 @@ def run_training(args: argparse.Namespace) -> None:
 
         x_train = torch.from_numpy(ds["features"][train_idx]).to(device)
         y_train = torch.from_numpy(ds["targets"][train_idx]).to(device)
+        p_train = torch.from_numpy(ds["preset_ids"][train_idx].astype(np.int64)).to(device)
         x_val = torch.from_numpy(ds["features"][val_idx]).to(device)
         y_val = torch.from_numpy(ds["targets"][val_idx]).to(device)
+        p_val = torch.from_numpy(ds["preset_ids"][val_idx].astype(np.int64)).to(device)
         phi_ss_val = torch.from_numpy(ds["phi_ss"][val_idx]).to(device)
         val_presets = ds["preset_ids"][val_idx]
+        schema_ver = int(ds["feature_schema_version"])
+        lss_aug_prob = 0.50 if schema_ver >= 4 else 0.0
 
         model = HairNeuralMsMlp(hidden_dim=hidden_dim, hidden_layers=hidden_layers, arch=arch_mode).to(device)
         unique_params = sum(p.numel() for p in model.parameters())
@@ -969,7 +1129,7 @@ def run_training(args: argparse.Namespace) -> None:
         arch = "->".join(["16"] + [str(hidden_dim)] * hidden_layers + ["8"])
 
         print(
-            f"\n================ Training {profile_name} ({material_tag}: {arch} [{arch_mode}], "
+            f"\n================ Training {profile_name} ({material_tag}: {arch} [{arch_mode}, schema=v{schema_ver}], "
             f"unique={unique_params:,}, exported={exported_params:,} params, "
             f"oodW={ood_weight}, flags={metadata_flags}) ================",
             flush=True,
@@ -1008,13 +1168,18 @@ def run_training(args: argparse.Namespace) -> None:
                 idx = order[start : start + batch_size]
                 xb = x_train[idx]
                 yb = y_train[idx]
+                if lss_aug_prob > 0.0:
+                    xb = apply_lss_poisson_aug_v4(xb, p_train[idx], aug_prob=lss_aug_prob)
                 if use_s3_augment and arch_mode != "equivariant":
                     xb, yb, _ = apply_random_s3_permutation(xb, yb, non_identity_only=False)
+                xb_perm = permute_light_features_v4(xb) if (schema_ver >= 4 and (steps % 2 == 0)) else None
 
                 optimizer.zero_grad(set_to_none=True)
                 loss, parts = compute_hair_loss(
                     model, xb, yb, use_qat,
+                    schema_ver=schema_ver,
                     sym_weight=sym_weight, achrom_weight=achrom_weight, ood_weight=ep_ood_weight,
+                    xb_perm=xb_perm,
                 )
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
@@ -1028,7 +1193,7 @@ def run_training(args: argparse.Namespace) -> None:
             is_log_ep = (epoch == 1 or epoch % 10 == 0 or epoch == qat_start or epoch == epochs)
             if is_log_ep or (use_qat and epoch % 2 == 0):
                 eval_mode = "coopvec_fp16" if use_qat else "fp32"
-                vm = evaluate_hair_model(model, x_val, y_val, phi_ss_val, mode=eval_mode)
+                vm = evaluate_hair_model(model, x_val, y_val, phi_ss_val, mode=eval_mode, schema_ver=schema_ver)
                 if use_qat:
                     if vm["joint_psnr_db"] > best_any_psnr:
                         best_any_psnr = vm["joint_psnr_db"]
@@ -1053,11 +1218,50 @@ def run_training(args: argparse.Namespace) -> None:
             model.load_state_dict(chosen_state)
         model.to(device).eval()
 
-        m_fp32 = evaluate_hair_model(model, x_val, y_val, phi_ss_val, mode="fp32")
-        m_port16 = evaluate_hair_model(model, x_val, y_val, phi_ss_val, mode="portable_fp16")
-        m_coop16 = evaluate_hair_model(model, x_val, y_val, phi_ss_val, mode="coopvec_fp16")
+        m_fp32 = evaluate_hair_model(model, x_val, y_val, phi_ss_val, mode="fp32", schema_ver=schema_ver)
+        m_port16 = evaluate_hair_model(model, x_val, y_val, phi_ss_val, mode="portable_fp16", schema_ver=schema_ver)
+        m_coop16 = evaluate_hair_model(model, x_val, y_val, phi_ss_val, mode="coopvec_fp16", schema_ver=schema_ver)
         sym_metrics = evaluate_s3_symmetry(model, x_val)
-        col_metrics = evaluate_collider_corner(model, device)
+        col_metrics = evaluate_collider_corner(model, device, schema_ver=schema_ver)
+
+        m_lss_pure: dict[str, float] = {}
+        skull_vs_bulk: dict[str, float] = {}
+        light_invariance: dict[str, float] = {}
+        if schema_ver >= 4:
+            lss_gen = torch.Generator(device=device)
+            lss_gen.manual_seed(9001)
+            x_val_lss = apply_lss_poisson_aug_v4(x_val, p_val, aug_prob=1.0, generator=lss_gen)
+            m_lss_pure = evaluate_hair_model(model, x_val_lss, y_val, phi_ss_val, mode="coopvec_fp16", schema_ver=schema_ver)
+            with torch.no_grad():
+                z_c, _ = model.forward_quantized(x_val, "coopvec_fp16")
+                pr_c = decode_hair_outputs(z_c, apply_caps=True)
+                m_skull = x_val[:, 6] < -0.25
+                tau_tot = torch.expm1(torch.clamp(x_val[:, 5], 0.0, 1.5) * 4.0)
+                tau_h = torch.clamp(tau_tot - torch.where(m_skull, 12.0, 0.0), min=0.0)
+                m_bulk = (x_val[:, 6] > 0.0) & (tau_h >= 8.0)
+                if bool(m_skull.any()):
+                    skull_vs_bulk["skull_blocked_phi_ratio"] = float(
+                        pr_c["phi_ms"][m_skull].mean().item() / max(y_val[m_skull, 0:3].mean().item(), 1e-8)
+                    )
+                if bool(m_bulk.any()):
+                    skull_vs_bulk["thick_hair_bulk_phi_ratio"] = float(
+                        pr_c["phi_ms"][m_bulk].mean().item() / max(y_val[m_bulk, 0:3].mean().item(), 1e-8)
+                    )
+                inv_gen = torch.Generator(device=device)
+                inv_gen.manual_seed(4242)
+                x_val_perm = permute_light_features_v4(x_val, generator=inv_gen)
+                z_p, _ = model.forward_quantized(x_val_perm, "coopvec_fp16")
+                pr_p = decode_hair_outputs(z_p, apply_caps=True)
+                psi_abs_diff = torch.abs(pr_p["psi_env"] - pr_c["psi_env"])
+                psi_rel_diff = psi_abs_diff / torch.clamp(pr_c["psi_env"], min=0.02)
+                light_invariance = {
+                    "psi_perm_mae": float(psi_abs_diff.mean().item()),
+                    "psi_perm_p99_abs": float(torch.quantile(psi_abs_diff, 0.99).item()),
+                    "psi_perm_mean_rel": float(psi_rel_diff.mean().item()),
+                    "psi_perm_p99_rel": float(torch.quantile(psi_rel_diff, 0.99).item()),
+                    "rup_perm_mae": float(torch.abs(pr_p["r_up"] - pr_c["r_up"]).mean().item()),
+                    "renv_perm_mae": float(torch.abs(pr_p["r_env_ss"] - pr_c["r_env_ss"]).mean().item()),
+                }
 
         with torch.no_grad():
             z_port, _ = model.forward_quantized(x_val, "portable_fp16")
@@ -1075,11 +1279,11 @@ def run_training(args: argparse.Namespace) -> None:
             mask = torch.from_numpy(val_presets == pid).to(device)
             cnt = int(mask.sum().item())
             if cnt > 0:
-                pm = evaluate_hair_model(model, x_val[mask], y_val[mask], phi_ss_val[mask], mode="coopvec_fp16")
+                pm = evaluate_hair_model(model, x_val[mask], y_val[mask], phi_ss_val[mask], mode="coopvec_fp16", schema_ver=schema_ver)
                 pm["count"] = float(cnt)
                 per_preset[pname] = pm
 
-        bin_info = export_nmmlp_bin(model, out_path, material_tag, metadata_flags)
+        bin_info = export_nmmlp_bin(model, out_path, material_tag, metadata_flags, feature_schema_version=schema_ver)
 
         print(f"\n--- {material_tag} Final Held-Out Summary ({train_secs:.1f}s) ---", flush=True)
         print(
@@ -1099,6 +1303,23 @@ def run_training(args: argparse.Namespace) -> None:
             f"CoopVec-vs-Portable={parity_psnr_db:.2f} dB | maxAct={m_coop16['max_hidden_act']:.2f}",
             flush=True,
         )
+        if m_lss_pure:
+            print(
+                f"  Pure LSS Val : Joint={m_lss_pure['joint_psnr_db']:.2f} dB "
+                f"(Phi={m_lss_pure['phi_psnr_db']:.2f} dB [{m_lss_pure['phi_psnr_db'] - m_coop16['phi_psnr_db']:+.2f} dB], "
+                f"Psi={m_lss_pure['psi_psnr_db']:.2f}, HDR={m_lss_pure['hdr_psnr_db']:.2f}) | "
+                f"skullRatio={skull_vs_bulk.get('skull_blocked_phi_ratio', 0.0):.3f}x, "
+                f"bulkRatio={skull_vs_bulk.get('thick_hair_bulk_phi_ratio', 0.0):.3f}x",
+                flush=True,
+            )
+        if light_invariance:
+            print(
+                f"  LightInvVal  : Psi perm MAE={light_invariance['psi_perm_mae']:.5f} "
+                f"(meanRel={100.0 * light_invariance['psi_perm_mean_rel']:.2f}%, "
+                f"p99Rel={100.0 * light_invariance['psi_perm_p99_rel']:.2f}%), "
+                f"rUp MAE={light_invariance['rup_perm_mae']:.4f}, rEnvSs MAE={light_invariance['renv_perm_mae']:.4f}",
+                flush=True,
+            )
         print(
             f"  S3 Equivar   : phiSymMAE={sym_metrics['phi_sym_mae']:.5f}, "
             f"psiSymMAE={sym_metrics['psi_sym_mae']:.5f}, psiSymP99={sym_metrics['psi_sym_p99']:.5f}",
@@ -1140,7 +1361,7 @@ def run_training(args: argparse.Namespace) -> None:
                 flush=True,
             )
         print(
-            f"  Exported     : {out_path} ({bin_info['file_bytes']:,} B, {bin_info['param_count']:,} params, "
+            f"  Exported     : {out_path} (schema=v{bin_info['feature_schema_version']}, {bin_info['file_bytes']:,} B, {bin_info['param_count']:,} params, "
             f"flags={bin_info['flags']}, max|W|={bin_info['max_abs_weight']:.3f}, max|b|={bin_info['max_abs_bias']:.3f}, "
             f"roundtripDiff={bin_info['roundtrip_max_diff']:.2e})",
             flush=True,
@@ -1151,6 +1372,7 @@ def run_training(args: argparse.Namespace) -> None:
             "material_tag": material_tag,
             "architecture": arch,
             "arch_mode": arch_mode,
+            "feature_schema_version": schema_ver,
             "hidden_dim": hidden_dim,
             "hidden_layers": hidden_layers,
             "unique_param_count": unique_params,
@@ -1161,6 +1383,9 @@ def run_training(args: argparse.Namespace) -> None:
             "fp32": m_fp32,
             "portable_fp16": m_port16,
             "coopvec_fp16": m_coop16,
+            "lss_pure_coopvec_fp16": m_lss_pure,
+            "skull_vs_bulk": skull_vs_bulk,
+            "light_invariance": light_invariance,
             "s3_symmetry": sym_metrics,
             "collider_ood": col_metrics,
             "coopvec_vs_portable_psnr_db": parity_psnr_db,
@@ -1192,7 +1417,7 @@ def run_training(args: argparse.Namespace) -> None:
     metadata_flags = FLAG_FULL_GAMUT if is_full_gamut else 0
 
     print(
-        f"[HairTrain] Loaded {ds['num_samples']:,} samples ({scene_count} scenes, {ds['paths_per_query']} paths/query, "
+        f"[HairTrain] Loaded {ds['num_samples']:,} samples (schema=v{ds['feature_schema_version']}, {scene_count} scenes, {ds['paths_per_query']} paths/query, "
         f"gamut={args.gamut}, arch={arch_mode}) | Unseen-scene split: train={len(train_idx):,} (scenes 0..{first_val_scene - 1}), "
         f"val={len(val_idx):,} (scenes {first_val_scene}..{scene_count - 1})",
         flush=True,
@@ -1201,6 +1426,7 @@ def run_training(args: argparse.Namespace) -> None:
     selected = ["perf", "balanced", "quality"] if args.profile == "all" else [args.profile]
     results: dict[str, Any] = {
         "dataset": str(args.dataset),
+        "feature_schema_version": int(ds["feature_schema_version"]),
         "gamut": args.gamut,
         "arch_mode": arch_mode,
         "s3_augment": use_s3_augment,
@@ -1274,7 +1500,7 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=4.0e-3, help="Peak AdamW learning rate")
     ap.add_argument("--min-lr", type=float, default=1.0e-5, help="Final cosine LR")
     ap.add_argument("--seed", type=int, default=2026)
-    ap.add_argument("--val-scenes", type=int, default=10, help="Trailing unseen scenes held out for validation")
+    ap.add_argument("--val-scenes", type=int, default=12, help="Trailing unseen scenes held out for validation")
     args = ap.parse_args()
 
     if args.verify is not None:

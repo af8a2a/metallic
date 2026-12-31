@@ -307,6 +307,38 @@ void strandOpticalContextIntegrateMain(uint3 tid : SV_DispatchThreadID)
     bool selfIsSolid = hasAnalyticColliders
         ? ((selfRaw & kOptColliderSolidBit) != 0u)
         : (((selfRaw & kOptColliderSolidBit) != 0u) && ((selfRaw & kOptDensityMask) == 0u));
+
+    // Write 48^3 companion volume-density & solid-head mask for Schema v3/v4 -wo back-ray marching
+    // and LSS saturated tail continuation (.r = 7-tap cross-smoothed localSigmaT, .g = solidMask [0|1]).
+    if (p.hasVolumeMask != 0u) {
+        if (hasColliders && selfIsSolid) {
+            resolveUniform(p.outOpticalVolumeMask)[tid] = float4(0.0f, 1.0f, 0.0f, 0.0f);
+        } else {
+            int3 tc = int3(tid);
+            static const int3 kSmoothOffsets[6] = {
+                int3(1, 0, 0), int3(-1, 0, 0),
+                int3(0, 1, 0), int3(0, -1, 0),
+                int3(0, 0, 1), int3(0, 0, -1),
+            };
+            float neighSum = 0.0f;
+            [unroll] for (uint ni = 0u; ni < 6u; ++ni) {
+                int3 nc = tc + kSmoothOffsets[ni];
+                if (nc.x >= 0 && nc.x < dimI && nc.y >= 0 && nc.y < dimI && nc.z >= 0 && nc.z < dimI) {
+                    uint nIdx = (uint(nc.z) * dimU + uint(nc.y)) * dimU + uint(nc.x);
+                    uint nRaw = p.densityGrid.load(nIdx);
+                    bool nSolid = hasColliders && (hasAnalyticColliders
+                        ? ((nRaw & kOptColliderSolidBit) != 0u)
+                        : (((nRaw & kOptColliderSolidBit) != 0u) && ((nRaw & kOptDensityMask) == 0u)));
+                    if (!nSolid) {
+                        neighSum += float(nRaw & kOptDensityMask) * (1.0f / kStrandOpticalContextDensityFixedScale);
+                    }
+                }
+            }
+            float smoothSigmaT = 0.50f * localSigmaT + (1.0f / 12.0f) * neighSum;
+            resolveUniform(p.outOpticalVolumeMask)[tid] = float4(smoothSigmaT, 0.0f, 0.0f, 0.0f);
+        }
+    }
+
     if (hasColliders && selfIsSolid) {
         if (hasAnalyticColliders) {
             float sdf = evalHeadCollidersSdf(p, worldPos);

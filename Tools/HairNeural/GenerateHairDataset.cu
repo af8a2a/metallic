@@ -1,6 +1,6 @@
 // GenerateHairDataset.cu
 // Unbiased 64-Bounce CUDA Volumetric Hair Multiple-Scattering Monte Carlo Simulator
-// for Metallic Neural Hair Multiple Scattering (Locked Schema v2 / Chiang 2016 BCSDF,
+// for Metallic Neural Hair Multiple Scattering (Locked Schema v4.2 / Chiang 2016 BCSDF,
 // Full-Gamut Natural Melanin + White-Furnace + Achromatic Silver + Arbitrary Dyed RGB).
 //
 // Dual-Mode Build Support (Single Source of Truth, zero kernel duplication):
@@ -56,8 +56,9 @@ static constexpr float kInv2Pi  = 0.15915494309189533577f;
 static constexpr float kInvPi   = 0.31830988618379067154f;
 
 #if !defined(HAIR_NVRTC_KERNEL_ONLY)
-static constexpr nh_u32 kHairDatasetMagic   = 0x534D484Eu; // "NHMS"
-static constexpr nh_u32 kHairDatasetVersion = 1u;
+static constexpr nh_u32 kHairDatasetMagic     = 0x534D484Eu; // "NHMS"
+static constexpr nh_u32 kHairDatasetVersion   = 1u;
+static constexpr nh_u32 kFeatureSchemaVersion = 4u;          // Schema v4.2: signedBack f3, damped f5, non-vanishing skull f6, hair-only f7, bounce-1 r_env_ss
 #endif
 
 // Chiang 2016 locked defaults (§1.2)
@@ -73,13 +74,13 @@ struct HairDatasetHeader {
     nh_u32 targetDim;
     nh_u32 pathsPerQuery;
     nh_u32 sceneCount;
-    nh_u32 reserved;
+    nh_u32 reserved; // Low 8 bits: feature schema version (4 = Schema v4.2); bit 8: gamutMode (1 = full)
 };
 static_assert(sizeof(HairDatasetHeader) == 32, "HairDatasetHeader must be 32 bytes");
 
 struct HairSampleRecord {
-    float  features[kFeatureDim]; // 16D locked schema v2 (§4.1)
-    float  targets[kTargetDim];   // 0..2: phiMsRGB, 3..5: psiEnvRGB, 6: rUp, 7: rEnvSs
+    float  features[kFeatureDim]; // 16D locked schema v4.2
+    float  targets[kTargetDim];   // 0..2: phiMsRGB, 3..5: psiEnvRGB, 6: rUp, 7: rEnvSs (bounce-1 all lobes)
     float  phiSs[3];              // Diagnostic analytical single-scattering RGB
     nh_u32 sceneId;
     nh_u32 presetId;              // 0..4: natural presets, 5: cont melanin, 6: white-furnace, 7: achromatic, 8: metallic dyed, 9: independent RGB
@@ -88,8 +89,8 @@ static_assert(sizeof(HairSampleRecord) == 116, "HairSampleRecord must be 116 byt
 
 struct HairSceneDesc {
     nh_u32 sceneId;
-    nh_u32 archetype;      // 0 = Scalp Shell, 1 = Flowing Curtain, 2 = Clump/Calibration Slab
-    nh_u32 subType;        // For archetype 2: 0 = clump bundle, 1 = uniform calibration slab
+    nh_u32 archetype;      // 0 = Scalp Shell, 1 = Flowing Curtain, 2 = Clump/Calibration Slab, 3 = Compact Dense Ponytail
+    nh_u32 subType;        // Archetype 0: 0 = gravity bust, 1 = swept-back ponytail scalp; Archetype 2: 0 = clump, 1 = slab
     nh_u32 hasHead;        // 1 = opaque mannequin head ellipsoid inside volume
     nh_u32 seed;
     nh_u32 forcedPreset;   // 0..9 override, 10 = forcedCustomSigmaA, 0xFFFFFFFF = standard mixed sampling
@@ -639,18 +640,50 @@ __device__ float3 sampleChiangDir(
 // Hair Volume Geometry, Tangent Field, Head Ellipsoid & Volume Sampling
 // ---------------------------------------------------------------------------
 
+// Solid mannequin bust: head ellipsoid + neck cylinder + upper-shoulders elliptic cylinder (§9.4)
+// Prevents unphysical backlit under-chin sun wrap-around onto shadowed front hairlines.
 __device__ __forceinline__ bool isInsideHead(const HairSceneDesc& sc, float3 pos)
 {
     if (!sc.hasHead) {
         return false;
     }
-    float nx = (pos.x - sc.headCenterX) / sc.headRadiusX;
-    float ny = (pos.y - sc.headCenterY) / sc.headRadiusY;
-    float nz = (pos.z - sc.headCenterZ) / sc.headRadiusZ;
-    return (nx * nx + ny * ny + nz * nz) <= 1.0f;
+    float dx = pos.x - sc.headCenterX;
+    float dy = pos.y - sc.headCenterY;
+    float dz = pos.z - sc.headCenterZ;
+
+    // 1. Cranium / head ellipsoid
+    float nx = dx / sc.headRadiusX;
+    float ny = dy / sc.headRadiusY;
+    float nz = dz / sc.headRadiusZ;
+    if (nx * nx + ny * ny + nz * nz <= 1.0f) {
+        return true;
+    }
+
+    // 2. Neck cylinder extending from inside lower head down to y = 0
+    float yNeckTop = sc.headCenterY - 0.50f * sc.headRadiusY;
+    if (pos.y >= 0.0f && pos.y <= yNeckTop) {
+        float rNeck = 0.58f * sc.headRadiusX;
+        if (dx * dx + dz * dz <= rNeck * rNeck) {
+            return true;
+        }
+    }
+
+    // 3. Upper-shoulders / torso elliptic cylinder below collarbone down to y = 0
+    float yShTop = sc.headCenterY - 1.35f * sc.headRadiusY;
+    if (pos.y >= 0.0f && pos.y <= yShTop) {
+        float rShX = 1.35f * sc.headRadiusX;
+        float rShZ = 0.95f * sc.headRadiusZ;
+        float sx = dx / rShX;
+        float sz = dz / rShZ;
+        if (sx * sx + sz * sz <= 1.0f) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
-// Ray-ellipsoid intersection for opaque mannequin head. Returns true and tHit > 0 if hit.
+// Closed-form ray intersection against opaque mannequin bust (head + neck + shoulders, §9.4).
 __device__ bool intersectHeadEllipsoid(
     const HairSceneDesc& sc, float3 pos, float3 dir, float tMax,
     float& outT, float3& outNormal)
@@ -658,63 +691,166 @@ __device__ bool intersectHeadEllipsoid(
     if (!sc.hasHead) {
         return false;
     }
-    float3 invR = f3(1.0f / sc.headRadiusX, 1.0f / sc.headRadiusY, 1.0f / sc.headRadiusZ);
-    float3 o = mul3(sub3(pos, f3(sc.headCenterX, sc.headCenterY, sc.headCenterZ)), invR);
-    float3 d = mul3(dir, invR);
+    if (isInsideHead(sc, pos)) {
+        return false;
+    }
 
-    float A = dot3(d, d);
-    float B = dot3(o, d);
-    float C = dot3(o, o) - 1.0f;
-    if (C <= 0.0f) {
-        // Inside head: exit distance or immediate block
-        return false;
+    bool   hitAny = false;
+    float  tBest  = tMax;
+    float3 nBest  = f3(0.0f, 1.0f, 0.0f);
+
+    // 1. Head ellipsoid
+    {
+        float3 invR = f3(1.0f / sc.headRadiusX, 1.0f / sc.headRadiusY, 1.0f / sc.headRadiusZ);
+        float3 o = mul3(sub3(pos, f3(sc.headCenterX, sc.headCenterY, sc.headCenterZ)), invR);
+        float3 d = mul3(dir, invR);
+        float A = dot3(d, d);
+        float B = dot3(o, d);
+        float C = dot3(o, o) - 1.0f;
+        float disc = B * B - A * C;
+        if (disc >= 0.0f) {
+            float t = (-B - sqrtf(disc)) / fmaxf(A, 1e-12f);
+            if (t > 1e-5f && t < tBest) {
+                tBest = t;
+                float3 hit = add3(pos, scale3(dir, t));
+                float3 rel = sub3(hit, f3(sc.headCenterX, sc.headCenterY, sc.headCenterZ));
+                nBest = normalize3(mul3(mul3(rel, invR), invR));
+                hitAny = true;
+            }
+        }
     }
-    float disc = B * B - A * C;
-    if (disc < 0.0f) {
-        return false;
+
+    // 2. Neck vertical cylinder (y in [0, yNeckTop], radius rNeck)
+    {
+        float yNeckTop = sc.headCenterY - 0.50f * sc.headRadiusY;
+        if (yNeckTop > 1e-4f) {
+            float rNeck = 0.58f * sc.headRadiusX;
+            float ox = pos.x - sc.headCenterX;
+            float oz = pos.z - sc.headCenterZ;
+            float A = dir.x * dir.x + dir.z * dir.z;
+            if (A > 1e-12f) {
+                float B = ox * dir.x + oz * dir.z;
+                float C = ox * ox + oz * oz - rNeck * rNeck;
+                float disc = B * B - A * C;
+                if (disc >= 0.0f) {
+                    float t = (-B - sqrtf(disc)) / A;
+                    if (t > 1e-5f && t < tBest) {
+                        float yHit = pos.y + dir.y * t;
+                        if (yHit >= 0.0f && yHit <= yNeckTop) {
+                            tBest = t;
+                            float hx = (ox + dir.x * t) / rNeck;
+                            float hz = (oz + dir.z * t) / rNeck;
+                            nBest = normalize3(f3(hx, 0.0f, hz));
+                            hitAny = true;
+                        }
+                    }
+                }
+            }
+        }
     }
-    float t = (-B - sqrtf(disc)) / fmaxf(A, 1e-12f);
-    if (t > 1e-5f && t < tMax) {
-        outT = t;
-        float3 hit = add3(pos, scale3(dir, t));
-        float3 rel = sub3(hit, f3(sc.headCenterX, sc.headCenterY, sc.headCenterZ));
-        outNormal = normalize3(mul3(mul3(rel, invR), invR));
+
+    // 3. Upper-shoulders / torso elliptic cylinder (y in [0, yShTop], radii rShX, rShZ + top cap)
+    {
+        float yShTop = sc.headCenterY - 1.35f * sc.headRadiusY;
+        if (yShTop > 1e-4f) {
+            float invRx = 1.0f / (1.35f * sc.headRadiusX);
+            float invRz = 1.0f / (0.95f * sc.headRadiusZ);
+            float ox = (pos.x - sc.headCenterX) * invRx;
+            float oz = (pos.z - sc.headCenterZ) * invRz;
+            float dx = dir.x * invRx;
+            float dz = dir.z * invRz;
+
+            float A = dx * dx + dz * dz;
+            if (A > 1e-12f) {
+                float B = ox * dx + oz * dz;
+                float C = ox * ox + oz * oz - 1.0f;
+                float disc = B * B - A * C;
+                if (disc >= 0.0f) {
+                    float t = (-B - sqrtf(disc)) / A;
+                    if (t > 1e-5f && t < tBest) {
+                        float yHit = pos.y + dir.y * t;
+                        if (yHit >= 0.0f && yHit <= yShTop) {
+                            tBest = t;
+                            float hx = (ox + dx * t) * invRx;
+                            float hz = (oz + dz * t) * invRz;
+                            nBest = normalize3(f3(hx, 0.0f, hz));
+                            hitAny = true;
+                        }
+                    }
+                }
+            }
+            if (dir.y < -1e-6f && pos.y > yShTop) {
+                float tCap = (yShTop - pos.y) / dir.y;
+                if (tCap > 1e-5f && tCap < tBest) {
+                    float sx = ox + dx * tCap;
+                    float sz = oz + dz * tCap;
+                    if (sx * sx + sz * sz <= 1.0f) {
+                        tBest = tCap;
+                        nBest = f3(0.0f, 1.0f, 0.0f);
+                        hitAny = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (hitAny) {
+        outT = tBest;
+        outNormal = nBest;
         return true;
     }
     return false;
 }
 
-// Analytic smooth unit root->tip tangent field T(x) (§3.1)
+// Analytic smooth unit root->tip tangent field T(x) (§3.1 & §9.4)
 __device__ float3 evalHairTangent(const HairSceneDesc& sc, float3 pos)
 {
     float3 uvw = f3(pos.x / sc.sizeX, pos.y / sc.sizeY, pos.z / sc.sizeZ);
     float3 baseT;
 
     if (sc.archetype == 0u) {
-        // Scalp Hair Shell: radiates outward from crown parting and flows smoothly downward
+        // Scalp Hair Shell:
+        //   subType 0: Gravity-draped downward bust (Ty in [-1.0, 0.0])
+        //   subType 1: Swept-back ponytail scalp (Ty in [-1.0, +0.95])
         float3 rel = sub3(pos, f3(sc.headCenterX, sc.headCenterY, sc.headCenterZ));
         float3 nOut = normalize3(f3(
             rel.x / fmaxf(sc.headRadiusX, 1e-4f),
             rel.y / fmaxf(sc.headRadiusY, 1e-4f),
             rel.z / fmaxf(sc.headRadiusZ, 1e-4f)));
-        // Project gravity (0, -1, 0) onto tangent plane of head above equator; pure downward below
         float3 down = f3(0.0f, -1.0f, 0.0f);
         float3 radialH = f3(rel.x, 0.0f, rel.z);
         float rH = sqrtf(dot3(radialH, radialH));
         float3 outwardH = (rH > 1e-4f) ? scale3(radialH, 1.0f / rH) : f3(1.0f, 0.0f, 0.0f);
 
-        // Smooth parting transition near the crown apex (nOut.y > 0.7)
-        float3 gravTang = sub3(down, scale3(nOut, dot3(down, nOut)));
-        float gtLen = sqrtf(dot3(gravTang, gravTang));
-        float3 shellFlow = (gtLen > 1e-3f) ? scale3(gravTang, 1.0f / gtLen) : outwardH;
+        if (sc.subType == 1u) {
+            float3 tiePos = f3(
+                sc.headCenterX,
+                sc.headCenterY + 0.55f * sc.headRadiusY,
+                sc.headCenterZ - 1.25f * sc.headRadiusZ);
+            float3 toTie = sub3(tiePos, pos);
+            float3 tieTang = sub3(toTie, scale3(nOut, dot3(toTie, nOut)));
+            float ttLen = sqrtf(dot3(tieTang, tieTang));
+            float3 sweptFlow = (ttLen > 1e-3f) ? scale3(tieTang, 1.0f / ttLen) : f3(0.0f, 0.2f, -0.98f);
+            float skirtBlend = smoothstepf(-0.15f, -0.65f, nOut.y);
+            baseT = normalize3(add3(scale3(sweptFlow, 1.0f - skirtBlend), scale3(down, skirtBlend)));
+        } else {
+            float3 gravTang = sub3(down, scale3(nOut, dot3(down, nOut)));
+            float gtLen = sqrtf(dot3(gravTang, gravTang));
+            float3 shellFlow = (gtLen > 1e-3f) ? scale3(gravTang, 1.0f / gtLen) : outwardH;
 
-        float crownBlend = smoothstepf(0.15f, -0.25f, nOut.y);
-        baseT = normalize3(add3(scale3(shellFlow, 1.0f - crownBlend), scale3(down, crownBlend)));
+            float crownBlend = smoothstepf(0.15f, -0.25f, nOut.y);
+            baseT = normalize3(add3(scale3(shellFlow, 1.0f - crownBlend), scale3(down, crownBlend)));
+        }
     } else if (sc.archetype == 1u) {
         // Flowing Hair Curtain: downward flow with subtle lateral sway
         float sway = 0.22f * sinf(uvw.y * kTwoPi * sc.waveFreq + uvw.x * 4.0f);
         float zSway = 0.14f * cosf(uvw.y * kTwoPi * sc.waveFreq * 0.7f + uvw.z * 5.0f);
         baseT = normalize3(f3(sway, -1.0f, zSway));
+    } else if (sc.archetype == 3u) {
+        // Compact Dense Ponytail Cylinder (§9.4): downward curved axis root(+y)->tip(-y)
+        float dCx = -sc.slabTanX * kPi * cosf(uvw.y * kPi);
+        float dCz =  sc.slabTanZ * 1.5f * sqrtf(fmaxf(1.0f - uvw.y, 1e-4f));
+        baseT = normalize3(f3(dCx, -1.0f, dCz));
     } else {
         // Clump bundle / calibration slab
         baseT = normalize3(f3(sc.slabTanX, sc.slabTanY, sc.slabTanZ));
@@ -834,16 +970,17 @@ extern "C" __global__ void generateHairVolumeKernel(float* volumeOut, HairSceneD
         float ellipR = sqrtf(dot3(nr, nr));
         float shellNorm = sc.shellThickness * (sc.dVol / fmaxf(sc.headRadiusX, 1e-4f));
 
-        // Upper/side scalp shell: ellipR in [1.0, 1.0 + shellNorm]
-        float innerMask = smoothstepf(0.98f, 1.04f, ellipR);
+        // Upper/side scalp shell: ellipR in [1.0, 1.0 + shellNorm] (outer fade strictly >= 1.0!)
+        float innerMask = smoothstepf(0.98f, 1.03f, ellipR);
         float outerR = 1.0f + shellNorm * (0.75f + 0.35f * clumpCell);
-        float outerMask = 1.0f - smoothstepf(outerR * 0.72f, outerR, ellipR);
+        float outerMask = 1.0f - smoothstepf(lerpf(1.0f, outerR, 0.55f), outerR, ellipR);
         float scalpShell = innerMask * outerMask;
 
         // Hanging hair skirt below equator (wraps sides & back, open at face +Z)
         float horizR = sqrtf(nr.x * nr.x + nr.z * nr.z);
         float skirtInner = smoothstepf(0.88f, 1.02f, horizR);
-        float skirtOuter = 1.0f - smoothstepf(outerR * 0.70f, outerR * 1.08f, horizR);
+        float skirtOuterR = outerR * 1.08f;
+        float skirtOuter = 1.0f - smoothstepf(lerpf(1.0f, skirtOuterR, 0.55f), skirtOuterR, horizR);
         float skirtVert = smoothstepf(0.06f, 0.18f, uvw.y) * (1.0f - smoothstepf(0.50f, 0.65f, uvw.y));
         float skirtShell = skirtInner * skirtOuter * skirtVert;
 
@@ -852,8 +989,8 @@ extern "C" __global__ void generateHairVolumeKernel(float* volumeOut, HairSceneD
         float faceRegion = smoothstepf(0.28f, 0.62f, nDir.z) * (1.0f - smoothstepf(0.22f, 0.55f, nDir.y));
         float hairMask = fmaxf(scalpShell, skirtShell) * (1.0f - 0.96f * faceRegion);
 
-        // Strictly zero inside head ellipsoid
-        if (ellipR <= 1.0f) {
+        // Strictly zero inside head, neck, or upper-shoulders solid bust
+        if (isInsideHead(sc, pos)) {
             hairMask = 0.0f;
         }
         density = hairMask * lockMod * boxFade;
@@ -869,6 +1006,20 @@ extern "C" __global__ void generateHairVolumeKernel(float* volumeOut, HairSceneD
         // Wispy tapering tips near bottom
         float tipWisp = lerpf(saturatef(clumpCell * 1.35f - 0.25f), 1.0f, smoothstepf(0.06f, 0.30f, uvw.y));
         density = slabZ * spanX * spanY * lockMod * tipWisp * boxFade;
+    } else if (sc.archetype == 3u) {
+        // Archetype 3: Compact Dense Ponytail Cylinder (§9.4, hasHead=0, radius 0.06-0.14*dVol, tau 4..25)
+        float cx = 0.5f + sc.slabTanX * sinf(uvw.y * kPi);
+        float cz = 0.5f + sc.slabTanZ * powf(fmaxf(1.0f - uvw.y, 0.0f), 1.5f);
+        float dx = (uvw.x - cx) * sc.sizeX;
+        float dz = (uvw.z - cz) * sc.sizeZ;
+        float rWorld = sqrtf(dx * dx + dz * dz);
+        float rProfile = sc.shellThickness * sc.dVol * lerpf(0.72f, 1.15f, sinf(clampf(uvw.y, 0.05f, 0.95f) * kPi));
+        float coreMask = 1.0f - smoothstepf(rProfile * 0.45f, rProfile, rWorld);
+        float wispMask = (1.0f - smoothstepf(rProfile * 0.85f, rProfile * 1.45f, rWorld))
+                       * saturatef(clumpCell * 1.45f - 0.55f) * 0.45f;
+        float spanY = smoothstepf(0.04f, 0.14f, uvw.y) * smoothstepf(0.04f, 0.12f, 1.0f - uvw.y);
+        float tipWisp = lerpf(saturatef(clumpCell * 1.40f - 0.30f), 1.0f, smoothstepf(0.06f, 0.24f, uvw.y));
+        density = fmaxf(coreMask * lockMod, wispMask) * spanY * tipWisp * boxFade;
     } else {
         // Archetype 2: Clump Bundle (subType 0) or Smooth Calibration Slab (subType 1)
         if (sc.subType == 0u) {
@@ -1124,22 +1275,25 @@ __device__ float integrateRayTau(
     return tau;
 }
 
-__device__ void integrateLightTauAndNear(
+// Schema v4.2 (§9.2 & §9.4): Hair-only light optical depth up to bust crossing if hitHead (NEVER adds +12 into near!)
+__device__ void integrateLightTauAndNearHairOnly(
     const float* __restrict__ vol, const HairSceneDesc& sc,
     float3 pos, float3 dir, float dNear,
-    float& outTauLight, float& outTauNear)
+    float& outTauHair, float& outTauNearHair, bool& outHitHead)
 {
     float tExit = computeAabbExitDist(sc, pos, dir);
     if (tExit <= 1e-6f) {
-        outTauLight = 0.0f;
-        outTauNear = 0.0f;
+        outTauHair = 0.0f;
+        outTauNearHair = 0.0f;
+        outHitHead = false;
         return;
     }
     float tHead = tExit + 1.0f;
     float3 headN;
     bool hitHead = intersectHeadEllipsoid(sc, pos, dir, tExit, tHead, headN);
+    float tEnd = hitHead ? tHead : tExit;
 
-    float tSplit = fminf(dNear, tExit);
+    float tSplit = fminf(dNear, tEnd);
     float tauNear = 0.0f;
     if (tSplit > 1e-6f) {
         const int nSteps = 24;
@@ -1150,7 +1304,7 @@ __device__ void integrateLightTauAndNear(
         }
     }
     float tauFar = 0.0f;
-    float tRem = tExit - tSplit;
+    float tRem = tEnd - tSplit;
     if (tRem > 1e-6f) {
         const int fSteps = 72;
         float ds = tRem / static_cast<float>(fSteps);
@@ -1160,15 +1314,9 @@ __device__ void integrateLightTauAndNear(
         }
     }
 
-    float tauTotal = tauNear + tauFar;
-    if (hitHead) {
-        tauTotal += kTauHead;
-        if (tHead <= dNear) {
-            tauNear += kTauHead;
-        }
-    }
-    outTauLight = tauTotal;
-    outTauNear = tauNear;
+    outTauHair = tauNear + tauFar;
+    outTauNearHair = tauNear;
+    outHitHead = hitHead;
 }
 
 // Exact Lebedev-14 degree-5 spherical optical context (§3.2)
@@ -1496,9 +1644,9 @@ __device__ bool sampleHairQueryPoint(
     float minSigma = fmaxf(sc.sigmaPeak * 1e-4f, 1e-5f);
     float mode = rng.nextFloat();
 
-    // 75% camera-visible external rays: cast from outside AABB and delta-track to first fiber hit
-    // (stopping before mannequin head), so pos0 is strictly camera-visible along wo = -rayDir!
-    if (mode < 0.75f && sc.uniformDensity <= 0.0f) {
+    // 82% camera-visible external rays: cast from outside AABB and delta-track to first fiber hit
+    // (stopping before mannequin bust), so pos0 is strictly camera-visible along wo = -rayDir!
+    if (mode < 0.82f && sc.uniformDensity <= 0.0f) {
         for (int attempt = 0; attempt < 48; ++attempt) {
             float3 rayDir = sampleUniformSphere(rng);
             float3 target = f3(
@@ -1523,9 +1671,9 @@ __device__ bool sampleHairQueryPoint(
         }
     }
 
-    // 18% deep dense interior points (ensuring full tauAvg in [4..12] coverage) + 7% wispy outer tips
-    bool preferDense = (mode >= 0.75f && mode < 0.93f) && (sc.uniformDensity <= 0.0f);
-    bool preferWispy = (mode >= 0.93f) && (sc.uniformDensity <= 0.0f);
+    // 12% deep dense interior points (ensuring full tauAvg in [4..12] coverage) + 6% wispy outer tips
+    bool preferDense = (mode >= 0.82f && mode < 0.94f) && (sc.uniformDensity <= 0.0f);
+    bool preferWispy = (mode >= 0.94f) && (sc.uniformDensity <= 0.0f);
     for (int attempt = 0; attempt < 256; ++attempt) {
         float3 p = f3(
             (0.02f + 0.96f * rng.nextFloat()) * sc.sizeX,
@@ -1607,13 +1755,13 @@ extern "C" __global__ void traceHairQueriesKernel(
 
     float3 wo = hasSuggestedWo ? suggestedWo : sampleUniformSphere(qrng);
 
-    // Key light sampling: rich studio elevation coverage + 20% backlit rim enrichment
+    // Key light sampling (§9.4): 35% backlit rim cone, 50% upper hemisphere + grazing, 15% uniform sphere
     // (or strictly uniform sphere when sc.uniformLight == 1 for white-furnace reciprocity verification)
     float3 wi;
     float uLight = qrng.nextFloat();
     if (sc.uniformLight != 0u) {
         wi = sampleUniformSphere(qrng);
-    } else if (uLight < 0.20f) {
+    } else if (uLight < 0.35f) {
         // Backlit cone opposite wo for crisp TT + forward MS rim glow
         float3 opp = scale3(wo, -1.0f);
         float3 b1, b2;
@@ -1644,13 +1792,14 @@ extern "C" __global__ void traceHairQueriesKernel(
     HairRoughnessParams rp = computeHairRoughness(betaM, betaN);
     float3 T0 = evalHairTangent(sc, pos0);
 
-    // Lane 0 computes deterministic noise-free 16D input features & analytical single-scattering
+    // Lane 0 computes deterministic noise-free 16D Schema v4.2 input features & analytical single-scattering
     float features[16];
     float3 phiSs = f3(0.0f, 0.0f, 0.0f);
     if (lane == 0u) {
         float dNear = 0.08f * sc.dVol;
-        float tauLight = 0.0f, tauNear = 0.0f;
-        integrateLightTauAndNear(vol, sc, pos0, wi, dNear, tauLight, tauNear);
+        float tauHairLight = 0.0f, tauNearHair = 0.0f;
+        bool  hitHeadLight = false;
+        integrateLightTauAndNearHairOnly(vol, sc, pos0, wi, dNear, tauHairLight, tauNearHair, hitHeadLight);
 
         float tauUp = 0.0f, tauDown = 0.0f, tauAvg = 0.0f;
         computeLebedev14Context(vol, sc, pos0, tauUp, tauDown, tauAvg);
@@ -1663,24 +1812,50 @@ extern "C" __global__ void traceHairQueriesKernel(
         float cosPhi = (perpLen2 > 1e-12f)
             ? clampf(dot3(woPerp, wiPerp) * rsqrtf(perpLen2), -1.0f, 1.0f)
             : 1.0f;
-        float mu = clampf(dot3(wo, wi), -1.0f, 1.0f);
 
-        float tauL = fmaxf(tauLight, 0.0f);
-        float tauN = fmaxf(tauNear,  0.0f);
-        float tauU = fmaxf(tauUp,    0.0f);
-        float tauD = fmaxf(tauDown,  0.0f);
-        float tauA = fmaxf(tauAvg,   0.0f);
+        // Schema v3/v4 (§7.1): Signed Back-Ray Transmittance along dirBack = -wo (48-step deterministic raymarch)
+        float3 dirBack = scale3(wo, -1.0f);
+        float tExitB = computeAabbExitDist(sc, pos0, dirBack);
+        float tHeadB = tExitB + 1.0f;
+        float3 headNB;
+        bool hitHeadB = intersectHeadEllipsoid(sc, pos0, dirBack, tExitB, tHeadB, headNB);
+        float tEndB = hitHeadB ? tHeadB : tExitB;
+        float tauBack = 0.0f;
+        if (tEndB > 1e-6f) {
+            const int bSteps = 48;
+            float ds = tEndB / static_cast<float>(bSteps);
+            for (int i = 0; i < bSteps; ++i) {
+                float t = (static_cast<float>(i) + 0.5f) * ds;
+                tauBack += sampleSigmaT(vol, sc, add3(pos0, scale3(dirBack, t))) * ds;
+            }
+        }
+        float tExpBack = expf(-fminf(tauBack, kTauHead));
+        float signedBackTrans = hitHeadB ? -tExpBack : tExpBack;
+
+        // Schema v4.2 (§9.2):
+        //   f5 = damped total light-ray optical depth (tauHair + 12*hitHead -> skull-blocked sits in f5 >= 0.641!)
+        //   f6 = non-vanishing Signed Light-Ray Transmittance: open -> (0, +1], skull -> [-1.0, -0.5] (strict >= 0.50 gap!)
+        //   f7 = hair-only near-field scattering fraction (no +12 skull contamination!)
+        float tauLH     = fmaxf(tauHairLight, 0.0f);
+        float tauNH     = fmaxf(tauNearHair,  0.0f);
+        float tauTotal  = fminf(tauLH + (hitHeadLight ? kTauHead : 0.0f), 24.0f);
+        float tExpLight = expf(-fminf(tauLH, kTauHead));
+        float signedLightTrans = hitHeadLight ? -(0.5f + 0.5f * tExpLight) : tExpLight;
+
+        float tauU = fmaxf(tauUp,   0.0f);
+        float tauD = fmaxf(tauDown, 0.0f);
+        float tauA = fmaxf(tauAvg,  0.0f);
         float3 sa  = f3(fmaxf(sigmaA.x, 0.0f), fmaxf(sigmaA.y, 0.0f), fmaxf(sigmaA.z, 0.0f));
 
-        // Exact locked 16D feature schema v2 (§4.1 & §4.3)
+        // Exact locked 16D feature schema v4.2 (§4.1 + §7.1 + §9.2)
         features[0]  = sinThetaO;
         features[1]  = sinThetaI;
         features[2]  = cosPhi;
-        features[3]  = mu;
+        features[3]  = signedBackTrans;
         features[4]  = clampf(T0.y, -1.0f, 1.0f);
-        features[5]  = fminf(logf(1.0f + tauL) * 0.25f, 1.5f);
-        features[6]  = 1.0f - expf(-tauL);
-        features[7]  = 1.0f - expf(-tauN);
+        features[5]  = fminf(logf(1.0f + tauTotal) * 0.25f, 1.5f);
+        features[6]  = signedLightTrans;
+        features[7]  = 1.0f - expf(-tauNH);
         features[8]  = fminf(logf(1.0f + tauU) * 0.25f, 1.5f);
         features[9]  = fminf(logf(1.0f + tauD) * 0.25f, 1.5f);
         features[10] = fminf(logf(1.0f + tauA) * 0.25f, 1.5f);
@@ -1691,7 +1866,7 @@ extern "C" __global__ void traceHairQueriesKernel(
         features[15] = clampf(betaN, 0.05f, 1.0f);
 
         float3 S0 = evalChiangCurveKernel(T0, wo, wi, sigmaA, rp);
-        phiSs = scale3(S0, expf(-tauL));
+        phiSs = hitHeadLight ? f3(0.0f, 0.0f, 0.0f) : scale3(S0, expf(-tauLH));
     }
 
     // Per-lane independent path tracing over pathsPerQuery / 32 paths
@@ -1910,28 +2085,29 @@ static HairSceneDesc makeBaseScene(uint32_t sceneId, uint32_t archetype, uint64_
 
     float tauTarget = 8.0f;
     if (archetype == 0u) {
-        // 50%: Scalp Hair Shell around mannequin head (§3.1)
-        sc.sizeX = 0.42f + 0.14f * hostRand01(rng);
-        sc.sizeY = 0.50f + 0.18f * hostRand01(rng);
-        sc.sizeZ = 0.42f + 0.14f * hostRand01(rng);
+        // 45%: Volumetric Human Scalp Hair Shell + Neck/Shoulders Bust (§3.1 & §9.4)
+        sc.sizeX = 0.44f + 0.14f * hostRand01(rng);
+        sc.sizeY = 0.54f + 0.16f * hostRand01(rng);
+        sc.sizeZ = 0.44f + 0.14f * hostRand01(rng);
         sc.dVol = std::sqrt(sc.sizeX * sc.sizeX + sc.sizeY * sc.sizeY + sc.sizeZ * sc.sizeZ) / std::sqrt(3.0f);
         sc.hasHead = 1u;
+        sc.subType = (sceneId / 2u) & 1u; // 50% downward bust + 50% swept-back ponytail scalp (Ty in [-1, +0.95])
         sc.headCenterX = 0.50f * sc.sizeX;
-        sc.headCenterY = (0.54f + 0.06f * hostRand01(rng)) * sc.sizeY;
+        sc.headCenterY = (0.55f + 0.05f * hostRand01(rng)) * sc.sizeY;
         sc.headCenterZ = 0.50f * sc.sizeZ;
-        float rBase = (0.22f + 0.05f * hostRand01(rng)) * sc.dVol;
+        float rBase = (0.26f + 0.05f * hostRand01(rng)) * sc.dVol;
         sc.headRadiusX = rBase * 0.92f;
-        sc.headRadiusY = rBase * 1.12f;
+        sc.headRadiusY = rBase * 1.08f;
         sc.headRadiusZ = rBase * 1.00f;
-        sc.headAlbedo = 0.12f + 0.04f * hostRand01(rng); // Neutral studio mannequin albedo ~0.14
-        sc.shellThickness = 0.08f + 0.22f * hostRand01(rng);
+        sc.headAlbedo = 0.09f + 0.14f * hostRand01(rng); // Studio bust albedo [0.09, 0.23] (§9.4)
+        sc.shellThickness = 0.045f + 0.085f * hostRand01(rng); // Volumetric realistic human scalp [0.045, 0.13]*dVol
         sc.clumpStrength = 0.35f + 0.50f * hostRand01(rng);
         sc.waveAmp = 0.05f + 0.22f * hostRand01(rng); // up to ~15 deg
         sc.waveFreq = 0.8f + 1.4f * hostRand01(rng);
-        tauTarget = hostLogUniform(rng, 1.0f, 55.0f);
+        tauTarget = hostLogUniform(rng, 1.0f, 45.0f);
         sc.sigmaPeak = tauTarget / (sc.shellThickness * sc.dVol * 1.5f);
     } else if (archetype == 1u) {
-        // 30%: Flowing Hair Curtain (§3.1)
+        // 25%: Flowing Hair Curtain (§9.4)
         sc.sizeX = 0.40f + 0.20f * hostRand01(rng);
         sc.sizeY = 0.55f + 0.25f * hostRand01(rng);
         sc.sizeZ = 0.30f + 0.15f * hostRand01(rng);
@@ -1941,10 +2117,26 @@ static HairSceneDesc makeBaseScene(uint32_t sceneId, uint32_t archetype, uint64_
         sc.clumpStrength = 0.30f + 0.55f * hostRand01(rng);
         sc.waveAmp = 0.08f + 0.28f * hostRand01(rng);
         sc.waveFreq = 0.7f + 1.6f * hostRand01(rng);
-        tauTarget = hostLogUniform(rng, 0.2f, 16.0f);
+        tauTarget = hostLogUniform(rng, 0.2f, 20.0f);
         sc.sigmaPeak = tauTarget / (sc.shellThickness * sc.sizeZ * 1.1f);
+    } else if (archetype == 3u) {
+        // 15%: Compact Dense Ponytail Cylinder (§9.4)
+        sc.sizeX = 0.30f + 0.14f * hostRand01(rng);
+        sc.sizeY = 0.50f + 0.22f * hostRand01(rng);
+        sc.sizeZ = 0.30f + 0.14f * hostRand01(rng);
+        sc.dVol = std::sqrt(sc.sizeX * sc.sizeX + sc.sizeY * sc.sizeY + sc.sizeZ * sc.sizeZ) / std::sqrt(3.0f);
+        sc.hasHead = 0u;
+        sc.shellThickness = 0.06f + 0.08f * hostRand01(rng);
+        sc.clumpStrength = 0.35f + 0.45f * hostRand01(rng);
+        sc.waveAmp = 0.04f + 0.18f * hostRand01(rng);
+        sc.waveFreq = 1.0f + 1.5f * hostRand01(rng);
+        sc.slabTanX = (hostRand01(rng) * 2.0f - 1.0f) * 0.10f;
+        sc.slabTanY = -1.0f;
+        sc.slabTanZ = (hostRand01(rng) * 2.0f - 1.0f) * 0.12f;
+        tauTarget = hostLogUniform(rng, 4.0f, 25.0f);
+        sc.sigmaPeak = tauTarget / (2.0f * sc.shellThickness * sc.dVol);
     } else {
-        // 15%: Clump Bundles (subType 0) & Calibration Slabs (subType 1)
+        // 15%: Clump Bundles (subType 0) & Calibration Slabs (subType 1) (§9.4)
         sc.sizeX = 0.36f + 0.18f * hostRand01(rng);
         sc.sizeY = 0.44f + 0.20f * hostRand01(rng);
         sc.sizeZ = 0.36f + 0.18f * hostRand01(rng);
@@ -1955,14 +2147,14 @@ static HairSceneDesc makeBaseScene(uint32_t sceneId, uint32_t archetype, uint64_
         sc.clumpStrength = (sc.subType == 0u) ? (0.35f + 0.50f * hostRand01(rng)) : 0.0f;
         sc.waveAmp = (sc.subType == 0u) ? (0.04f + 0.16f * hostRand01(rng)) : 0.0f;
         sc.waveFreq = 1.0f + 1.2f * hostRand01(rng);
-        // Arbitrary smooth tangent orientation for full angular coverage
-        float z = 1.0f - 2.0f * hostRand01(rng);
+        // Realistic hair tangent orientations: downward hanging to horizontal bangs & slight root lift (T.y in [-1.0, +0.25])
+        float z = -1.0f + 1.25f * hostRand01(rng);
         float r = std::sqrt(std::max(0.0f, 1.0f - z * z));
         float az = kTwoPi * hostRand01(rng);
         sc.slabTanX = r * std::cos(az);
         sc.slabTanY = z;
         sc.slabTanZ = r * std::sin(az);
-        tauTarget = hostLogUniform(rng, 0.1f, 18.0f);
+        tauTarget = hostLogUniform(rng, 0.1f, 40.0f);
         sc.sigmaPeak = tauTarget / (sc.shellThickness * sc.dVol);
     }
     return sc;
@@ -1974,9 +2166,9 @@ static void buildSceneCatalog(
     scenes.resize(sceneCount);
     uint64_t rng = masterSeed;
     uint32_t seedOff = static_cast<uint32_t>(masterSeed & 0xFFFFu);
-    // Exact 60% Scalp Shell (0, hasHead=1), 25% Curtain (1), 15% Clump/Slab (2) every 20 scenes.
-    // Ensures tauDown=12 unambiguously represents opaque head/body absorption on real character grooms.
-    const uint32_t pattern[20] = { 0, 1, 0, 0, 2, 0, 1, 0, 0, 1, 0, 2, 0, 1, 0, 0, 1, 0, 2, 0 };
+    // Exact §9.4 distribution every 20 scenes: 45% Scalp (9), 25% Curtain (5), 15% Ponytail (3), 15% Clump/Slab (3).
+    // Trailing 12 scenes preserve balanced 5/3/2/2 archetype ratios for held-out validation.
+    const uint32_t pattern[20] = { 0, 1, 0, 3, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0, 3, 1, 2 };
     for (uint32_t i = 0; i < sceneCount; ++i) {
         scenes[i] = makeBaseScene(i, pattern[i % 20u], rng, seedOff);
         scenes[i].gamutMode = gamutMode;
@@ -2601,12 +2793,16 @@ int main(int argc, char** argv)
     hdr.targetDim = kTargetDim;
     hdr.pathsPerQuery = pathsPerQuery;
     hdr.sceneCount = sceneCount;
-    hdr.reserved = gamutMode;
+    hdr.reserved = kFeatureSchemaVersion | ((gamutMode & 1u) << 8u);
     std::fwrite(&hdr, sizeof(hdr), 1, fp);
 
     auto tStart = std::chrono::steady_clock::now();
     double totalSplitVarSum = 0.0;
     double wfPsiMax = 0.0;
+    float f3Min = 1e9f, f3Max = -1e9f;
+    float f6Min = 1e9f, f6Max = -1e9f;
+    uint64_t f3NegCount = 0;
+    uint64_t f6NegCount = 0;
     uint64_t wfCount = 0;
     uint64_t presetCounts[10] = {};
     uint64_t nanCount = 0;
@@ -2621,6 +2817,12 @@ int main(int argc, char** argv)
         for (uint32_t q = 0; q < queriesPerScene; ++q) {
             const HairSampleRecord& r = hRecs[q];
             totalSplitVarSum += static_cast<double>(hSplitVar[q]);
+            f3Min = std::min(f3Min, r.features[3]);
+            f3Max = std::max(f3Max, r.features[3]);
+            if (r.features[3] < 0.0f) f3NegCount++;
+            f6Min = std::min(f6Min, r.features[6]);
+            f6Max = std::max(f6Max, r.features[6]);
+            if (r.features[6] < 0.0f) f6NegCount++;
             if (r.presetId < 10u) presetCounts[r.presetId]++;
             if (r.presetId == 6u) {
                 wfCount++;
@@ -2648,8 +2850,11 @@ int main(int argc, char** argv)
     double fileSizeMB = static_cast<double>(sizeof(HairDatasetHeader) +
         static_cast<size_t>(totalSamples) * sizeof(HairSampleRecord)) / (1024.0 * 1024.0);
 
-    std::printf("[HairMC] DONE in %.2fs | %u samples (%.2f MiB) -> %s\n",
-        elapsed, totalSamples, fileSizeMB, outPath.c_str());
+    std::printf("[HairMC] DONE in %.2fs | %u samples (schema=v%u, gamut=%s, %.2f MiB) -> %s\n",
+        elapsed, totalSamples, kFeatureSchemaVersion, gamutMode == 1u ? "full" : "melanin", fileSizeMB, outPath.c_str());
+    std::printf("[HairMC] Schema v4 f3 (SignedBackTrans): [%.4f, %.4f], headBacked=%.1f%% | f6 (SignedLightTrans): [%.4f, %.4f], headLitBlocked=%.1f%%\n",
+        f3Min, f3Max, 100.0 * static_cast<double>(f3NegCount) / static_cast<double>(totalSamples),
+        f6Min, f6Max, 100.0 * static_cast<double>(f6NegCount) / static_cast<double>(totalSamples));
     std::printf("[HairMC] Split-half MC noise floor (log1p lum Phi_ms RMSE): %.5f | Non-finite: %llu\n",
         mcNoiseLogRmse, static_cast<unsigned long long>(nanCount));
     std::printf(

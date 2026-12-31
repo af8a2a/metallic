@@ -2518,7 +2518,7 @@ void sampleStrandOpticalContextLut(
     macroSkyVis = saturate(ctx.w);
 }
 
-// Unified environment dome radiance triplet (E_upper, E_lower, E_spec) across Metallic's 3 indirect backends
+// Unified environment dome radiance quadruplet (E_upper, E_lower, E_spec, E_back) across Metallic's 3 indirect backends
 // (Lumen RadianceCache L2, Lumen TranslucencyVolume L1, HDRI IBL) plus fallback hemisphere fill.
 void evaluateStrandNeuralEnvironmentTriplet(
     StrandParameters p,
@@ -2534,19 +2534,26 @@ void evaluateStrandNeuralEnvironmentTriplet(
     float2 envRotSC,
     bool frontLayerDetail,
     bool highQualityMips,
+    bool useV4CylSpec,
     out float3 eUpper,
     out float3 eLower,
-    out float3 eSpec)
+    out float3 eSpec,
+    out float3 eBack)
 {
     eUpper = float3(0.0);
     eLower = float3(0.0);
     eSpec = float3(0.0);
+    eBack = float3(0.0);
 
     float3 nFake = dualPre.woPerp;
     float sinA, sin2A, sin3A;
     computeStrandCuticleSines(cuticleAngleDeg, sinA, sin2A, sin3A);
     float3 nR = safeNormalize(nFake - tangentWS * sin2A, nFake);
     float3 dirR = safeNormalize(reflect(-wo, nR), nFake);
+    float specRough = useV4CylSpec
+        ? clamp(sqrt(dualPre.betaM * dualPre.betaM + 0.16), 0.40, 0.92)
+        : dualPre.betaM;
+    float backRough = clamp(0.65 * dualPre.betaM + 0.15, 0.15, 0.85);
 
     bool handled = false;
     if (kStrandSpecHasLumenRc && p.hasLumenRc != 0u && p.lumenGiParams.y > 0.0) {
@@ -2569,13 +2576,15 @@ void evaluateStrandNeuralEnvironmentTriplet(
             float3 rcSpec = lerp(rcCache.envR, rcCache.cylSpecRad, azimuthBlendR);
             float3 rcUpper = rcCache.cylUpperRad;
             float3 rcLower = rcCache.cylLowerRad;
+            float3 rcBack = rcCache.cylBackRad;
             if (rcCov >= 0.999) {
                 eUpper = rcUpper;
                 eLower = rcLower;
                 eSpec = rcSpec;
+                eBack = rcBack;
                 handled = true;
             } else {
-                float3 fbUpper = float3(0.0), fbLower = float3(0.0), fbSpec = float3(0.0);
+                float3 fbUpper = float3(0.0), fbLower = float3(0.0), fbSpec = float3(0.0), fbBack = float3(0.0);
                 if (kStrandSpecHasLumenGi && p.hasLumenGi != 0u) {
                     float2 screenUV = (float2(px) + 0.5) / max(float2(f.width, f.height), float2(1.0));
                     float viewDepthM = max(dot(posWS - f.camera.eyeNear.xyz, f.camera.forwardFar.xyz), 0.0);
@@ -2591,16 +2600,21 @@ void evaluateStrandNeuralEnvironmentTriplet(
                     fbUpper = evaluateStrandLumenSh1Irradiance(sh.red, sh.green, sh.blue, float3(0.0, 1.0, 0.0)) * (giI / kStrandPi);
                     fbLower = evaluateStrandLumenSh1Irradiance(sh.red, sh.green, sh.blue, float3(0.0, -1.0, 0.0)) * (giI / kStrandPi);
                     fbSpec = evaluateStrandLumenSh1Radiance(sh.red, sh.green, sh.blue, dirR) * giI;
+                    fbBack = evaluateStrandLumenSh1Radiance(sh.red, sh.green, sh.blue, -wo) * giI;
                 } else if (!kStrandSpecHasLumenGi && p.hasEnvIBL != 0u && p.envParams.x > 0.0) {
                     fbUpper = evaluateStrandEnvIrradianceSHShared(p, float3(0.0, 1.0, 0.0), envRotSC) * (1.0 / kStrandPi);
                     fbLower = evaluateStrandEnvIrradianceSHShared(p, float3(0.0, -1.0, 0.0), envRotSC) * (1.0 / kStrandPi);
                     fbSpec = frontLayerDetail
-                        ? sampleStrandEnvSpecularSC(p, dirR, dualPre.betaM, envRotSC, highQualityMips)
-                        : sampleStrandEnvPrefilteredNearest(p, dirR, dualPre.betaM, envRotSC);
+                        ? sampleStrandEnvSpecularSC(p, dirR, specRough, envRotSC, highQualityMips)
+                        : sampleStrandEnvPrefilteredNearest(p, dirR, specRough, envRotSC);
+                    fbBack = useV4CylSpec
+                        ? sampleStrandEnvSpecularSC(p, -wo, backRough, envRotSC, false)
+                        : 0.5 * (fbUpper + fbLower);
                 }
                 eUpper = lerp(fbUpper, rcUpper, rcCov);
                 eLower = lerp(fbLower, rcLower, rcCov);
                 eSpec = lerp(fbSpec, rcSpec, rcCov);
+                eBack = lerp(fbBack, rcBack, rcCov);
                 handled = true;
             }
         }
@@ -2621,17 +2635,22 @@ void evaluateStrandNeuralEnvironmentTriplet(
             eUpper = evaluateStrandLumenSh1Irradiance(sh.red, sh.green, sh.blue, float3(0.0, 1.0, 0.0)) * (giI / kStrandPi);
             eLower = evaluateStrandLumenSh1Irradiance(sh.red, sh.green, sh.blue, float3(0.0, -1.0, 0.0)) * (giI / kStrandPi);
             eSpec = evaluateStrandLumenSh1Radiance(sh.red, sh.green, sh.blue, dirR) * giI;
+            eBack = evaluateStrandLumenSh1Radiance(sh.red, sh.green, sh.blue, -wo) * giI;
         } else if (!kStrandSpecHasLumenGi && p.hasEnvIBL != 0u && p.envParams.x > 0.0) {
             eUpper = evaluateStrandEnvIrradianceSHShared(p, float3(0.0, 1.0, 0.0), envRotSC) * (1.0 / kStrandPi);
             eLower = evaluateStrandEnvIrradianceSHShared(p, float3(0.0, -1.0, 0.0), envRotSC) * (1.0 / kStrandPi);
             eSpec = frontLayerDetail
-                ? sampleStrandEnvSpecularSC(p, dirR, dualPre.betaM, envRotSC, highQualityMips)
-                : sampleStrandEnvPrefilteredNearest(p, dirR, dualPre.betaM, envRotSC);
+                ? sampleStrandEnvSpecularSC(p, dirR, specRough, envRotSC, highQualityMips)
+                : sampleStrandEnvPrefilteredNearest(p, dirR, specRough, envRotSC);
+            eBack = useV4CylSpec
+                ? sampleStrandEnvSpecularSC(p, -wo, backRough, envRotSC, false)
+                : 0.5 * (eUpper + eLower);
         } else if (any(p.ambientTop.rgb > float3(0.0)) || any(p.ambientBottom.rgb > float3(0.0))) {
             float ambScale = max(p.ambientTop.w, 0.25);
             eUpper = p.ambientTop.rgb * ambScale;
             eLower = p.ambientBottom.rgb * ambScale;
             eSpec = eUpper;
+            eBack = lerp(eLower, eUpper, saturate((-wo).y * 0.5 + 0.5));
         }
     }
 }
@@ -3520,9 +3539,14 @@ void strandLightingShadowOnlyMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupT
     if (hasOpaqueGeometry) {
         float shadowDensity = max(p.groomShading.w, 0.01);
         float hairOnOpaqueShadowStrength = saturate(p.contactShadowParams.y);
-        float3 opaquePosWS = reconstructOpaqueWorldPosition(f.camera, px, uint2(f.width, f.height), opaqueViewZ);
-        float hairTrans = sampleHairOnOpaqueMultiDomTransShared(
-            p, f, px, opaqueViewZ, opaquePosWS, shadowDensity);
+        float hairTrans = 1.0;
+        if ((p.neuralFlags & 512u) != 0u && p.shadows != 0u) {
+            hairTrans = saturate(resolveUniform(p.lssKeyTex).Load(int4(px, 2, 0)).x);
+        } else {
+            float3 opaquePosWS = reconstructOpaqueWorldPosition(f.camera, px, uint2(f.width, f.height), opaqueViewZ);
+            hairTrans = sampleHairOnOpaqueMultiDomTransShared(
+                p, f, px, opaqueViewZ, opaquePosWS, shadowDensity);
+        }
         float3 shadowColor = lerp(gsShadowOnlyFloor, float3(1.0), hairTrans);
         background *= lerp(float3(1.0), shadowColor, hairOnOpaqueShadowStrength);
     }
@@ -3794,25 +3818,43 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     static const float3 kAmbientFillDir = float3(-0.57735027, 0.57735027, 0.57735027);
 
     uint primarySceneLightIdx = 0xffffffffu;
+    uint secondarySceneLightIdx = 0xffffffffu;
     if (kStrandSpecHasSceneLights && activeSceneLights > 0u) {
         for (uint li = 0u; li < activeSceneLights; ++li) {
             float slotRaw = (li < kStrandGsMaxLights)
                 ? gsPreparedLights[li].meta.z
                 : p.sceneLights.load(li).spotOrHalfWidth.w;
-            if (uint(round(slotRaw)) == 1u) {
+            uint slotIdx = uint(round(slotRaw));
+            if (slotIdx == 1u && primarySceneLightIdx == 0xffffffffu) {
                 primarySceneLightIdx = li;
-                break;
+            } else if (slotIdx == 2u && secondarySceneLightIdx == 0xffffffffu) {
+                secondarySceneLightIdx = li;
             }
         }
         if (primarySceneLightIdx == 0xffffffffu) {
             primarySceneLightIdx = 0u;
         }
+        if (secondarySceneLightIdx == 0xffffffffu && activeSceneLights > 1u) {
+            for (uint li = 0u; li < activeSceneLights; ++li) {
+                if (li != primarySceneLightIdx) {
+                    secondarySceneLightIdx = li;
+                    break;
+                }
+            }
+        }
     }
 
     float uvX = (float(tid.x) + 0.5) / max(float(f.width), 1.0);
     bool neuralWeightsReady = (p.neuralFlags & 1u) != 0u;
+    uint neuralSchemaVersion = (p.neuralFlags >> 4u) & 0xFu;
+    if (neuralSchemaVersion < 2u) { neuralSchemaVersion = 2u; }
+    bool neuralIsV4 = (neuralSchemaVersion >= 4u);
+    bool neuralEnableRimMs = (p.neuralFlags & 8u) != 0u;
+    bool neuralHasVolumeMask = (p.neuralFlags & 256u) != 0u;
+    bool neuralUseLssShadow = (p.neuralFlags & 512u) != 0u;
+    bool neuralHasLssAuxRim = (p.neuralFlags & 1024u) != 0u;
     bool wantNeural = inBounds && neuralWeightsReady &&
-        (p.neuralMode == 1u || (p.neuralMode == 2u && uvX >= p.neuralParams.x) || p.neuralDebugView >= 4u);
+        (p.neuralMode == 1u || (p.neuralMode == 2u && uvX >= p.neuralParams.x) || (p.neuralDebugView >= 4u && p.neuralDebugView <= 7u));
     bool wantDualForDiff = inBounds && neuralWeightsReady && (p.neuralDebugView == 6u);
     float dNearWorld = 0.08 * max(f.optBoundsMinCharD.w, 0.05);
     float domTauScale = max(p.neuralParams.y, 0.05);
@@ -3820,10 +3862,15 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float neuralEnvScale = max(p.envScatterParams.w, 0.0);
 
     bool hasCachedNeural = false;
+    bool hasCachedRimNeural = false;
+    float frontHairDepth = f.camera.forwardFar.w;
     float cachedNeuralDepth = -1e9;
     float3 cachedNeuralTangent = float3(0.0, 1.0, 0.0);
     uint cachedNeuralMatId = 0xffffffffu;
     float cachedDomOptNear0 = 0.0;
+    float cachedSignedBackTrans = 0.0;
+    float cachedBackBodyBlock = 0.0;
+    float3 cachedNeuralRimPhiMs = float3(0.0);
     Metallic.Hair.HairNeuralMlpOutput cachedNeuralOut = (Metallic.Hair.HairNeuralMlpOutput)0;
     float3 dualCompareAccum = float3(0.0);
     float3 debugAccum = float3(0.0);
@@ -3882,16 +3929,26 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float iblOcclusion = 1.0;
         float neuralTauLight = 0.0;
         float neuralTauNear = 0.0;
+        float neuralTauKeyFeat = 0.0;
+        float neuralTauNearFeat = 0.0;
+        float neuralSignedLightKey = 0.0;
+        float neuralSignedBackTrans = 0.0;
+        float neuralBackBodyBlock = 0.0;
         float neuralTauUp = 0.0;
         float neuralTauDown = 0.0;
         float neuralTauAvg = 0.0;
         float neuralMacroSkyVis = 1.0;
         float neuralEnclosedArch = 0.0;
         float3 neuralKeyDir = domLightDir;
+        float3 neuralRimDir = rimDir;
+        bool hasSecondaryNeuralLight = false;
         bool needNeuralEval = false;
+        bool needRimNeuralEval = false;
+        float lssVisFillSs = -1.0;
 
         if (laneActive) {
             r = p.records.load(layer * pixelTotal + pixelIdx);
+            if (layer == 0u) { frontHairDepth = r.depth; }
             s = p.segmentsHot.load(r.segment);
             float3 segNormal = ((s.identity.w & kStrandOctNormalValidBit) != 0u)
                 ? unpackStrandOctNormal(s.identity.w)
@@ -4041,20 +4098,53 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             rootOcclusion = rootTipAo * scalpContactFactor;
             iblOcclusion = rootOcclusion * lerp(1.0, 0.58 + 0.42 * opaqueHeadVis, opaqueHeadShadowStrength);
 
-            // Reconstruct neural optical features (tauLight, tauNear, tauUp, tauDown, tauAvg).
-            // Both Hair DOM splatting and the 48^3 StrandOpticalContext LUT accumulate exact 1.0x
-            // geometric projected fiber extinction; feed un-inflated physical optical depth into the
-            // MLP (bypassing artistic shadowDensity) so all 5 optical-depth features share a single
-            // physical density calibration matching Hardware LSS geometry and training data.
+            // Reconstruct neural optical features (tauLight, tauNear, tauUp, tauDown, tauAvg,
+            // signedBackTrans for Schema v3/v4, and signedLightTrans / LinF5 for Schema v4.2).
             sampleStrandOpticalContextLut(p, f, posWS, neuralTauUp, neuralTauDown, neuralTauAvg, neuralMacroSkyVis);
             neuralEnclosedArch = saturate((0.92 - neuralMacroSkyVis) * 2.0);
-            float headTau = (p.shadows != 0u && opaqueHeadShadowStrength > 0.0 && opaqueHeadVis < 0.999)
-                ? (-log(max(opaqueHeadVis, 6.1442124e-6)) * opaqueHeadShadowStrength * (1.0 - neuralEnclosedArch))
-                : 0.0;
-            neuralTauLight = min(max(opticalDepthHair, 0.0) * domTauScale + headTau, 24.0);
-            neuralTauNear = min(max(opticalDepthNearHair, 0.0) * domTauScale + (headWithinNear ? headTau : 0.0), 12.0);
+            if (neuralUseLssShadow && p.shadows != 0u) {
+                uint lssLayer = (layer == 0u) ? 0u : ((abs(r.depth - frontHairDepth) > 0.006) ? 1u : 0u);
+                float4 lssKeyEnc = resolveUniform(p.lssKeyTex).Load(int4(tid.xy, int(lssLayer), 0));
+                float lssVisKeySs = 1.0;
+                Metallic.Hair.decodeHairLssTupleLinF5(
+                    lssKeyEnc, neuralIsV4,
+                    lssVisKeySs, neuralTauKeyFeat, neuralTauNearFeat, neuralSignedLightKey, neuralTauLight);
+                neuralTauNear = neuralTauNearFeat;
+                keyDirectVis = lssVisKeySs;
+                directShadow = lssVisKeySs;
+                opticalDepthHair = neuralTauLight;
+                tauScaled = max(opticalDepthHair * shadowDensity, 0.0);
+                dualScatterTrans = exp(dualPre.logForwardAlbedo * sqrt(tauScaled));
+                if (neuralHasLssAuxRim) {
+                    float4 lssRimEnc = resolveUniform(p.lssAuxTex).Load(int4(tid.xy, 0, 0));
+                    lssVisFillSs = saturate(lssRimEnc.x);
+                }
+            } else if (neuralIsV4) {
+                float tauHairDom = max(opticalDepthHair, 0.0) * domTauScale;
+                float tauNearDom = max(opticalDepthNearHair, 0.0) * domTauScale;
+                float headFrac = (p.shadows != 0u && opaqueHeadShadowStrength > 0.0)
+                    ? saturate((1.0 - opaqueHeadVis) * opaqueHeadShadowStrength * (1.0 - neuralEnclosedArch))
+                    : 0.0;
+                float log1pOpen = log(1.0 + tauHairDom);
+                float log1pHead = log(1.0 + tauHairDom + 12.0);
+                neuralTauKeyFeat = clamp(exp(lerp(log1pOpen, log1pHead, headFrac)) - 1.0, 0.0, 24.0);
+                neuralTauNearFeat = min(tauNearDom, 12.0);
+                float tExp = exp2(-min(tauHairDom, 12.0) * Metallic.Hair.kHairNeuralLog2E);
+                neuralSignedLightKey = lerp(tExp, -(0.5 + 0.5 * tExp), headFrac);
+                neuralTauLight = min(tauHairDom + 12.0 * headFrac, 24.0);
+                neuralTauNear = neuralTauNearFeat;
+            } else {
+                float headTau = (p.shadows != 0u && opaqueHeadShadowStrength > 0.0 && opaqueHeadVis < 0.999)
+                    ? (-log(max(opaqueHeadVis, 6.1442124e-6)) * opaqueHeadShadowStrength * (1.0 - neuralEnclosedArch))
+                    : 0.0;
+                neuralTauLight = min(max(opticalDepthHair, 0.0) * domTauScale + headTau, 24.0);
+                neuralTauNear = min(max(opticalDepthNearHair, 0.0) * domTauScale + (headWithinNear ? headTau : 0.0), 12.0);
+                neuralTauKeyFeat = neuralTauLight;
+                neuralTauNearFeat = neuralTauNear;
+                neuralSignedLightKey = 0.0;
+            }
 
-            // Resolve primary key light direction for MLP query.
+            // Resolve primary key light direction (and optional secondary/rim light) for MLP queries.
             if (primarySceneLightIdx != 0xffffffffu) {
                 float3 pkDir, pkIllum;
                 bool pkOk;
@@ -4068,8 +4158,29 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 if (pkOk) {
                     neuralKeyDir = pkDir;
                 }
-            } else if (kStrandSpecHasFixedLights && p.light.w > 0.0) {
-                neuralKeyDir = keyDir;
+                if (secondarySceneLightIdx != 0xffffffffu) {
+                    float3 skDir, skIllum;
+                    bool skOk;
+                    if (secondarySceneLightIdx < kStrandGsMaxLights) {
+                        float skSlot, skSw;
+                        skOk = sampleStrandSharedLight(secondarySceneLightIdx, posWS, skDir, skIllum, skSlot, skSw);
+                    } else {
+                        StrandPreparedLight skPl = prepareStrandSceneLight(p.sceneLights.load(secondarySceneLightIdx), sceneLightScale);
+                        skOk = sampleStrandPreparedLight(skPl, posWS, skDir, skIllum);
+                    }
+                    if (skOk && any(skIllum > float3(1e-4))) {
+                        neuralRimDir = skDir;
+                        hasSecondaryNeuralLight = true;
+                    }
+                }
+            } else if (kStrandSpecHasFixedLights) {
+                if (p.light.w > 0.0) {
+                    neuralKeyDir = keyDir;
+                }
+                if (p.rimLight.w > 0.0) {
+                    neuralRimDir = rimDir;
+                    hasSecondaryNeuralLight = true;
+                }
             }
 
             if (wantNeural) {
@@ -4084,10 +4195,29 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     needNeuralEval = !hasCachedNeural ||
                         ((transmission >= 0.18) && (depthChanged || tangentChanged || matChanged));
                 }
+                if (needNeuralEval && neuralSchemaVersion >= 3u && neuralHasVolumeMask &&
+                    p.hasOpticalContext != 0u && f.optBoundsInvExtentFlag.w > 0.5) {
+                    float tauBackSky, tauBackHead, tauBackNear, headAlphaBack, tHeadBack;
+                    Metallic.Hair.traceHairVolumeOpticalDepth(
+                        posWS, -wo,
+                        f.optBoundsMinCharD.xyz, f.optBoundsInvExtentFlag.xyz, f.optBoundsMinCharD.w,
+                        max(p.neuralParams.z, 0.05),
+                        resolveUniform(p.opticalVolumeMask), resolveUniform(p.opticalContextSampler),
+                        tauBackSky, tauBackHead, tauBackNear, headAlphaBack, tHeadBack);
+                    float charD = max(f.optBoundsMinCharD.w, 0.1);
+                    float headDistW = 1.0 - smoothstep(0.07 * charD, 0.17 * charD, tHeadBack);
+                    float tSky = exp2(-min(tauBackSky, 12.0) * Metallic.Hair.kHairNeuralLog2E);
+                    float tHead = exp2(-min(tauBackHead, 12.0) * Metallic.Hair.kHairNeuralLog2E);
+                    neuralSignedBackTrans = lerp(tSky, -tHead * headDistW, headAlphaBack);
+                    neuralBackBodyBlock = headAlphaBack;
+                }
+                needRimNeuralEval = needNeuralEval && neuralEnableRimMs && hasSecondaryNeuralLight;
             }
         }
 
-        // STRICTLY WARP-UNIFORM MLP INVOCATION (mandatory for VK_NV_cooperative_vector).
+        // STRICTLY WARP-UNIFORM MLP INVOCATION #1 (mandatory for VK_NV_cooperative_vector): Key + Env MS.
+        float3 cachedEvalTransRgb = float3(0.0);
+        bool cachedEvalOffManifold = false;
         if (WaveActiveAnyTrue(needNeuralEval)) {
             float features[16];
             float3 transRgb = float3(0.0);
@@ -4095,11 +4225,6 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             bool isFullGamutWeights = (p.neuralFlags & 4u) != 0u;
             if (needNeuralEval) {
                 transRgb = exp2(-2.0 * max(sigmaA, float3(0.0)) * 1.44269504);
-                // RTXCRFarField fur/plush fibers (baseColor.w > 1.5) blend (1 - w_d) Chiang dielectric
-                // scattering with w_d Kajiya-Kay diffuse reflection (hemispherical albedo = diffuseTint).
-                // Match the exact single-bounce albedo F_cyl + (1 - F_cyl) * T_eff =
-                // (1 - w_d) * (F_cyl + (1 - F_cyl) * T0) + w_d * diffuseTint so multi-bounce fur
-                // scattering reflects diffuse-lobe absorption (identity on RTXCRChiang human hair).
                 bool isAuthoredFarField = fiberParams.baseColor.w > 1.5;
                 float ffDiffuseWeight = isAuthoredFarField ? saturate(fiberParams.melanin.z) : 0.0;
                 if (ffDiffuseWeight > 1e-4) {
@@ -4109,15 +4234,18 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     transRgb = saturate((1.0 - ffDiffuseWeight) * transRgb + ffDiffuseWeight * diffEquivTrans);
                 }
                 isOffManifold = !isFullGamutWeights && !Metallic.Hair.isHairTransOnMelaninManifold(transRgb);
+                cachedEvalTransRgb = transRgb;
+                cachedEvalOffManifold = isOffManifold;
                 float3 queryTrans0 = isOffManifold
                     ? Metallic.Hair.projectScalarTransToEumelanin(transRgb.x)
                     : transRgb;
-                Metallic.Hair.buildHairNeuralFeatures(
+                Metallic.Hair.buildHairNeuralFeaturesV4(
                     tangentWS, wo, neuralKeyDir,
-                    neuralTauLight, neuralTauNear,
+                    neuralSignedBackTrans, neuralSignedLightKey,
+                    neuralTauKeyFeat, neuralTauNearFeat,
                     neuralTauUp, neuralTauDown, neuralTauAvg,
                     queryTrans0, dualPre.betaM, dualPre.betaN,
-                    features);
+                    neuralSchemaVersion, features);
             } else {
                 [unroll] for (uint fi = 0u; fi < 16u; ++fi) {
                     features[fi] = 0.0;
@@ -4194,7 +4322,115 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 cachedNeuralDepth = r.depth;
                 cachedNeuralTangent = tangentWS;
                 cachedNeuralMatId = s.identity.z;
+                cachedSignedBackTrans = neuralSignedBackTrans;
+                cachedBackBodyBlock = neuralBackBodyBlock;
                 hasCachedNeural = true;
+            }
+        }
+
+        // STRICTLY WARP-UNIFORM MLP INVOCATION #2 (§7.4): Optional Secondary/Rim Neural MS Pass.
+        if (WaveActiveAnyTrue(needRimNeuralEval)) {
+            float rimFeat[16];
+            if (needRimNeuralEval) {
+                float tauRimFeat = neuralTauAvg;
+                float tauRimNearFeat = 0.0;
+                float signedLightRim = 0.0;
+                if (neuralUseLssShadow && neuralHasLssAuxRim) {
+                    float4 lssRimEnc = resolveUniform(p.lssAuxTex).Load(int4(tid.xy, 0, 0));
+                    float dummyVis = 1.0, dummyDbg = 0.0;
+                    Metallic.Hair.decodeHairLssTupleLinF5(
+                        lssRimEnc, neuralIsV4,
+                        dummyVis, tauRimFeat, tauRimNearFeat, signedLightRim, dummyDbg);
+                } else if (neuralHasVolumeMask && p.hasOpticalContext != 0u && f.optBoundsInvExtentFlag.w > 0.5) {
+                    float tauRimSky, tauRimHead, tauRimNearRaw, headAlphaRim, tHeadRim;
+                    Metallic.Hair.traceHairVolumeOpticalDepth(
+                        posWS, neuralRimDir,
+                        f.optBoundsMinCharD.xyz, f.optBoundsInvExtentFlag.xyz, f.optBoundsMinCharD.w,
+                        max(p.neuralParams.z, 0.05),
+                        resolveUniform(p.opticalVolumeMask), resolveUniform(p.opticalContextSampler),
+                        tauRimSky, tauRimHead, tauRimNearRaw, headAlphaRim, tHeadRim);
+                    float charD = max(f.optBoundsMinCharD.w, 0.1);
+                    float tauRimBase = lerp(tauRimSky, tauRimHead, headAlphaRim);
+                    float tauRimTot = min(tauRimBase + 12.0 * headAlphaRim, 24.0);
+                    if (neuralIsV4) {
+                        float log1pOpen = log(1.0 + tauRimBase);
+                        float log1pHead = log(1.0 + tauRimBase + 12.0);
+                        tauRimFeat = clamp(exp(lerp(log1pOpen, log1pHead, headAlphaRim)) - 1.0, 0.0, 24.0);
+                        tauRimNearFeat = min(tauRimNearRaw, 12.0);
+                        float tSky = exp2(-min(tauRimSky, 12.0) * Metallic.Hair.kHairNeuralLog2E);
+                        float tHead = exp2(-min(tauRimHead, 12.0) * Metallic.Hair.kHairNeuralLog2E);
+                        signedLightRim = lerp(tSky, -(0.5 + 0.5 * tHead), headAlphaRim);
+                    } else {
+                        tauRimFeat = tauRimTot;
+                        float nearHeadW = headAlphaRim * saturate((0.08 * charD - tHeadRim) / max(0.02 * charD, 1e-4));
+                        tauRimNearFeat = min(tauRimNearRaw + 12.0 * nearHeadW, 12.0);
+                    }
+                } else {
+                    float tExp = exp2(-min(neuralTauAvg, 12.0) * Metallic.Hair.kHairNeuralLog2E);
+                    signedLightRim = tExp;
+                }
+                float3 queryTransRim = cachedEvalOffManifold
+                    ? Metallic.Hair.projectScalarTransToEumelanin(cachedEvalTransRgb.x)
+                    : cachedEvalTransRgb;
+                Metallic.Hair.buildHairNeuralFeaturesV4(
+                    tangentWS, wo, neuralRimDir,
+                    neuralSignedBackTrans, signedLightRim,
+                    tauRimFeat, tauRimNearFeat,
+                    neuralTauUp, neuralTauDown, neuralTauAvg,
+                    queryTransRim, dualPre.betaM, dualPre.betaN,
+                    neuralSchemaVersion, rimFeat);
+            } else {
+                [unroll] for (uint fi = 0u; fi < 16u; ++fi) {
+                    rimFeat[fi] = 0.0;
+                }
+            }
+
+            float rimLogits0[8];
+            Metallic.Hair.evaluateHairNeuralMlpRaw(
+                rimFeat,
+                resolveUniform(p.neuralWeightBuffer),
+                p.neuralWeightOffsets0,
+                p.neuralWeightOffsets1,
+                p.neuralBiasOffsets0,
+                p.neuralBiasOffsets1,
+                rimLogits0);
+
+            float rimPhiR = 0.0, dummyPsi = 0.0, dummyRu = 0.5, dummyRe = 0.5;
+            if (needRimNeuralEval) {
+                if (cachedEvalOffManifold) {
+                    Metallic.Hair.decodeHairNeuralChannel0(
+                        rimLogits0, p.neuralDecodeParams, rimPhiR, dummyPsi, dummyRu, dummyRe);
+                } else {
+                    cachedNeuralRimPhiMs = Metallic.Hair.decodeHairNeuralOutput(rimLogits0, p.neuralDecodeParams).phiMs;
+                }
+            }
+            bool needRimOff = needRimNeuralEval && cachedEvalOffManifold;
+            if (WaveActiveAnyTrue(needRimOff)) {
+                float3 qG = needRimOff ? Metallic.Hair.projectScalarTransToEumelanin(cachedEvalTransRgb.y) : float3(0.0);
+                rimFeat[11] = qG.x; rimFeat[12] = qG.y; rimFeat[13] = qG.z;
+                float rimLogits1[8];
+                Metallic.Hair.evaluateHairNeuralMlpRaw(
+                    rimFeat, resolveUniform(p.neuralWeightBuffer),
+                    p.neuralWeightOffsets0, p.neuralWeightOffsets1,
+                    p.neuralBiasOffsets0, p.neuralBiasOffsets1, rimLogits1);
+                float3 qB = needRimOff ? Metallic.Hair.projectScalarTransToEumelanin(cachedEvalTransRgb.z) : float3(0.0);
+                rimFeat[11] = qB.x; rimFeat[12] = qB.y; rimFeat[13] = qB.z;
+                float rimLogits2[8];
+                Metallic.Hair.evaluateHairNeuralMlpRaw(
+                    rimFeat, resolveUniform(p.neuralWeightBuffer),
+                    p.neuralWeightOffsets0, p.neuralWeightOffsets1,
+                    p.neuralBiasOffsets0, p.neuralBiasOffsets1, rimLogits2);
+                if (needRimOff) {
+                    float rimPhiG = 0.0, rimPhiB = 0.0;
+                    Metallic.Hair.decodeHairNeuralChannel0(
+                        rimLogits1, p.neuralDecodeParams, rimPhiG, dummyPsi, dummyRu, dummyRe);
+                    Metallic.Hair.decodeHairNeuralChannel0(
+                        rimLogits2, p.neuralDecodeParams, rimPhiB, dummyPsi, dummyRu, dummyRe);
+                    cachedNeuralRimPhiMs = float3(rimPhiR, rimPhiG, rimPhiB);
+                }
+            }
+            if (needRimNeuralEval) {
+                hasCachedRimNeural = true;
             }
         }
 
@@ -4285,18 +4521,20 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             }
             if (p.rimLight.w > 0.0) {
                 float3 rimIllum = float3(p.rimLight.w);
-                float rimDirect = lerp(1.0, directShadow, 0.35);
+                float rimDirect = (lssVisFillSs >= 0.0) ? lssVisFillSs : lerp(1.0, directShadow, 0.35);
                 float rSinThetaI, rCosPhi, rCosThetaD;
-                float3 rimContrib = evaluateHairDirectUnified(
+                float3 rimSs = evaluateHairDirectUnified(
                     rimDir, rimIllum * rimDirect, farFieldWeight,
                     nearValid, nfInteraction, nfFrame, nfPre, ffPre, dualPre, tangentWS, wo,
                     layerWeight * rimDirect > 0.0005,
                     kStrandSpecShallowTile || (layer == 0u) || (layerWeight * rimDirect > 0.045), rSinThetaI, rCosPhi, rCosThetaD);
-                rimContrib += evaluateHairDualScatteringAngles(
+                float3 rimDual = evaluateHairDualScatteringAngles(
                     dualPre, rSinThetaI, rCosPhi, rCosThetaD, rimIllum, tauScaled * 0.5, rimDirect,
                     lerp(float3(1.0), dualScatterTrans, 0.70), 1.0, 0.0, multiScatterStrength * 0.75);
-                radiance += rimContrib;
-                if (wantDualForDiff) { dualRadiance += rimContrib; }
+                bool useFixedRimNeural = useFixedKeyNeural && neuralEnableRimMs && hasCachedRimNeural;
+                float3 rimMs = useFixedRimNeural ? (rimIllum * cachedNeuralRimPhiMs * neuralMsScale) : rimDual;
+                radiance += rimSs + rimMs;
+                if (wantDualForDiff) { dualRadiance += rimSs + rimDual; }
             }
         }
         if (kStrandSpecHasSceneLights && activeSceneLights > 0u) {
@@ -4382,12 +4620,17 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     float effectiveHeadShadow = (wantNeural && neuralEnclosedArch > 1e-4)
                         ? lerp(opaqueHeadShadowStrength, 1.0, neuralEnclosedArch)
                         : opaqueHeadShadowStrength;
-                    float slDirectVis = slDirect * lerp(1.0, slHeadVis, effectiveHeadShadow);
+                    float slDirectVis = (neuralUseLssShadow && li == primarySceneLightIdx)
+                        ? keyDirectVis
+                        : ((neuralUseLssShadow && li == secondarySceneLightIdx && lssVisFillSs >= 0.0)
+                            ? lssVisFillSs
+                            : (slDirect * lerp(1.0, slHeadVis, effectiveHeadShadow)));
                     float slPeakIllum = max(slScaledIllum.r, max(slScaledIllum.g, slScaledIllum.b));
                     float slDirectEnergy = layerWeight * slDirectVis * slPeakIllum;
                     float slSinThetaI, slCosPhi, slCosThetaD;
                     bool isPrimaryNeuralLight = wantNeural && (li == primarySceneLightIdx);
                     bool isSecondaryNeuralLight = wantNeural && (li != primarySceneLightIdx);
+                    bool isDedicatedRimNeural = isSecondaryNeuralLight && (li == secondarySceneLightIdx) && neuralEnableRimMs && hasCachedRimNeural;
                     bool evalDirect = slDirectEnergy > directEnergyThresh;
                     bool evalDual = ((!wantNeural || wantDualForDiff) && (multiScatterStrength > 1e-4) && ((layerWeight * slPeakIllum) > dualEnergyThresh));
                     if (evalDirect || evalDual || wantNeural) {
@@ -4407,6 +4650,8 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                             : 1.0;
                         if (isPrimaryNeuralLight) {
                             slMs = slScaledIllum * cachedNeuralOut.phiMs * (slExtOpaqueVis * neuralMsScale);
+                        } else if (isDedicatedRimNeural) {
+                            slMs = slScaledIllum * cachedNeuralRimPhiMs * (slExtOpaqueVis * neuralMsScale);
                         } else if (isSecondaryNeuralLight) {
                             // Energy-conserving hemi-normalized 2nd-order Beer-Lambert multiple-scattering
                             // transfer for secondary lights (zero extra MLP evals):
@@ -4437,11 +4682,11 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         }
 
         if (wantNeural) {
-            float3 eUpper, eLower, eSpec;
+            float3 eUpper, eLower, eSpec, eBack;
             evaluateStrandNeuralEnvironmentTriplet(
                 p, f, tid.xy, rcPixelCache, posWS, tangentWS, normalWS, wo,
-                cuticleAngleDeg, dualPre, envRotSC, frontLayerDetail, layer == 0u,
-                eUpper, eLower, eSpec);
+                cuticleAngleDeg, dualPre, envRotSC, frontLayerDetail, layer == 0u, neuralIsV4,
+                eUpper, eLower, eSpec, eBack);
             bool useIblOnlyMacroOcc =
                 (!kStrandSpecHasLumenGi || p.hasLumenGi == 0u || p.lumenGiParams.y <= 0.0) &&
                 (!kStrandSpecHasLumenRc || p.hasLumenRc == 0u || p.lumenGiParams.y <= 0.0) &&
@@ -4452,6 +4697,7 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 eUpper *= lerp(0.06, 1.0, neuralMacroSkyVis);
                 eLower *= lerp(0.10, 1.0, neuralMacroSkyVis * neuralMacroSkyVis);
                 eSpec *= lerp(0.08, 1.0, neuralMacroSkyVis);
+                eBack *= lerp(0.08, 1.0, neuralMacroSkyVis);
             }
             // When the 3D optical context LUT + anatomical head colliders are active, psiEnv already
             // encodes macroscopic scalp/volume occlusion; retain only subtle sub-voxel hairline
@@ -4459,9 +4705,16 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             float neuralMicroOcc = (p.hasOpticalContext != 0u)
                 ? (lerp(1.0, scalpContactFactor, 0.25) * lerp(1.0, rootTipAo, 0.15))
                 : (scalpContactFactor * lerp(1.0, rootTipAo, 0.35));
-            radiance += Metallic.Hair.assembleHairNeuralEnvironment(
-                cachedNeuralOut, eUpper, eLower, eSpec,
-                p.envParams.z, p.envScatterParams.x, neuralMicroOcc) * neuralEnvScale;
+            if (neuralIsV4) {
+                radiance += Metallic.Hair.assembleHairNeuralEnvironmentV4(
+                    cachedNeuralOut, eUpper, eLower, eSpec, eBack,
+                    cachedSignedBackTrans, cachedBackBodyBlock,
+                    p.envParams.z, p.envScatterParams.x, neuralMicroOcc) * neuralEnvScale;
+            } else {
+                radiance += Metallic.Hair.assembleHairNeuralEnvironment(
+                    cachedNeuralOut, eUpper, eLower, eSpec,
+                    p.envParams.z, p.envScatterParams.x, neuralMicroOcc) * neuralEnvScale;
+            }
         }
         if (!wantNeural || wantDualForDiff) {
             bool fullIblDetail = kStrandSpecShallowTile || (layer == 0u);
@@ -4520,13 +4773,15 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             if (wantDualForDiff) { dualRadiance += legacyEnv; }
         }
 
-        if (p.neuralDebugView >= 1u && p.neuralDebugView <= 5u) {
+        if ((p.neuralDebugView >= 1u && p.neuralDebugView <= 5u) || p.neuralDebugView == 7u || p.neuralDebugView == 8u) {
             float3 dbgCol = float3(0.0);
             if (p.neuralDebugView == 1u) { dbgCol = Metallic.Hair.hairNeuralDebugRamp(neuralTauLight * (1.0 / 12.0)); }
             else if (p.neuralDebugView == 2u) { dbgCol = Metallic.Hair.hairNeuralDebugRamp(neuralTauNear * (1.0 / 6.0)); }
             else if (p.neuralDebugView == 3u) { dbgCol = Metallic.Hair.hairNeuralDebugRamp(neuralTauAvg * (1.0 / 12.0)); }
             else if (p.neuralDebugView == 4u) { dbgCol = cachedNeuralOut.phiMs; }
             else if (p.neuralDebugView == 5u) { dbgCol = cachedNeuralOut.psiEnv; }
+            else if (p.neuralDebugView == 7u) { dbgCol = Metallic.Hair.hairNeuralDebugRamp(cachedSignedBackTrans * 0.5 + 0.5); }
+            else if (p.neuralDebugView == 8u) { dbgCol = float3(keyDirectVis, neuralTauLight * (1.0 / 12.0), neuralSignedLightKey < -0.25 ? 1.0 : 0.0); }
             debugAccum += layerWeight * dbgCol;
         }
 
@@ -4560,12 +4815,15 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     if (!inBounds) { return; }
 
-    if (p.neuralDebugView >= 1u && p.neuralDebugView <= 5u && counts.x > 0u) {
+    if (((p.neuralDebugView >= 1u && p.neuralDebugView <= 5u) || p.neuralDebugView == 7u || p.neuralDebugView == 8u) && counts.x > 0u) {
         result = debugAccum;
     } else if (p.neuralDebugView == 6u && counts.x > 0u) {
         result = Metallic.Hair.hairNeuralDiffHeatmap(result, dualCompareAccum, p.neuralParams.w);
     }
 #else
+    bool dualUseLssShadow = ((p.neuralFlags & 512u) != 0u) && (p.shadows != 0u);
+    bool dualHasLssAuxRim = ((p.neuralFlags & 1024u) != 0u);
+    float dualFrontHairDepth = f.camera.forwardFar.w;
     uint layerLimit = kStrandSpecShallowTile ? min(counts.x, 2u) : counts.x;
     for (uint layer = 0u; layer < layerLimit; ++layer) {
         if (transmission < 0.015) { break; }
@@ -4575,6 +4833,7 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             break;
         }
         StrandVisibilityRecord r = p.records.load(layer * pixelTotal + pixelIdx);
+        if (layer == 0u) { dualFrontHairDepth = r.depth; }
         StrandSegmentHot s = p.segmentsHot.load(r.segment);
         float3 segNormal = ((s.identity.w & kStrandOctNormalValidBit) != 0u)
             ? unpackStrandOctNormal(s.identity.w)
@@ -4655,8 +4914,21 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
         float directShadow = 1.0;
         float opticalDepthHair = 0.0;
+        float lssDualHeadVis = 1.0;
+        float lssDualRimVis = -1.0;
         if (p.shadows != 0u) {
-            if (useDom) {
+            if (dualUseLssShadow) {
+                uint lssLayer = (layer == 0u) ? 0u : ((abs(r.depth - dualFrontHairDepth) > 0.006) ? 1u : 0u);
+                float4 lssEnc = resolveUniform(p.lssKeyTex).Load(int4(tid.xy, int(lssLayer), 0));
+                float uy = saturate(lssEnc.y);
+                float tauHair = min((4.0 * uy) / max((7.0 / 6.0) - uy, 1e-4), 24.0);
+                directShadow = saturate(lssEnc.x);
+                opticalDepthHair = tauHair;
+                lssDualHeadVis = saturate(1.0 - lssEnc.w);
+                if (dualHasLssAuxRim) {
+                    lssDualRimVis = saturate(resolveUniform(p.lssAuxTex).Load(int4(tid.xy, 0, 0)).x);
+                }
+            } else if (useDom) {
                 if (!needDom0) {
                     opticalDepthHair = cachedDomOptDepth.x;
                 } else {
@@ -4703,7 +4975,9 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float3 dualScatterTrans = exp(dualPre.logForwardAlbedo * sqrtTau);
 
         float opaqueHeadVis = 1.0;
-        if (p.shadows != 0u && p.hasOpaqueDom != 0u && f.hasDom != 0u && opaqueHeadShadowStrength > 0.0) {
+        if (dualUseLssShadow) {
+            opaqueHeadVis = lssDualHeadVis;
+        } else if (p.shadows != 0u && p.hasOpaqueDom != 0u && f.hasDom != 0u && opaqueHeadShadowStrength > 0.0) {
             if (!needHead0) {
                 opaqueHeadVis = float(cachedHeadVisPacked & 0xffu) * (1.0 / 255.0);
             } else {
@@ -4715,7 +4989,7 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             }
         }
         float keyHeadVisDirect = lerp(1.0, opaqueHeadVis, opaqueHeadShadowStrength);
-        float keyDirectVis = directShadow * keyHeadVisDirect;
+        float keyDirectVis = dualUseLssShadow ? directShadow : (directShadow * keyHeadVisDirect);
 
         float rootOcclusion = lerp(1.0 - rootAO, 1.0, smoothstep(0.0, 0.35, u));
         if (hasOpaqueGeometry && scalpContactAOStrength > 0.0) {
@@ -4798,7 +5072,7 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             if (p.rimLight.w > 0.0) {
                 float3 rimDir = safeNormalize(p.rimLight.xyz, float3(-0.6, 0.5, -0.8));
                 float3 rimIllum = float3(p.rimLight.w);
-                float rimDirect = lerp(1.0, directShadow, 0.35);
+                float rimDirect = (lssDualRimVis >= 0.0) ? lssDualRimVis : lerp(1.0, directShadow, 0.35);
                 float rSinThetaI, rCosPhi, rCosThetaD;
                 radiance += evaluateHairDirectUnified(
                     rimDir, rimIllum * rimDirect, farFieldWeight,
@@ -5012,12 +5286,25 @@ void strandLightingMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         if (p.hasOpaqueColor != 0u) {
             preBackground = resolveUniform(p.opaqueColor).Load(int3(tid.xy, 0)).rgb;
             float hairOnOpaqueShadowStrength = saturate(p.contactShadowParams.y);
-            if (hasOpaqueGeometry && p.shadows != 0u && p.hasDomInputs != 0u && f.hasDom != 0u && hairOnOpaqueShadowStrength > 0.0) {
-                float3 opaquePosWS = reconstructOpaqueWorldPosition(f.camera, tid.xy, uint2(f.width, f.height), opaqueViewZ);
-                float hairTrans = sampleHairOnOpaqueMultiDomTransShared(
-                    p, f, tid.xy, opaqueViewZ, opaquePosWS, max(p.groomShading.w, 0.01));
-                float3 shadowColor = lerp(gsHairShadowFloor, float3(1.0), hairTrans);
-                preBackground *= lerp(float3(1.0), shadowColor, hairOnOpaqueShadowStrength);
+            if (hasOpaqueGeometry && p.shadows != 0u && hairOnOpaqueShadowStrength > 0.0) {
+                float hairTrans = 1.0;
+                bool hasHairShadow = false;
+#if METALLIC_HAIR_NEURAL_ENABLED
+                if (neuralUseLssShadow) {
+                    hairTrans = saturate(resolveUniform(p.lssKeyTex).Load(int4(tid.xy, 2, 0)).x);
+                    hasHairShadow = true;
+                }
+#endif
+                if (!hasHairShadow && p.hasDomInputs != 0u && f.hasDom != 0u) {
+                    float3 opaquePosWS = reconstructOpaqueWorldPosition(f.camera, tid.xy, uint2(f.width, f.height), opaqueViewZ);
+                    hairTrans = sampleHairOnOpaqueMultiDomTransShared(
+                        p, f, tid.xy, opaqueViewZ, opaquePosWS, max(p.groomShading.w, 0.01));
+                    hasHairShadow = true;
+                }
+                if (hasHairShadow) {
+                    float3 shadowColor = lerp(gsHairShadowFloor, float3(1.0), hairTrans);
+                    preBackground *= lerp(float3(1.0), shadowColor, hairOnOpaqueShadowStrength);
+                }
             }
             physBackground = preBackground * invPreExposure;
         } else if (p.envBackground != 0u && p.hasEnvRadiance != 0u) {

@@ -947,4 +947,68 @@ inline ShaderRequest makeStrandLightingShaderRequest(const StrandLightingShaderO
     return request;
 }
 
+inline ShaderRequest makeStrandLssShadowTraceShaderRequest()
+{
+    ShaderRequest request;
+    request.module = "Features/Strands/StrandLssShadowTrace";
+    request.entry = "strandLssShadowTraceMain";
+    request.capabilities.emplace_back("spvRayQueryKHR");
+    return request;
+}
+
+inline ShaderRequest makeStrandLssTemporalShaderRequest()
+{
+    return {
+        .module = "Features/Strands/StrandLssTemporal",
+        .entry = "strandLssTemporalMain",
+    };
+}
+
+inline ShaderRequest makeStrandLssSpatialShaderRequest()
+{
+    return {
+        .module = "Features/Strands/StrandLssSpatial",
+        .entry = "strandLssSpatialMain",
+    };
+}
+
+inline ShaderRequest makeStrandNeuralPtTrainSampleShaderRequest()
+{
+    ShaderRequest request;
+    request.module = "Features/Strands/StrandNeuralPtTrainSample";
+    request.entry = "strandNeuralPtTrainSampleMain";
+    request.capabilities.emplace_back("spvRayQueryKHR");
+    return request;
+}
+
+struct StrandNeuralTrainShaderOptions {
+    uint32_t hiddenDim = 64u;   // 16 | 32 | 64
+    uint32_t hiddenLayers = 4u; // 2 | 4
+};
+
+inline ShaderRequest makeStrandNeuralTrainShaderRequest(const StrandNeuralTrainShaderOptions& options)
+{
+    if ((options.hiddenDim != 16u && options.hiddenDim != 32u && options.hiddenDim != 64u) ||
+        (options.hiddenLayers != 2u && options.hiddenLayers != 4u)) {
+        throw std::invalid_argument("StrandNeuralTrain requires hiddenDim in {16,32,64} and hiddenLayers in {2,4}");
+    }
+    ShaderRequest request;
+    request.module = "Features/Strands/StrandNeuralTrain";
+    request.entry = "strandNeuralTrainMain";
+    request.defines.emplace_back("METALLIC_HAIR_NEURAL_HIDDEN_DIM", std::to_string(options.hiddenDim));
+    request.defines.emplace_back("METALLIC_HAIR_NEURAL_HIDDEN_LAYERS", std::to_string(options.hiddenLayers));
+    request.capabilities.emplace_back("spvGroupNonUniformVote");
+    request.capabilities.emplace_back("spvCooperativeVectorNV");
+    request.capabilities.emplace_back("spvCooperativeVectorTrainingNV");
+    return request;
+}
+
+inline ShaderRequest makeStrandNeuralAdamWShaderRequest()
+{
+    return {
+        .module = "Features/Strands/StrandNeuralAdamW",
+        .entry = "strandNeuralAdamWMain",
+    };
+}
+
 } // namespace metallic::render

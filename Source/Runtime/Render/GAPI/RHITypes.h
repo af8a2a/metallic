@@ -545,6 +545,7 @@ struct DeviceCapabilities {
     bool shaderImageGatherExtended = false;
     bool shaderClipDistance = false;
     bool cooperativeVector = false;
+    bool cooperativeVectorTraining = false;
     bool timestampQueries = false;
     double timestampPeriodNanoseconds = 0.0;
     uint64_t bufferCopyOffsetAlignment = 1;

@@ -83,13 +83,24 @@ MT_VK_FEATURE(vulkanMemoryModelDeviceScope, true, false,
     vulkan12Features.vulkanMemoryModelDeviceScope = selection.vulkanMemoryModelDeviceScope;, )
 
 #ifdef VK_NV_cooperative_vector
-MT_VK_SIMPLE(cooperativeVector, VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME,
-    VkPhysicalDeviceCooperativeVectorFeaturesNV, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_NV,
-    cooperativeVector, true, false,
-    probe.vulkan12Features.bufferDeviceAddress == VK_TRUE && result.vulkanMemoryModel, 16,
+MT_VK_EXTENSION(cooperativeVector, VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME, selection.cooperativeVector)
+MT_VK_NODE(VkPhysicalDeviceCooperativeVectorFeaturesNV, cooperativeVectorFeatures,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_NV,
+    extensions.cooperativeVector, selection.cooperativeVector)
+MT_VK_FEATURE(cooperativeVector, true, false,
+    request.cooperativeVector && extensions.cooperativeVector &&
+        probe.cooperativeVectorFeatures.cooperativeVector == VK_TRUE &&
+        probe.vulkan12Features.bufferDeviceAddress == VK_TRUE && result.vulkanMemoryModel, 16,
+    cooperativeVectorFeatures.cooperativeVector = selection.cooperativeVector;,
     caps.cooperativeVector = cooperativeVector;)
+MT_VK_FEATURE(cooperativeVectorTraining, true, false,
+    result.cooperativeVector &&
+        probe.cooperativeVectorFeatures.cooperativeVectorTraining == VK_TRUE, 0,
+    cooperativeVectorFeatures.cooperativeVectorTraining = selection.cooperativeVectorTraining;,
+    caps.cooperativeVectorTraining = cooperativeVectorTraining;)
 #else
 MT_VK_FEATURE(cooperativeVector, true, false, false, 16, , caps.cooperativeVector = cooperativeVector;)
+MT_VK_FEATURE(cooperativeVectorTraining, true, false, false, 0, , caps.cooperativeVectorTraining = cooperativeVectorTraining;)
 #endif
 
 MT_VK_FEATURE(bindlessDescriptorHeap, desc.enableBindlessDescriptorHeap, true,

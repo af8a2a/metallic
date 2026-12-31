@@ -47,7 +47,11 @@ bool validMaterialTag(const std::array<char, 32>& tag)
 
 bool validateHairMetadata(const HairNeuralMlpMetadata& meta, const std::filesystem::path& path, std::string& log)
 {
-    if (meta.featureSchemaVersion != kHairNeuralFeatureSchemaV2 ||
+    const bool validSchema =
+        meta.featureSchemaVersion == kHairNeuralFeatureSchemaV2 ||
+        meta.featureSchemaVersion == kHairNeuralFeatureSchemaV3 ||
+        meta.featureSchemaVersion == kHairNeuralFeatureSchemaV4;
+    if (!validSchema ||
         meta.outputMode != kHairNeuralOutputModeExp3 ||
         meta.activationType != 0u ||
         (meta.flags & ~kHairNeuralFlagFullGamut) != 0u) {
@@ -506,6 +510,89 @@ Result<HairNeuralMlpData> loadHairNeuralMlpFile(const std::filesystem::path& pat
     return data;
 }
 
+Result<> saveHairNeuralMlpFile(
+    const std::filesystem::path& path,
+    const HairNeuralMlpData& data,
+    std::string& log)
+{
+    const bool validHiddenDim = data.spec.hiddenDim >= kHairNeuralMlpMinHiddenDim &&
+        data.spec.hiddenDim <= kHairNeuralMlpMaxHiddenDim &&
+        (data.spec.hiddenDim % 16u) == 0u;
+    const bool validDepth = data.spec.hiddenLayerCount >= kHairNeuralMlpMinHiddenLayers &&
+        data.spec.hiddenLayerCount <= kHairNeuralMlpMaxHiddenLayers &&
+        data.spec.layerCount == data.spec.hiddenLayerCount + 1u &&
+        data.spec.layerCount <= kHairNeuralMlpMaxLayers &&
+        data.layers.size() == data.spec.layerCount;
+    if (data.spec.inputDim != kHairNeuralMlpInputDim ||
+        data.spec.outputDim != kHairNeuralMlpOutputDim ||
+        !validHiddenDim || !validDepth) {
+        log = "Hair neural MLP save rejected invalid spec for " + path.string();
+        return makeError(Error::InvalidArgument);
+    }
+    if (!hair_neural::validateHairMetadata(data.metadata, path, log)) {
+        return makeError(Error::InvalidArgument);
+    }
+    for (uint32_t i = 0; i < data.spec.layerCount; ++i) {
+        const auto [expectedOut, expectedIn] = hair_neural::expectedHairLayerDims(data.spec, i);
+        const auto& layer = data.layers[i];
+        if (layer.outDim != expectedOut || layer.inDim != expectedIn ||
+            layer.weights.size() != size_t(expectedOut) * size_t(expectedIn) ||
+            layer.biases.size() != size_t(expectedOut)) {
+            log = "Hair neural MLP save layer " + std::to_string(i) + " shape mismatch";
+            return makeError(Error::InvalidArgument);
+        }
+        const auto validTensor = [](const std::vector<float>& values) {
+            return std::ranges::all_of(values, [](float v) {
+                return std::isfinite(v) && std::abs(v) <= hair_neural::kMaxFiniteHalf;
+            });
+        };
+        if (!validTensor(layer.weights) || !validTensor(layer.biases)) {
+            log = "Hair neural MLP save layer " + std::to_string(i) + " contains non-finite/FP16-OOB values";
+            return makeError(Error::InvalidArgument);
+        }
+    }
+
+    std::error_code ec;
+    if (path.has_parent_path()) {
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    if (!file) {
+        log = "Failed to open hair neural MLP output file for writing: " + path.string();
+        return makeError(Error::Failure);
+    }
+
+    HairNeuralMlpFileHeader header{};
+    header.magic = kHairNeuralMlpMagic;
+    header.version = kHairNeuralMlpVersion;
+    header.inputDim = data.spec.inputDim;
+    header.hiddenDim = data.spec.hiddenDim;
+    header.hiddenLayerCount = data.spec.hiddenLayerCount;
+    header.outputDim = data.spec.outputDim;
+    header.layerCount = data.spec.layerCount;
+    header.metadataBytes = sizeof(HairNeuralMlpMetadata);
+    file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+    file.write(reinterpret_cast<const char*>(&data.metadata), sizeof(data.metadata));
+    for (uint32_t i = 0; i < data.spec.layerCount; ++i) {
+        const auto& layer = data.layers[i];
+        HairNeuralMlpLayerHeader lh{};
+        lh.outDim = layer.outDim;
+        lh.inDim = layer.inDim;
+        lh.weightCount = static_cast<uint32_t>(layer.weights.size());
+        lh.biasCount = static_cast<uint32_t>(layer.biases.size());
+        file.write(reinterpret_cast<const char*>(&lh), sizeof(lh));
+        file.write(reinterpret_cast<const char*>(layer.weights.data()),
+            static_cast<std::streamsize>(layer.weights.size() * sizeof(float)));
+        file.write(reinterpret_cast<const char*>(layer.biases.data()),
+            static_cast<std::streamsize>(layer.biases.size() * sizeof(float)));
+    }
+    if (!file.good()) {
+        log = "Failed writing hair neural MLP payload to " + path.string();
+        return makeError(Error::Failure);
+    }
+    return {};
+}
+
 Result<std::shared_ptr<const HairNeuralResources>> hairNeuralResourcesFromPath(
     Device& device, ResourceRegistry& registry, const std::filesystem::path& path, std::string& log)
 {
@@ -537,6 +624,7 @@ Result<std::shared_ptr<const HairNeuralResources>> hairNeuralResourcesFromPath(
     auto resources = std::make_shared<HairNeuralResources>();
     resources->spec = mlp->spec;
     resources->metadata = mlp->metadata;
+    resources->sourceData = *mlp;
     auto portableResult = hair_neural::buildHairPortableBackend(device, registry, *graphics, compute, *mlp,
         resources->portable, log);
     if (!portableResult) { return makeError(portableResult.error()); }
@@ -555,9 +643,9 @@ Result<std::shared_ptr<const HairNeuralResources>> hairNeuralResourcesFromPath(
     }
 #endif
 
-    spdlog::info("[HairNeural] Uploaded {}x{} MLP '{}' (tag={}, portable={} B, coopVec={} B)",
+    spdlog::info("[HairNeural] Uploaded {}x{} MLP '{}' (schema=v{}, tag={}, portable={} B, coopVec={} B)",
         resources->spec.hiddenLayerCount, resources->spec.hiddenDim,
-        path.filename().string(), resources->metadata.materialTag.data(),
+        path.filename().string(), resources->spec.featureSchemaVersion, resources->metadata.materialTag.data(),
         resources->portable.buffer->desc().size,
         resources->coopVec.valid() ? resources->coopVec.buffer->desc().size : uint64_t{0});
     cache->byCanonicalPath.emplace(cacheKey, resources);
@@ -568,6 +656,277 @@ Result<std::shared_ptr<const HairNeuralResources>> hairNeuralResources(
     Device& device, ResourceRegistry& registry, HairNeuralProfile profile, std::string& log)
 {
     return hairNeuralResourcesFromPath(device, registry, defaultHairNeuralMlpPath(profile), log);
+}
+
+#ifdef VK_NV_cooperative_vector
+namespace {
+
+VkComponentTypeKHR toVkHairCoopVecComponentType(HairCoopVecComponentType type)
+{
+    return type == HairCoopVecComponentType::Float32
+        ? VK_COMPONENT_TYPE_FLOAT32_KHR
+        : VK_COMPONENT_TYPE_FLOAT16_KHR;
+}
+
+VkCooperativeVectorMatrixLayoutNV toVkHairCoopVecLayout(HairCoopVecLayout layout)
+{
+    switch (layout) {
+    case HairCoopVecLayout::RowMajor:
+        return VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_ROW_MAJOR_NV;
+    case HairCoopVecLayout::InferencingOptimal:
+        return VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_INFERENCING_OPTIMAL_NV;
+    case HairCoopVecLayout::TrainingOptimal:
+        return VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_TRAINING_OPTIMAL_NV;
+    }
+    return VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_ROW_MAJOR_NV;
+}
+
+bool addressRangesOverlap(uint64_t aAddr, size_t aSize, uint64_t bAddr, size_t bSize)
+{
+    if (aSize == 0u || bSize == 0u) { return false; }
+    const uint64_t aEnd = aAddr + static_cast<uint64_t>(aSize);
+    const uint64_t bEnd = bAddr + static_cast<uint64_t>(bSize);
+    return (aAddr < bEnd) && (bAddr < aEnd);
+}
+
+} // namespace
+#endif
+
+Result<size_t> queryHairCoopVecMatrixSize(
+    Device& device,
+    uint32_t rows,
+    uint32_t cols,
+    HairCoopVecComponentType compType,
+    HairCoopVecLayout layout,
+    std::string& log)
+{
+#ifdef VK_NV_cooperative_vector
+    if (!device.capabilities().cooperativeVector) {
+        log = "queryHairCoopVecMatrixSize requires VK_NV_cooperative_vector";
+        return makeError(Error::Unsupported);
+    }
+    if (rows == 0u || cols == 0u) {
+        log = "queryHairCoopVecMatrixSize requires non-zero dimensions";
+        return makeError(Error::InvalidArgument);
+    }
+    const auto native = vulkan::nativeDevice(device);
+    if (native.device == VK_NULL_HANDLE || native.functions == nullptr ||
+        native.functions->vkConvertCooperativeVectorMatrixNV == nullptr) {
+        log = "vkConvertCooperativeVectorMatrixNV function pointer unavailable";
+        return makeError(Error::Unsupported);
+    }
+    const size_t elemBytes = compType == HairCoopVecComponentType::Float32 ? sizeof(float) : sizeof(uint16_t);
+    size_t dstSize = 0u;
+    VkConvertCooperativeVectorMatrixInfoNV info{};
+    info.sType = VK_STRUCTURE_TYPE_CONVERT_COOPERATIVE_VECTOR_MATRIX_INFO_NV;
+    info.srcSize = size_t(rows) * size_t(cols) * elemBytes;
+    info.srcData.hostAddress = nullptr;
+    info.pDstSize = &dstSize;
+    info.dstData.hostAddress = nullptr;
+    info.srcComponentType = toVkHairCoopVecComponentType(compType);
+    info.dstComponentType = toVkHairCoopVecComponentType(compType);
+    info.numRows = rows;
+    info.numColumns = cols;
+    info.srcLayout = VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_ROW_MAJOR_NV;
+    info.srcStride = cols * elemBytes;
+    info.dstLayout = toVkHairCoopVecLayout(layout);
+    info.dstStride = layout == HairCoopVecLayout::RowMajor ? (cols * elemBytes) : 0u;
+
+    const VkResult vr = native.functions->vkConvertCooperativeVectorMatrixNV(native.device, &info);
+    if (vr != VK_SUCCESS || dstSize == 0u) {
+        log = "vkConvertCooperativeVectorMatrixNV size query failed (VkResult=" +
+            std::to_string(static_cast<int>(vr)) + ")";
+        return makeError(Error::Failure);
+    }
+    return dstSize;
+#else
+    (void)device; (void)rows; (void)cols; (void)compType; (void)layout;
+    log = "Built without VK_NV_cooperative_vector headers";
+    return makeError(Error::Unsupported);
+#endif
+}
+
+Result<std::vector<uint8_t>> convertHairCoopVecMatrixHost(
+    Device& device,
+    uint32_t rows,
+    uint32_t cols,
+    const void* srcData,
+    size_t srcSize,
+    uint32_t srcStride,
+    HairCoopVecComponentType srcType,
+    HairCoopVecLayout srcLayout,
+    HairCoopVecComponentType dstType,
+    HairCoopVecLayout dstLayout,
+    std::string& log)
+{
+#ifdef VK_NV_cooperative_vector
+    if (!device.capabilities().cooperativeVector) {
+        log = "convertHairCoopVecMatrixHost requires VK_NV_cooperative_vector";
+        return makeError(Error::Unsupported);
+    }
+    if (srcData == nullptr || srcSize == 0u || rows == 0u || cols == 0u) {
+        log = "convertHairCoopVecMatrixHost received invalid source matrix";
+        return makeError(Error::InvalidArgument);
+    }
+    const auto native = vulkan::nativeDevice(device);
+    if (native.device == VK_NULL_HANDLE || native.functions == nullptr ||
+        native.functions->vkConvertCooperativeVectorMatrixNV == nullptr) {
+        log = "vkConvertCooperativeVectorMatrixNV function pointer unavailable";
+        return makeError(Error::Unsupported);
+    }
+    const size_t dstElemBytes = dstType == HairCoopVecComponentType::Float32 ? sizeof(float) : sizeof(uint16_t);
+    size_t dstSize = 0u;
+    VkConvertCooperativeVectorMatrixInfoNV info{};
+    info.sType = VK_STRUCTURE_TYPE_CONVERT_COOPERATIVE_VECTOR_MATRIX_INFO_NV;
+    info.srcSize = srcSize;
+    info.srcData.hostAddress = srcData;
+    info.pDstSize = &dstSize;
+    info.dstData.hostAddress = nullptr;
+    info.srcComponentType = toVkHairCoopVecComponentType(srcType);
+    info.dstComponentType = toVkHairCoopVecComponentType(dstType);
+    info.numRows = rows;
+    info.numColumns = cols;
+    info.srcLayout = toVkHairCoopVecLayout(srcLayout);
+    info.srcStride = srcStride;
+    info.dstLayout = toVkHairCoopVecLayout(dstLayout);
+    info.dstStride = dstLayout == HairCoopVecLayout::RowMajor ? (cols * dstElemBytes) : 0u;
+
+    VkResult vr = native.functions->vkConvertCooperativeVectorMatrixNV(native.device, &info);
+    if (vr != VK_SUCCESS || dstSize == 0u) {
+        log = "vkConvertCooperativeVectorMatrixNV host size query failed (VkResult=" +
+            std::to_string(static_cast<int>(vr)) + ")";
+        return makeError(Error::Failure);
+    }
+    std::vector<uint8_t> scratch(dstSize + 64u, 0u);
+    const uintptr_t rawAddr = reinterpret_cast<uintptr_t>(scratch.data());
+    auto* alignedDst = reinterpret_cast<uint8_t*>((rawAddr + 63u) & ~uintptr_t(63u));
+    info.dstData.hostAddress = alignedDst;
+    vr = native.functions->vkConvertCooperativeVectorMatrixNV(native.device, &info);
+    if (vr != VK_SUCCESS) {
+        log = "vkConvertCooperativeVectorMatrixNV host conversion failed (VkResult=" +
+            std::to_string(static_cast<int>(vr)) + ")";
+        return makeError(Error::Failure);
+    }
+    return std::vector<uint8_t>(alignedDst, alignedDst + dstSize);
+#else
+    (void)device; (void)rows; (void)cols; (void)srcData; (void)srcSize; (void)srcStride;
+    (void)srcType; (void)srcLayout; (void)dstType; (void)dstLayout;
+    log = "Built without VK_NV_cooperative_vector headers";
+    return makeError(Error::Unsupported);
+#endif
+}
+
+Result<> cmdConvertHairCoopVecMatrices(
+    CommandBuffer& commands,
+    std::span<const HairCoopVecMatrixConvertItem> items)
+{
+#ifdef VK_NV_cooperative_vector
+    if (items.empty()) { return {}; }
+    vulkan::ExternalCommandScope scope(commands);
+    if (!scope) { return makeError(Error::InvalidArgument); }
+    const auto& fn = scope.functions();
+    if (fn.vkCmdConvertCooperativeVectorMatrixNV == nullptr) {
+        return makeError(Error::Unsupported);
+    }
+
+    // Partition items into minimal non-overlapping BDA batches to satisfy VUID-vkCmdConvertCooperativeVectorMatrixNV-None-10088.
+    struct AddrRange {
+        uint64_t addr;
+        size_t size;
+    };
+    struct Batch {
+        std::vector<size_t> indices;
+        std::vector<AddrRange> ranges;
+    };
+    std::vector<Batch> batches;
+    batches.reserve(2u);
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto& it = items[i];
+        if (it.numRows == 0u || it.numCols == 0u || it.srcAddr == 0ull || it.dstAddr == 0ull) {
+            return makeError(Error::InvalidArgument);
+        }
+        Batch* chosen = nullptr;
+        for (auto& b : batches) {
+            bool conflict = false;
+            for (const auto& r : b.ranges) {
+                if (addressRangesOverlap(it.srcAddr, it.srcSize, r.addr, r.size) ||
+                    addressRangesOverlap(it.dstAddr, it.dstSize, r.addr, r.size)) {
+                    conflict = true;
+                    break;
+                }
+            }
+            if (!conflict) {
+                chosen = &b;
+                break;
+            }
+        }
+        if (chosen == nullptr) {
+            batches.emplace_back();
+            chosen = &batches.back();
+        }
+        chosen->indices.push_back(i);
+        chosen->ranges.push_back({it.srcAddr, it.srcSize});
+        chosen->ranges.push_back({it.dstAddr, it.dstSize});
+    }
+
+    std::vector<VkConvertCooperativeVectorMatrixInfoNV> vkInfos;
+    std::vector<size_t> dstSizes;
+    for (const auto& b : batches) {
+        const size_t n = b.indices.size();
+        vkInfos.resize(n);
+        dstSizes.resize(n);
+        for (size_t k = 0; k < n; ++k) {
+            const auto& it = items[b.indices[k]];
+            dstSizes[k] = it.dstSize;
+            auto& info = vkInfos[k];
+            info = {};
+            info.sType = VK_STRUCTURE_TYPE_CONVERT_COOPERATIVE_VECTOR_MATRIX_INFO_NV;
+            info.srcSize = it.srcSize;
+            info.srcData.deviceAddress = static_cast<VkDeviceAddress>(it.srcAddr);
+            info.pDstSize = &dstSizes[k];
+            info.dstData.deviceAddress = static_cast<VkDeviceAddress>(it.dstAddr);
+            info.srcComponentType = toVkHairCoopVecComponentType(it.srcType);
+            info.dstComponentType = toVkHairCoopVecComponentType(it.dstType);
+            info.numRows = it.numRows;
+            info.numColumns = it.numCols;
+            info.srcLayout = toVkHairCoopVecLayout(it.srcLayout);
+            info.srcStride = it.srcStride;
+            info.dstLayout = toVkHairCoopVecLayout(it.dstLayout);
+            info.dstStride = it.dstStride;
+        }
+        fn.vkCmdConvertCooperativeVectorMatrixNV(
+            scope.commandBuffer(), static_cast<uint32_t>(n), vkInfos.data());
+    }
+    return {};
+#else
+    (void)commands; (void)items;
+    return makeError(Error::Unsupported);
+#endif
+}
+
+Result<> cmdHairCoopVecConvertBarrier(CommandBuffer& commands, bool computeWriteToConvertRead)
+{
+    MemoryBarrierDesc barrier{};
+    if (computeWriteToConvertRead) {
+        barrier.before = {
+            PipelineStageBits::ComputeShader | PipelineStageBits::CooperativeVectorConversion,
+            AccessBits::ShaderWrite | AccessBits::ShaderRead | AccessBits::MemoryWrite,
+        };
+        barrier.after = {
+            PipelineStageBits::CooperativeVectorConversion,
+            AccessBits::MemoryRead | AccessBits::MemoryWrite,
+        };
+    } else {
+        barrier.before = {
+            PipelineStageBits::CooperativeVectorConversion,
+            AccessBits::MemoryWrite | AccessBits::MemoryRead,
+        };
+        barrier.after = {
+            PipelineStageBits::ComputeShader,
+            AccessBits::ShaderRead | AccessBits::ShaderWrite,
+        };
+    }
+    return commands.synchronize(BarrierDesc{.memory = {&barrier, 1}});
 }
 
 } // namespace metallic::render

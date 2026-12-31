@@ -1728,6 +1728,75 @@ public:
     std::string previewOutput() const override { return "FinalBlit.color"; }
 };
 
+class GroomRealtimeStrandNeuralLssSample final : public RenderSample
+{
+public:
+    std::string_view id() const override { return "groom-realtime-strands-neural-lss"; }
+    std::string_view name() const override
+    {
+        return "Strands / Neural Hair MS v4.2 + LSS Soft Shadows + Online CoopVec Train";
+    }
+    std::string_view category() const override { return "Material LookDev"; }
+    std::string_view description() const override
+    {
+        return "Full Schema v4.2 Neural Hair Multiple Scattering showcase pairing 48^3 optical volume mask "
+            "(signed back-ray transmittance + non-vanishing skull umbra), Blackwell hardware LSS soft-sun "
+            "RayQuery shadows with spatio-temporal edge-stopping filter, optional warp-uniform Rim Neural MS, "
+            "and opt-in full-GPU VK_NV_cooperative_vector online fine-tuning.";
+    }
+    std::string scenePath() const override { return "Asset/LookDev/GroomShowcase/GroomLookDev.metallic_scene.json"; }
+    std::string graphPath() const override { return "Pipelines/Samples/groom_realtime_strands.metallic_graph.json"; }
+    std::vector<std::string> scenePathTargets() const override { return {"VBuffer", "Deferred"}; }
+    std::string previewOutput() const override { return "FinalBlit.color"; }
+
+    bool configureGraph(RenderGraph& graph, std::string& outMessage) const override
+    {
+        graph.setName("Groom Real-Time Neural Hair MS v4.2 + LSS Soft Shadows");
+        RenderGraphProperties asProps{
+            {"path", scenePath()},
+            {"groomCurveMode", "auto"},
+            {"groomBlasRefit", true},
+            {"AsyncComputePreferred", false},
+        };
+        if (const auto* vb = graph.findNode("VBuffer"); vb != nullptr && vb->properties.contains("camera")) {
+            asProps["camera"] = vb->properties["camera"];
+        }
+        auto* asNode = graph.addNode("SceneAccelerationStructurePass", "SceneAS", std::move(asProps), 340.0f, 540.0f);
+        if (!asNode) {
+            outMessage = "Failed to add SceneAS node for groom-realtime-strands-neural-lss";
+            return false;
+        }
+        if (graph.findNode("InterpStrands") != nullptr) {
+            if (!graph.addEdge("InterpStrands.segments", "SceneAS.simulatedSegments")) {
+                outMessage = "Failed to wire InterpStrands.segments -> SceneAS.simulatedSegments";
+                return false;
+            }
+        }
+        if (!graph.addEdge("SceneAS.accelerationStructure", "Fiber.accelerationStructure")) {
+            outMessage = "Failed to wire SceneAS.accelerationStructure -> Fiber.accelerationStructure";
+            return false;
+        }
+        auto* fiber = graph.findNode("Fiber");
+        if (!fiber) {
+            outMessage = "Missing Fiber node in groom_realtime_strands graph";
+            return false;
+        }
+        auto props = fiber->properties;
+        props["multiScatterMode"] = "neural";
+        props["neuralProfile"] = "balanced";
+        props["neuralBackend"] = "auto";
+        props["neuralRimMs"] = true;
+        props["shadowMode"] = "lssRayQuery";
+        props["lssFilterMode"] = "spatiotemporal";
+        props["lssSunAngleAuto"] = true;
+        if (!graph.setNodeProperties(fiber->id, std::move(props))) {
+            outMessage = "Failed to configure Fiber properties for groom-realtime-strands-neural-lss";
+            return false;
+        }
+        return true;
+    }
+};
+
 bool configureOrangeTabbyGraph(RenderGraph& graph, bool enableNeural, bool enableLumen, std::string& outMessage)
 {
     constexpr std::array assets{
@@ -2351,6 +2420,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
     static const VirtualShadowMapQualitySample virtualShadowMapQuality;
     static const NativeStrandSample nativeStrands;
     static const GroomRealtimeStrandSample groomRealtimeStrands;
+    static const GroomRealtimeStrandNeuralLssSample groomRealtimeStrandsNeuralLss;
     static const GroomOrangeTabbySample groomOrangeTabby;
     static const GroomOrangeTabbyNeuralSample groomOrangeTabbyNeural;
     static const GroomOrangeTabbyNeuralLumenSample groomOrangeTabbyNeuralLumen;
@@ -2415,6 +2485,7 @@ std::vector<const RenderSample*> builtInRenderSamples()
         &virtualShadowMapQuality,
         &nativeStrands,
         &groomRealtimeStrands,
+        &groomRealtimeStrandsNeuralLss,
         &groomOrangeTabby,
         &groomOrangeTabbyNeural,
         &groomOrangeTabbyNeuralLumen,

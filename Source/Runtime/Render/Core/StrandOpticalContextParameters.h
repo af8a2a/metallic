@@ -50,8 +50,8 @@ struct StrandOpticalContextParams
     STRAND_OPT_FLOAT4(voxelSizeAndInvVol);      // xyz: (dx, dy, dz), w: 1 / (dx * dy * dz)
     StrandOptSampled2D opaqueDomDepth;          // Optional 2x2 hardware opaque DOM depth atlas for generic visual-hull carving
     StrandOptUInt useOpaqueDomHull;             // 1 when carving solid body interior from multi-view opaqueDomDepth
-    StrandOptUInt pad0;
-    StrandOptUInt pad1;
+    StrandOptLutRWTex3D outOpticalVolumeMask;   // Optional 48^3 RGBA16F (.r=smoothed localSigmaT [m^-1], .g=solidMask [0|1])
+    StrandOptUInt hasVolumeMask;                // 1 when outOpticalVolumeMask is bound and written
     GroomSimColliderCapsule colliders[kGroomMaxColliders];
     StrandOptFloatROBuf skyProbeDepth;          // Optional 4-tile upper-hemisphere external-architecture depth probes
     StrandOptUInt skyProbeResolution;           // Per-tile resolution (e.g. 64) when active, 0 when open sky
@@ -59,10 +59,11 @@ struct StrandOpticalContextParams
 };
 
 #ifdef __cplusplus
-inline constexpr uint64_t kStrandOpticalContextABI = 0x5354524f50544333ull; // "STROPTC3"
+inline constexpr uint64_t kStrandOpticalContextABI = 0x5354524f50544334ull; // "STROPTC4"
 static_assert(sizeof(StrandOpticalContextParams) == 640 &&
               offsetof(StrandOpticalContextParams, boundsMinScale) == 48 &&
               offsetof(StrandOpticalContextParams, opaqueDomDepth) == 96 &&
+              offsetof(StrandOpticalContextParams, outOpticalVolumeMask) == 104 &&
               offsetof(StrandOpticalContextParams, colliders) == 112 &&
               offsetof(StrandOpticalContextParams, skyProbeDepth) == 368 &&
               offsetof(StrandOpticalContextParams, skyViews) == 384);

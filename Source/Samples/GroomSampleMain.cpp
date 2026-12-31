@@ -28,6 +28,7 @@
 namespace {
 
 constexpr const char* kDefaultGroomSampleId = "groom-realtime-strands";
+constexpr const char* kNeuralLssGroomSampleId = "groom-realtime-strands-neural-lss";
 constexpr const char* kDlssGroomSampleId = "groom-realtime-strands-dlss";
 constexpr const char* kLumenGroomSampleId = "groom-realtime-strands-lumen";
 constexpr const char* kLumenDlssGroomSampleId = "groom-realtime-strands-lumen-dlss";
@@ -47,6 +48,7 @@ void printUsage()
         "MetallicGroomSample options:\n"
         "  Default: BisquePortrait sculpted head + 15K-strand ChestnutLob real-time Groom hair (Hair-TAA)\n"
         "  --dlss                       Launch with NVIDIA Streamline DLSS-SR/DLAA + Post-Fringe composite\n"
+        "  --neural-lss                 Launch Schema v4.2 Neural Hair MS + Blackwell LSS Soft Shadows + Online Train\n"
         "  --lumen                      Launch with Lumen Phase L1/L2/L3 Bidirectional GI + SkinSSS + Hair-TAA\n"
         "  --lumen-dlss                 Launch flagship Lumen GI + SkinSSS + DLSS-DLAA + Post-Fringe pipeline\n"
         "  --lumen-dlss-nr              Launch flagship Lumen GI + SkinSSS + DLSS-DLAA + DLSS-NR pipeline\n"
@@ -65,6 +67,7 @@ void printUsage()
         "  --compare-flagship <dir>     Run 1080p Strands-DLAA / Lumen-TAA / Lumen-DLAA vs LSS Path Tracing portrait benchmark\n"
         "  --benchmark-neural <dir>     Run 1080p Dual-Scattering vs Neural Hair MS (Perf/Balanced/Quality, CoopVec/Portable) benchmark\n"
         "  --compare-neural-pt <dir>    Compare 1080p Dual-Scattering & Neural Hair MS (Balanced/Quality) vs LSS Path Tracing reference\n"
+        "  --test-neural-online <dir>   Run 1080p Schema v4.2 LSS Soft Shadows + CoopVec Online Fine-Tuning verification & timing\n"
         "  --compare-fur-pt <dir>       Compare 1080p OrangeTabby IBL & HWRT Lumen GI (Dual / Neural MS) vs 128-spp Hardware LSS PT\n"
         "  --test-dlss-nr <dir>         Run 1080p Groom Flagship DLSS-NR OFF vs ON verification & save captures\n"
         "  --validation                 Enable Vulkan validation layers during --benchmark / --benchmark-p1 / --benchmark-p2\n"
@@ -2897,6 +2900,199 @@ int runOrangeTabbyVsLssPtCompare(const std::filesystem::path& outDir, bool enabl
     return 0;
 }
 
+int runNeuralOnlineAndLssVerification(const std::filesystem::path& outDir, bool enableValidation)
+{
+    using namespace metallic;
+    using namespace metallic::render;
+
+    std::filesystem::create_directories(outDir);
+    std::string log;
+    RenderSampleLoadResult loaded;
+    if (!loadBuiltInRenderSample(kNeuralLssGroomSampleId, loaded, log)) {
+        spdlog::error("[NeuralV4Lss] Failed to load sample '{}': {}", kNeuralLssGroomSampleId, log);
+        return 1;
+    }
+
+    scene::SceneDocument document;
+    if (!document.load(loaded.desc.scenePath)) {
+        spdlog::error("[NeuralV4Lss] Failed to load scene: {}", loaded.desc.scenePath);
+        return 1;
+    }
+
+    const auto taskInit = task::initializeTaskSystem({});
+    if (!taskInit) {
+        spdlog::error("[NeuralV4Lss] TaskSystem init failed: {}", taskInit.error().message);
+        return 1;
+    }
+    struct TaskGuard { ~TaskGuard() { task::shutdownTaskSystem(); } } taskGuard;
+
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        spdlog::error("[NeuralV4Lss] SDL_Init failed: {}", SDL_GetError());
+        return 1;
+    }
+    struct SDLGuard { ~SDLGuard() { SDL_Quit(); } } sdlGuard;
+
+    RenderGraphPreviewRenderer preview;
+    if (!preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+            {.initialDecodeTimeoutMilliseconds = 15000}, log)) {
+        spdlog::error("[NeuralV4Lss] Configure EnvironmentLightingSubsystem failed: {}", log);
+        return 1;
+    }
+    if (!preview.initialize(enableValidation, true, false)) {
+        spdlog::error("[NeuralV4Lss] Initialize preview (RayQuery) failed: {}", preview.lastLog());
+        return 1;
+    }
+    preview.bindRuntimeScene(&document);
+    preview.setEnvironment(document.environment());
+    preview.setLighting(document.lighting());
+
+    if (auto* vb = loaded.graph.findNode("VBuffer")) { vb->properties["temporalJitter"] = false; }
+    if (auto* st = loaded.graph.findNode("Strands")) { st->properties["temporalJitter"] = false; }
+    if (auto* sim = loaded.graph.findNode("SimGuides")) {
+        sim->properties["wind"] = nlohmann::json::array({0.0, 0.0, 0.0});
+        sim->properties["windTurbulence"] = 0.0;
+        sim->properties["gravity"] = nlohmann::json::array({0.0, 0.0, 0.0});
+    }
+    if (auto* res = loaded.graph.findNode("Resolve")) { res->properties["temporalAA"] = false; }
+    auto* fiber = loaded.graph.findNode("Fiber");
+    if (!fiber) {
+        spdlog::error("[NeuralV4Lss] Missing Fiber node");
+        return 1;
+    }
+    loaded.graph.markDirty();
+
+    constexpr uint32_t kWidth = 1920u;
+    constexpr uint32_t kHeight = 1080u;
+    const uint32_t kWarmup = enableValidation ? 2u : 8u;
+    const uint32_t kTimed = enableValidation ? 2u : 16u;
+
+    const auto& caps = preview.device()->capabilities();
+    auto medianOf = [](std::vector<double> values) -> double {
+        if (values.empty()) { return 0.0; }
+        std::sort(values.begin(), values.end());
+        const size_t mid = values.size() / 2u;
+        return (values.size() & 1u) ? values[mid] : 0.5 * (values[mid - 1u] + values[mid]);
+    };
+
+    auto runTimed = [&](const char* tag, auto&& setup, uint32_t frames) -> nlohmann::json {
+        setup();
+        std::vector<double> totalV, fiberV, lssV, trainV, activeV, optBakeV;
+        for (uint32_t f = 0u; f < frames; ++f) {
+            const bool readback = (f + 1u == frames);
+            if (!preview.render(loaded.graph, kWidth, kHeight, "FinalBlit.color", readback)) {
+                spdlog::error("[NeuralV4Lss] '{}' frame {} failed: {}", tag, f, preview.lastLog());
+                return nlohmann::json{{"error", preview.lastLog()}};
+            }
+            std::vector<RenderGraphExecutionStats> stats;
+            if (preview.collectCompletedGpuExecutionStats().transform([&](auto v) { stats = std::move(v); }) &&
+                !stats.empty() && f + kTimed >= frames) {
+                const auto& st = stats.back();
+                totalV.push_back(st.gpuMilliseconds);
+                for (const auto& n : st.nodes) {
+                    if (n.name == "Fiber") {
+                        fiberV.push_back(n.gpuMilliseconds);
+                        for (const auto& s : n.sections) {
+                            if (s.name == "StrandLssShadows") { lssV.push_back(s.gpuMilliseconds); }
+                            else if (s.name == "StrandNeuralOnlineTrain") { trainV.push_back(s.gpuMilliseconds); }
+                            else if (s.name == "StrandLightingActive") { activeV.push_back(s.gpuMilliseconds); }
+                            else if (s.name == "StrandOpticalContextBake") { optBakeV.push_back(s.gpuMilliseconds); }
+                        }
+                    }
+                }
+            }
+        }
+        writeRgba8Ppm(outDir / (std::string(tag) + ".ppm"), preview.pixels(), kWidth, kHeight);
+        return {
+            {"totalMs", medianOf(totalV)},
+            {"fiberMs", medianOf(fiberV)},
+            {"lssShadowsMs", medianOf(lssV)},
+            {"onlineTrainMs", medianOf(trainV)},
+            {"strandLightingActiveMs", medianOf(activeV)},
+            {"opticalContextBakeMs", medianOf(optBakeV)},
+        };
+    };
+
+    const char* backend = caps.cooperativeVector ? "coopVec" : "portable";
+    nlohmann::json report{
+        {"width", kWidth},
+        {"height", kHeight},
+        {"cooperativeVector", caps.cooperativeVector},
+        {"cooperativeVectorTraining", caps.cooperativeVectorTraining},
+        {"rayTracingLinearSweptSpheres", caps.rayTracingLinearSweptSpheres},
+        {"runs", nlohmann::json::object()},
+    };
+
+    report["runs"]["neural_dom_balanced"] = runTimed("neural_dom_balanced", [&] {
+        loaded.graph.setNodeRuntimeProperty(fiber->id, "multiScatterMode", "neural");
+        loaded.graph.setNodeRuntimeProperty(fiber->id, "neuralProfile", "balanced");
+        loaded.graph.setNodeRuntimeProperty(fiber->id, "neuralBackend", backend);
+        loaded.graph.setNodeRuntimeProperty(fiber->id, "shadowMode", "deepOpacityMap");
+        loaded.graph.setNodeRuntimeProperty(fiber->id, "neuralOnlineTrain", false);
+        loaded.graph.setNodeRuntimeProperty(fiber->id, "neuralDebugView", "none");
+    }, kWarmup + kTimed);
+
+    report["runs"]["neural_lss_st_balanced"] = runTimed("neural_lss_st_balanced", [&] {
+        loaded.graph.setNodeRuntimeProperty(fiber->id, "shadowMode", "lssRayQuery");
+        loaded.graph.setNodeRuntimeProperty(fiber->id, "lssFilterMode", "spatiotemporal");
+        loaded.graph.setNodeRuntimeProperty(fiber->id, "neuralRimMs", true);
+        loaded.graph.setNodeRuntimeProperty(fiber->id, "neuralOnlineTrain", false);
+    }, kWarmup + kTimed);
+
+    const std::vector<uint32_t> baseLssPx = preview.pixels();
+
+    report["runs"]["debug_lssShadow"] = runTimed("debug_lssShadow", [&] {
+        loaded.graph.setNodeRuntimeProperty(fiber->id, "neuralDebugView", "lssShadow");
+    }, 3u);
+    report["runs"]["debug_signedBack"] = runTimed("debug_signedBack", [&] {
+        loaded.graph.setNodeRuntimeProperty(fiber->id, "neuralDebugView", "signedBack");
+    }, 3u);
+    loaded.graph.setNodeRuntimeProperty(fiber->id, "neuralDebugView", "none");
+
+    if (caps.cooperativeVector && caps.cooperativeVectorTraining && caps.rayQuery) {
+        const std::filesystem::path exportFile = outDir / "HairMs_Balanced_OnlineAdapted.nmmlp.bin";
+        const uint32_t trainSteps = enableValidation ? 6u : 24u;
+        report["runs"]["neural_lss_online_train"] = runTimed("neural_lss_online_train", [&] {
+            loaded.graph.setNodeRuntimeProperty(fiber->id, "neuralOnlineTrain", true);
+            loaded.graph.setNodeRuntimeProperty(fiber->id, "neuralOnlinePaused", false);
+            loaded.graph.setNodeRuntimeProperty(fiber->id, "neuralOnlineUseAdapted", true);
+            loaded.graph.setNodeRuntimeProperty(fiber->id, "neuralOnlineSamples", 4096);
+            loaded.graph.setNodeRuntimeProperty(fiber->id, "neuralOnlineMaxBounces", 16);
+            loaded.graph.setNodeRuntimeProperty(fiber->id, "neuralOnlineSteps", int(trainSteps));
+            loaded.graph.setNodeRuntimeProperty(fiber->id, "neuralOnlineLearningRate", 5e-4);
+            loaded.graph.setNodeRuntimeProperty(fiber->id, "neuralOnlineAnchorLambda", 1e-3);
+            loaded.graph.setNodeRuntimeProperty(fiber->id, "neuralOnlineExportPath", "");
+        }, trainSteps);
+        const std::vector<uint32_t> adaptedPx = preview.pixels();
+
+        loaded.graph.setNodeRuntimeProperty(fiber->id, "neuralOnlinePaused", true);
+        loaded.graph.setNodeRuntimeProperty(fiber->id, "neuralOnlineExportPath", exportFile.string());
+        if (!preview.render(loaded.graph, kWidth, kHeight, "FinalBlit.color", false)) {
+            spdlog::error("[NeuralV4Lss] Online export frame failed: {}", preview.lastLog());
+            return 1;
+        }
+        double maeDiff = 0.0;
+        const size_t nPx = std::min(baseLssPx.size(), adaptedPx.size());
+        const auto* a = reinterpret_cast<const uint8_t*>(baseLssPx.data());
+        const auto* b = reinterpret_cast<const uint8_t*>(adaptedPx.data());
+        for (size_t i = 0; i < nPx; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                maeDiff += std::abs(double(b[i * 4u + c]) - double(a[i * 4u + c])) / 255.0;
+            }
+        }
+        if (nPx > 0u) { maeDiff /= double(nPx * 3u); }
+        report["onlineTrainSummary"] = {
+            {"steps", trainSteps},
+            {"baseVsAdaptedMae8", maeDiff},
+            {"exportedPath", exportFile.string()},
+            {"exportedExists", std::filesystem::is_regular_file(exportFile)},
+        };
+    }
+
+    std::ofstream(outDir / "NeuralV4LssOnlineReport.json") << report.dump(2);
+    spdlog::info("[NeuralV4Lss] Complete:\n{}", report.dump(2));
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -2915,6 +3111,7 @@ int main(int argc, char** argv)
     std::filesystem::path compareFlagshipOutDir;
     std::filesystem::path benchmarkNeuralOutDir;
     std::filesystem::path compareNeuralPtOutDir;
+    std::filesystem::path testNeuralOnlineOutDir;
     std::filesystem::path compareFurPtOutDir;
     std::filesystem::path captureFurOutDir;
     bool captureFurDebug = false;
@@ -2936,6 +3133,10 @@ int main(int argc, char** argv)
         }
         if (argument == "--dlss") {
             sampleId = kDlssGroomSampleId;
+            continue;
+        }
+        if (argument == "--neural-lss") {
+            sampleId = kNeuralLssGroomSampleId;
             continue;
         }
         if (argument == "--lumen") {
@@ -3044,6 +3245,15 @@ int main(int argc, char** argv)
             compareNeuralPtOutDir = argv[++index];
             continue;
         }
+        if (argument == "--test-neural-online") {
+            if (index + 1 >= argc) {
+                spdlog::error("Missing output directory after --test-neural-online");
+                printUsage();
+                return 1;
+            }
+            testNeuralOnlineOutDir = argv[++index];
+            continue;
+        }
         if (argument == "--compare-fur-pt") {
             if (index + 1 >= argc) {
                 spdlog::error("Missing output directory after --compare-fur-pt");
@@ -3116,6 +3326,9 @@ int main(int argc, char** argv)
     }
     if (!compareNeuralPtOutDir.empty()) {
         return runNeuralHairVsLssPtCompare(compareNeuralPtOutDir, benchmarkValidation);
+    }
+    if (!testNeuralOnlineOutDir.empty()) {
+        return runNeuralOnlineAndLssVerification(testNeuralOnlineOutDir, benchmarkValidation);
     }
     if (!compareFurPtOutDir.empty()) {
         return runOrangeTabbyVsLssPtCompare(compareFurPtOutDir, benchmarkValidation);

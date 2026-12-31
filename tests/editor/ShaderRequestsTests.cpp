@@ -3209,3 +3209,50 @@ TEST_F(ShaderRequestCompileTest, StrandLightingShaderRequestCompilesPortableAndC
         EXPECT_FALSE(compiled->spirv.empty());
     }
 }
+
+TEST_F(ShaderRequestCompileTest, StrandLssAndOnlineTrainShaderRequestsCompile)
+{
+    const auto trace = makeStrandLssShadowTraceShaderRequest();
+    EXPECT_EQ(trace.module, "Features/Strands/StrandLssShadowTrace");
+    EXPECT_EQ(trace.capabilities, (std::vector<std::string>{"spvRayQueryKHR"}));
+
+    const auto temporal = makeStrandLssTemporalShaderRequest();
+    const auto spatial = makeStrandLssSpatialShaderRequest();
+    EXPECT_EQ(temporal.module, "Features/Strands/StrandLssTemporal");
+    EXPECT_EQ(spatial.module, "Features/Strands/StrandLssSpatial");
+
+    const auto ptSample = makeStrandNeuralPtTrainSampleShaderRequest();
+    EXPECT_EQ(ptSample.module, "Features/Strands/StrandNeuralPtTrainSample");
+    EXPECT_EQ(ptSample.capabilities, (std::vector<std::string>{"spvRayQueryKHR"}));
+
+    const auto train32 = makeStrandNeuralTrainShaderRequest({.hiddenDim = 32u, .hiddenLayers = 2u});
+    EXPECT_EQ(train32.module, "Features/Strands/StrandNeuralTrain");
+    EXPECT_EQ(train32.capabilities, (std::vector<std::string>{
+        "spvGroupNonUniformVote", "spvCooperativeVectorNV", "spvCooperativeVectorTrainingNV"}));
+    EXPECT_THROW(makeStrandNeuralTrainShaderRequest({.hiddenDim = 48u, .hiddenLayers = 2u}), std::invalid_argument);
+    EXPECT_THROW(makeStrandNeuralTrainShaderRequest({.hiddenDim = 32u, .hiddenLayers = 3u}), std::invalid_argument);
+
+    const auto adamW = makeStrandNeuralAdamWShaderRequest();
+    EXPECT_EQ(adamW.module, "Features/Strands/StrandNeuralAdamW");
+
+    const std::string directory = uniqueShaderCacheDirectory("strand-lss-online-train");
+    const SlangShaderCacheOptions cache{.cacheDirectory = directory.c_str()};
+    std::string diagnostics;
+
+    for (const ShaderRequest& req : {
+             trace,
+             temporal,
+             spatial,
+             ptSample,
+             makeStrandNeuralTrainShaderRequest({.hiddenDim = 16u, .hiddenLayers = 2u}),
+             train32,
+             makeStrandNeuralTrainShaderRequest({.hiddenDim = 64u, .hiddenLayers = 4u}),
+             adamW,
+         }) {
+        SCOPED_TRACE(req.module + "::" + req.entry);
+        const ShaderRequestView view(req);
+        const auto compiled = compileSlangShaderToSpirv(view.desc(), cache, diagnostics);
+        ASSERT_TRUE(compiled) << diagnostics;
+        EXPECT_FALSE(compiled->spirv.empty());
+    }
+}

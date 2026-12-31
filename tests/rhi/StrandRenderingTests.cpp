@@ -2430,9 +2430,32 @@ public:
                 require(loaded->spec.inputDim == 16u && loaded->spec.outputDim == 8u &&
                         loaded->spec.hiddenDim == expectedDim &&
                         loaded->spec.hiddenLayerCount == expectedLayers &&
-                        loaded->metadata.featureSchemaVersion == kHairNeuralFeatureSchemaV2 &&
+                        loaded->metadata.featureSchemaVersion == kHairNeuralFeatureSchemaV4 &&
+                        (loaded->metadata.flags & kHairNeuralFlagFullGamut) != 0u &&
                         loaded->metadata.outputMode == kHairNeuralOutputModeExp3,
                         "Hair neural MLP spec/metadata mismatch for " + path.string());
+            }
+
+            // 1b. Verify saveHairNeuralMlpFile roundtrip preserves both Schema v4 and legacy Schema v2 assets.
+            {
+                auto baseBal = loadHairNeuralMlpFile(defaultHairNeuralMlpPath(HairNeuralProfile::Balanced), log);
+                require(bool(baseBal), "Reload balanced MLP for roundtrip: " + log);
+                const auto v4Out = std::filesystem::absolute(context.outputDirectory / "RoundtripV4.nmmlp.bin");
+                require(bool(saveHairNeuralMlpFile(v4Out, *baseBal, log)), "Save v4 MLP: " + log);
+                auto reloadedV4 = loadHairNeuralMlpFile(v4Out, log);
+                require(bool(reloadedV4) && reloadedV4->metadata.featureSchemaVersion == kHairNeuralFeatureSchemaV4 &&
+                        reloadedV4->layers.size() == baseBal->layers.size() &&
+                        reloadedV4->layers[0].weights == baseBal->layers[0].weights,
+                        "Roundtrip v4 MLP mismatch");
+
+                HairNeuralMlpData legacyV2 = *baseBal;
+                legacyV2.metadata.featureSchemaVersion = kHairNeuralFeatureSchemaV2;
+                const auto v2Out = std::filesystem::absolute(context.outputDirectory / "RoundtripV2.nmmlp.bin");
+                require(bool(saveHairNeuralMlpFile(v2Out, legacyV2, log)), "Save v2 MLP: " + log);
+                auto reloadedV2 = loadHairNeuralMlpFile(v2Out, log);
+                require(bool(reloadedV2) && reloadedV2->metadata.featureSchemaVersion == kHairNeuralFeatureSchemaV2 &&
+                        reloadedV2->spec.featureSchemaVersion == kHairNeuralFeatureSchemaV2,
+                        "Backward-compat Schema v2 reload failed");
             }
 
             // 2. Build a dense 128-strand multi-layer hair curtain fixture with DOM + 48^3 optical context.
@@ -2562,7 +2585,7 @@ public:
                     "SplitCompare mismatch (left=" + std::to_string(splitLeftMaxErr) +
                     ", right=" + std::to_string(splitRightMaxErr) + ")");
 
-            // Verify DiffHeatmap produces finite non-zero difference between Neural and Dual
+            // Verify DiffHeatmap, signedBack debug view, and warp-uniform 2nd Rim MLP pass
             setFiber("multiScatterMode", "neural");
             setFiber("neuralDebugView", "diffHeatmap");
             const auto diffImg = renderFloats();
@@ -2573,6 +2596,34 @@ public:
                 }
             }
             require(diffSum > 10.0, "DiffHeatmap unexpectedly zero");
+
+            setFiber("neuralDebugView", "signedBack");
+            const auto signedBackImg = renderFloats();
+            double signedBackSum = 0.0;
+            for (size_t i = 0; i < size_t(kW) * kH; ++i) {
+                if (dualImg[i * 4u + 3u] > 0.25f) {
+                    signedBackSum += double(signedBackImg[i * 4u + 0u] + signedBackImg[i * 4u + 1u] + signedBackImg[i * 4u + 2u]);
+                }
+            }
+            require(signedBackSum > 10.0, "signedBack debug view unexpectedly zero");
+
+            setFiber("neuralDebugView", "none");
+            setFiber("rimIntensity", 2.5);
+            setFiber("neuralRimMs", false);
+            const auto rimOffImg = renderFloats();
+            setFiber("neuralRimMs", true);
+            const auto rimOnImg = renderFloats();
+            double rimDelta = 0.0;
+            for (size_t i = 0; i < size_t(kW) * kH; ++i) {
+                if (dualImg[i * 4u + 3u] > 0.25f) {
+                    for (int c = 0; c < 3; ++c) {
+                        rimDelta += std::abs(double(rimOnImg[i * 4u + c]) - double(rimOffImg[i * 4u + c]));
+                    }
+                }
+            }
+            require(rimDelta > 1.0, "Warp-uniform Rim Neural MS pass had no effect");
+            setFiber("rimIntensity", 0.0);
+            setFiber("neuralRimMs", false);
 
             // CoopVec vs Portable parity check (> 65 dB) when hardware VK_NV_cooperative_vector is supported.
             std::string paritySummary = "coopVec=unsupported";
@@ -2622,6 +2673,305 @@ public:
     }
 };
 METALLIC_REGISTER_RHI_TEST(StrandNeuralMultipleScatteringTest);
+
+class StrandLssSoftShadowTest final : public RHITest
+{
+public:
+    StrandLssSoftShadowTest()
+    {
+        name = "native_strand_lss_soft_shadows";
+        type = RHITestType::Rendering;
+    }
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            auto require = [](bool ok, const std::string& message) {
+                if (!ok) {
+                    throw std::runtime_error(message);
+                }
+            };
+            std::string log;
+            RenderSampleLoadResult sample;
+            require(loadBuiltInRenderSample("groom-realtime-strands-neural-lss", sample, log), log);
+            scene::SceneDocument document;
+            require(document.load(sample.desc.scenePath), "Load GroomLookDev scene: " + sample.desc.scenePath);
+
+            RenderGraphPreviewRenderer preview;
+            require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                        {.initialDecodeTimeoutMilliseconds = 15000}, log),
+                    log);
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)),
+                    "Initialize RayQuery preview for StrandLssSoftShadowTest");
+            if (preview.device() == nullptr || !preview.device()->capabilities().rayQuery) {
+                return RHITestResult::skip("Unvalidated: Vulkan RayQuery not supported on active GPU");
+            }
+            preview.bindRuntimeScene(&document);
+            preview.setEnvironment(document.environment());
+            preview.setLighting(document.lighting());
+            preview.setRawReadbackEnabled(true);
+
+            if (auto* vb = sample.graph.findNode("VBuffer")) { vb->properties["temporalJitter"] = false; }
+            if (auto* st = sample.graph.findNode("Strands")) { st->properties["temporalJitter"] = false; }
+            if (auto* sim = sample.graph.findNode("SimGuides")) {
+                sim->properties["wind"] = nlohmann::json::array({0.0, 0.0, 0.0});
+                sim->properties["windTurbulence"] = 0.0;
+                sim->properties["gravity"] = nlohmann::json::array({0.0, 0.0, 0.0});
+            }
+            if (auto* res = sample.graph.findNode("Resolve")) { res->properties["temporalAA"] = false; }
+            auto* fiberNode = sample.graph.findNode("Fiber");
+            require(fiberNode != nullptr, "Missing Fiber node");
+            sample.graph.markDirty();
+
+            constexpr uint32_t kW = 256u;
+            constexpr uint32_t kH = 192u;
+            const auto setFiber = [&](const char* key, nlohmann::json val) {
+                require(sample.graph.setNodeRuntimeProperty(fiberNode->id, key, std::move(val)),
+                        std::string("Set Fiber runtime ") + key);
+            };
+            auto renderFloats = [&]() {
+                require(bool(preview.render(sample.graph, kW, kH, "Fiber.color")), preview.lastLog());
+                require(preview.lastLog().find("error[E") == std::string::npos, preview.lastLog());
+                const auto& bytes = preview.readbackBytes();
+                require(bytes.size() == size_t(kW) * kH * 16u, "Unexpected Fiber.color readback size");
+                std::vector<float> out(bytes.size() / 4u);
+                std::memcpy(out.data(), bytes.data(), bytes.size());
+                for (float v : out) {
+                    require(std::isfinite(v) && v >= -1e-4f, "Non-finite or negative LSS hair radiance");
+                }
+                return out;
+            };
+
+            // 1. Spatio-temporal LSS soft shadows over 3 consecutive static frames (exercises history ping-pong)
+            setFiber("multiScatterMode", "neural");
+            setFiber("neuralProfile", "balanced");
+            setFiber("shadowMode", "lssRayQuery");
+            setFiber("lssFilterMode", "spatiotemporal");
+            setFiber("neuralRimMs", true);
+            setFiber("neuralDebugView", "none");
+            std::vector<float> stImg;
+            for (int f = 0; f < 3; ++f) {
+                stImg = renderFloats();
+            }
+
+            // 2. Verify lssShadow debug view produces non-zero coverage on hair pixels
+            setFiber("neuralDebugView", "lssShadow");
+            const auto lssDbg = renderFloats();
+            double dbgSum = 0.0;
+            uint32_t hairPx = 0u;
+            for (size_t i = 0; i < size_t(kW) * kH; ++i) {
+                if (stImg[i * 4u + 3u] > 0.25f) {
+                    ++hairPx;
+                    dbgSum += double(lssDbg[i * 4u + 0u] + lssDbg[i * 4u + 1u] + lssDbg[i * 4u + 2u]);
+                }
+            }
+            require(hairPx > 800u && dbgSum > 20.0,
+                    "LSS shadow debug view produced insufficient signal (hairPx=" +
+                    std::to_string(hairPx) + ", sum=" + std::to_string(dbgSum) + ")");
+
+            // 3. Exercise off / temporal filter modes and DualScattering + LSS consumption
+            setFiber("neuralDebugView", "none");
+            setFiber("lssFilterMode", "off");
+            const auto rawLssImg = renderFloats();
+            setFiber("lssFilterMode", "temporal");
+            (void)renderFloats();
+            setFiber("lssFilterMode", "spatiotemporal");
+            setFiber("multiScatterMode", "dualScattering");
+            const auto dualLssImg = renderFloats();
+
+            double dualVsNeuralDiff = 0.0;
+            for (size_t i = 0; i < size_t(kW) * kH; ++i) {
+                if (stImg[i * 4u + 3u] > 0.25f) {
+                    for (int c = 0; c < 3; ++c) {
+                        dualVsNeuralDiff += std::abs(double(dualLssImg[i * 4u + c]) - double(stImg[i * 4u + c]));
+                    }
+                }
+            }
+            require(dualVsNeuralDiff > 1.0 && !rawLssImg.empty(), "Dual vs Neural LSS images unexpectedly identical");
+
+            // 4. Camera move anti-ghosting pass (dynamic history disocclusion)
+            setFiber("multiScatterMode", "neural");
+            RenderView view;
+            require(view.setRenderResolution(kW, kH), "Set LSS view resolution");
+            ViewCamera cam;
+            cam.eye = {0.0f, 0.06f, 2.15f};
+            cam.center = {0.0f, 0.02f, 0.0f};
+            cam.fovDegrees = 38.0f;
+            require(view.setCamera(cam), "Set LSS cam 0");
+            preview.bindRenderView(&view);
+            (void)renderFloats();
+            cam.eye[0] = 0.22f;
+            require(view.setCamera(cam), "Set LSS cam 1");
+            (void)renderFloats();
+            preview.bindRenderView(nullptr);
+
+            const bool hwLss = preview.device()->capabilities().rayTracingLinearSweptSpheres;
+            return RHITestResult::pass(
+                "LSS soft-sun shadows + ST filter verified (hwLss=" + std::string(hwLss ? "true" : "false") +
+                ", hairPx=" + std::to_string(hairPx) + ")");
+        } catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(StrandLssSoftShadowTest);
+
+class StrandNeuralOnlineFineTuneTest final : public RHITest
+{
+public:
+    StrandNeuralOnlineFineTuneTest()
+    {
+        name = "native_strand_neural_online_finetune";
+        type = RHITestType::Rendering;
+    }
+    RHITestResult run(RHITestContext& context) override
+    {
+        try {
+            auto require = [](bool ok, const std::string& message) {
+                if (!ok) {
+                    throw std::runtime_error(message);
+                }
+            };
+            std::string log;
+            RenderSampleLoadResult sample;
+            require(loadBuiltInRenderSample("groom-realtime-strands-neural-lss", sample, log), log);
+            scene::SceneDocument document;
+            require(document.load(sample.desc.scenePath), "Load GroomLookDev scene: " + sample.desc.scenePath);
+
+            RenderGraphPreviewRenderer preview;
+            require(preview.subsystemHost()->configure<EnvironmentLightingSubsystem>(
+                        {.initialDecodeTimeoutMilliseconds = 15000}, log),
+                    log);
+            require(bool(metallic::tests::initializeSharedPreview(preview, context.enableValidation, true, false)),
+                    "Initialize RayQuery preview for StrandNeuralOnlineFineTuneTest");
+            if (preview.device() == nullptr ||
+                !preview.device()->capabilities().cooperativeVector ||
+                !preview.device()->capabilities().cooperativeVectorTraining ||
+                !preview.device()->capabilities().rayQuery) {
+                return RHITestResult::skip(
+                    "Unvalidated: VK_NV_cooperative_vector training + RayQuery required on active GPU");
+            }
+
+            preview.bindRuntimeScene(&document);
+            preview.setEnvironment(document.environment());
+            preview.setLighting(document.lighting());
+            preview.setRawReadbackEnabled(true);
+
+            if (auto* vb = sample.graph.findNode("VBuffer")) { vb->properties["temporalJitter"] = false; }
+            if (auto* st = sample.graph.findNode("Strands")) { st->properties["temporalJitter"] = false; }
+            if (auto* sim = sample.graph.findNode("SimGuides")) {
+                sim->properties["wind"] = nlohmann::json::array({0.0, 0.0, 0.0});
+                sim->properties["windTurbulence"] = 0.0;
+                sim->properties["gravity"] = nlohmann::json::array({0.0, 0.0, 0.0});
+            }
+            if (auto* res = sample.graph.findNode("Resolve")) { res->properties["temporalAA"] = false; }
+            auto* fiberNode = sample.graph.findNode("Fiber");
+            require(fiberNode != nullptr, "Missing Fiber node");
+            sample.graph.markDirty();
+
+            constexpr uint32_t kW = 256u;
+            constexpr uint32_t kH = 192u;
+            const auto setFiber = [&](const char* key, nlohmann::json val) {
+                require(sample.graph.setNodeRuntimeProperty(fiberNode->id, key, std::move(val)),
+                        std::string("Set Fiber runtime ") + key);
+            };
+            auto renderFloats = [&]() {
+                require(bool(preview.render(sample.graph, kW, kH, "Fiber.color")), preview.lastLog());
+                require(preview.lastLog().find("error[E") == std::string::npos, preview.lastLog());
+                const auto& bytes = preview.readbackBytes();
+                require(bytes.size() == size_t(kW) * kH * 16u, "Unexpected Fiber.color readback size");
+                std::vector<float> out(bytes.size() / 4u);
+                std::memcpy(out.data(), bytes.data(), bytes.size());
+                for (float v : out) {
+                    require(std::isfinite(v) && v >= -1e-4f, "Non-finite or negative adapted hair radiance");
+                }
+                return out;
+            };
+
+            // 1. Capture baseline (online training off -> 0 MB trainer VRAM)
+            setFiber("multiScatterMode", "neural");
+            setFiber("neuralProfile", "balanced");
+            setFiber("neuralBackend", "coopVec");
+            setFiber("shadowMode", "lssRayQuery");
+            setFiber("lssFilterMode", "spatiotemporal");
+            setFiber("neuralOnlineTrain", false);
+            (void)renderFloats();
+            const auto baseImg = renderFloats();
+
+            // 2. Run 8 full-GPU zero-readback online CoopVec training steps
+            setFiber("neuralOnlineTrain", true);
+            setFiber("neuralOnlinePaused", false);
+            setFiber("neuralOnlineUseAdapted", true);
+            setFiber("neuralOnlineSamples", 1024);
+            setFiber("neuralOnlineMaxBounces", 12);
+            setFiber("neuralOnlineSteps", 8);
+            setFiber("neuralOnlineLearningRate", 1e-3);
+            setFiber("neuralOnlineAnchorLambda", 1e-3);
+            std::vector<float> adaptedImg;
+            for (int step = 0; step < 8; ++step) {
+                adaptedImg = renderFloats();
+            }
+
+            // 3. Toggle UseAdapted OFF vs ON while paused to verify hot weight swap
+            setFiber("neuralOnlinePaused", true);
+            setFiber("neuralOnlineUseAdapted", false);
+            const auto toggledBaseImg = renderFloats();
+            setFiber("neuralOnlineUseAdapted", true);
+            const auto toggledAdaptedImg = renderFloats();
+
+            double baseVsAdaptedHairAbs = 0.0;
+            uint32_t hairPx = 0u;
+            for (size_t i = 0; i < size_t(kW) * kH; ++i) {
+                if (baseImg[i * 4u + 3u] > 0.25f) {
+                    ++hairPx;
+                    for (int c = 0; c < 3; ++c) {
+                        baseVsAdaptedHairAbs += std::abs(double(toggledAdaptedImg[i * 4u + c]) - double(toggledBaseImg[i * 4u + c]));
+                    }
+                }
+            }
+            const double hairMae = hairPx > 0u ? (baseVsAdaptedHairAbs / double(hairPx * 3u)) : 0.0;
+            require(hairPx > 800u && hairMae > 1e-4 && hairMae < 1.0,
+                    "Online CoopVec fine-tuning adapted radiance delta out of expected bounds (hairPx=" +
+                    std::to_string(hairPx) + ", mae=" + std::to_string(hairMae) + ")");
+
+            // 4. Export adapted .nmmlp.bin and verify valid Schema v4 file with updated weights
+            const auto exportPath = std::filesystem::absolute(context.outputDirectory / "OnlineAdaptedBalanced.nmmlp.bin");
+            std::error_code rmEc;
+            std::filesystem::remove(exportPath, rmEc);
+            setFiber("neuralOnlineExportPath", exportPath.string());
+            (void)renderFloats();
+
+            require(std::filesystem::is_regular_file(exportPath), "Online fine-tuning did not write exported .nmmlp.bin");
+            auto exported = loadHairNeuralMlpFile(exportPath, log);
+            require(bool(exported), "Reload exported adapted .nmmlp.bin failed: " + log);
+            auto baseWeights = loadHairNeuralMlpFile(defaultHairNeuralMlpPath(HairNeuralProfile::Balanced), log);
+            require(bool(baseWeights), "Reload base balanced .nmmlp.bin failed: " + log);
+            require(exported->metadata.featureSchemaVersion == kHairNeuralFeatureSchemaV4 &&
+                    exported->layers.size() == baseWeights->layers.size(),
+                    "Exported adapted .nmmlp.bin metadata/layer mismatch");
+            double maxWeightDelta = 0.0;
+            for (size_t li = 0; li < exported->layers.size(); ++li) {
+                require(exported->layers[li].weights.size() == baseWeights->layers[li].weights.size(),
+                        "Exported layer weight count mismatch");
+                for (size_t wi = 0; wi < exported->layers[li].weights.size(); ++wi) {
+                    maxWeightDelta = std::max(
+                        maxWeightDelta,
+                        std::abs(double(exported->layers[li].weights[wi]) - double(baseWeights->layers[li].weights[wi])));
+                }
+            }
+            require(maxWeightDelta > 1e-5,
+                    "Exported adapted weights did not diverge from base weights (maxDelta=" +
+                    std::to_string(maxWeightDelta) + ")");
+
+            return RHITestResult::pass(
+                "CoopVec online fine-tuning verified (hairPx=" + std::to_string(hairPx) +
+                ", adaptedHairMAE=" + std::to_string(hairMae) +
+                ", maxWeightDelta=" + std::to_string(maxWeightDelta) + ")");
+        } catch (const std::exception& e) {
+            return RHITestResult::fail(e.what());
+        }
+    }
+};
+METALLIC_REGISTER_RHI_TEST(StrandNeuralOnlineFineTuneTest);
 
 } // namespace strand_rendering_core_tests
 } // namespace
