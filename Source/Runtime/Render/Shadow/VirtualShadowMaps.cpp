@@ -618,7 +618,13 @@ VirtualShadowMapMemoryUsage VirtualShadowMaps::memoryUsage() const
             addBuffer(state_->resources->staticHZB.get());
             addBuffer(state_->resources->hybridDepth.get());
             addBuffer(state_->resources->rasterHZB.get());
+            addBuffer(state_->resources->swVoxelDepth.get());
+            addBuffer(state_->resources->swVoxelBin1x1.get());
+            addBuffer(state_->resources->swVoxelBinMulti.get());
+            addBuffer(state_->resources->swVoxelViewBases.get());
         }
+        addBuffer(state_->resources->swVoxelTouchedPages.get());
+        addBuffer(state_->resources->swVoxelIndirect.get());
         addBuffer(state_->resources->cacheDiagnostics.get());
         addBuffer(state_->resources->coarseRasterQueue.get());
         addBuffer(state_->resources->hierarchyHZBQueue.get());

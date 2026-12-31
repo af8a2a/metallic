@@ -88,10 +88,17 @@ float vsmFilterDirectionalPCF(float3 position, float3 normal, float3 toLight, fl
 #endif
                 if (all(minPage == maxPage)) {
                     VSMAtlas atlas = resolveUniform(ResourceHandle<VSMAtlas>(push.atlas));
-                    uint2 physical = vsmPhysicalPageCoord(receiverPhysicalPage, push.physicalPagesX);
+                    // Scalarize physical page base & layer into SGPRs when all lanes share one page.
+                    uint firstPhys = WaveReadLaneFirst(receiverPhysicalPage);
                     uint2 pageOrigin;
                     uint atlasLayer;
-                    vsmAtlasPageBase(physical, push, pageOrigin, atlasLayer);
+                    if (WaveActiveAllTrue(receiverPhysicalPage == firstPhys)) {
+                        uint2 physical = vsmPhysicalPageCoord(firstPhys, push.physicalPagesX);
+                        vsmAtlasPageBase(physical, push, pageOrigin, atlasLayer);
+                    } else {
+                        uint2 physical = vsmPhysicalPageCoord(receiverPhysicalPage, push.physicalPagesX);
+                        vsmAtlasPageBase(physical, push, pageOrigin, atlasLayer);
+                    }
 
                     float2 sampleScaledSlope = normalSlope * extentS;
                     float2 texelSlope = -sampleScaledSlope * receiverInvRes;

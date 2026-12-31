@@ -35,6 +35,102 @@ inline std::atomic<uint64_t> nextWorldShadowSnapshotToken{1};
 
 uint32_t hybridScratchPageCount(uint32_t physicalPages, uint32_t pageSize);
 
+constexpr uint32_t kVSMVoxelSwBin1x1Capacity = 524288u;
+constexpr uint32_t kVSMVoxelSwBinMultiCapacity = 524288u;
+constexpr uint32_t kVSMVoxelSwViewBasisCapacity = 65536u;
+constexpr uint32_t kVSMVoxelSwMaxPhysicalPages = 16384u;
+
+struct StreamVoxelVSMSwPush
+{
+    uint32_t clustersBuffer = UINT32_MAX;
+    uint32_t bricksBuffer = UINT32_MAX;
+    uint32_t instancesBuffer = UINT32_MAX;
+    uint32_t dynamicInstancesBuffer = UINT32_MAX;
+    uint32_t voxelStatsBuffer = UINT32_MAX;
+    uint32_t assembliesBuffer = UINT32_MAX;
+    uint32_t assemblyInstancesBuffer = UINT32_MAX;
+    uint32_t projectionsBuffer = UINT32_MAX;
+    uint32_t pagesBuffer = UINT32_MAX;
+    uint32_t statisticsBuffer = UINT32_MAX;
+    uint32_t ownersBuffer = UINT32_MAX;
+    uint32_t pageHierarchyOffset = 0u;
+    uint32_t pageHierarchyLevelWords = 0u;
+    uint32_t swDepthBuffer = UINT32_MAX;
+    uint32_t swBin1x1Buffer = UINT32_MAX;
+    uint32_t swBinMultiBuffer = UINT32_MAX;
+    uint32_t swViewBasesBuffer = UINT32_MAX;
+    uint32_t swTouchedPagesBuffer = UINT32_MAX;
+    uint32_t swIndirectBuffer = UINT32_MAX;
+    uint32_t clusterCount = 0u;
+    uint32_t brickCount = 0u;
+    uint32_t staticInstanceCount = 0u;
+    uint32_t dynamicInstanceCapacity = 0u;
+    uint32_t assemblyCount = 0u;
+    uint32_t assemblyInstanceCount = 0u;
+    uint32_t totalPages = 0u;
+    uint32_t packedConfig = 0u;
+    uint32_t packedPhysGrid = 0u;
+    uint32_t physicalPageCount = 0u;
+    uint32_t bin1x1Capacity = 0u;
+    uint32_t binMultiCapacity = 0u;
+    uint32_t viewBasisCapacity = 0u;
+};
+static_assert(sizeof(StreamVoxelVSMSwPush) == 128);
+
+struct VSMVoxelSwPipelines
+{
+    Device* device = nullptr;
+    bool sharedPhysicalPool = false;
+    std::unique_ptr<ShaderModule> buildShader, clearShader, raster1x1Shader, rasterMultiShader;
+    std::unique_ptr<ShaderModule> mergeMeshShader, mergeFragShader;
+    std::unique_ptr<ComputePipeline> build, clear, raster1x1, rasterMulti;
+    std::unique_ptr<GraphicsPipeline> merge;
+};
+
+Result<> ensureVSMVoxelSwPipelines(Device& device, bool sharedPhysicalPool,
+    std::shared_ptr<VSMVoxelSwPipelines>& target, std::string& log);
+
+Result<> recordVSMVoxelSwBuildAndRaster(
+    CommandBuffer& commands,
+    ResourceRegistry& registry,
+    std::vector<ResourceLease>& leases,
+    const std::shared_ptr<VSMVoxelSwPipelines>& pipelines,
+    const VirtualShadowMapVoxelCasters& voxels,
+    Buffer* projections,
+    Buffer* pages,
+    Buffer* statistics,
+    Buffer* owners,
+    Buffer& swDepth,
+    Buffer& swBin1x1,
+    Buffer& swBinMulti,
+    Buffer& swViewBases,
+    Buffer& swTouchedPages,
+    Buffer& swIndirect,
+    uint32_t pageHierarchyOffset,
+    uint32_t pageHierarchyLevelWords,
+    uint32_t clipmapCount,
+    uint32_t virtualPagesPerAxis,
+    uint32_t physicalPagesX,
+    uint32_t physicalPagesY,
+    uint32_t physicalPageCount,
+    uint32_t pageSize,
+    uint32_t totalPages,
+    uint32_t dirtyBitMask,
+    bool sharedPhysicalPool,
+    StreamVoxelVSMSwPush& outPush,
+    uint64_t& computeDispatches,
+    std::string& log);
+
+Result<> recordVSMVoxelSwMerge(
+    CommandBuffer& commands,
+    ResourceRegistry& registry,
+    const std::vector<ResourceLease>& leases,
+    const VSMVoxelSwPipelines& pipelines,
+    const StreamVoxelVSMSwPush& push,
+    Buffer& swIndirect,
+    uint64_t& meshDraws,
+    std::string& log);
+
 struct ShadowProjectionJob
 {
     uint32_t pages, statistics, projections, atlas;
@@ -109,6 +205,7 @@ struct SharedShadowPoolStorage
     std::vector<std::shared_ptr<Buffer>> hzbBanks;
     std::shared_ptr<Buffer> hzbTable;
     std::shared_ptr<Buffer> hybridDepth, rasterHZB;
+    std::shared_ptr<Buffer> swVoxelDepth, swVoxelBin1x1, swVoxelBinMulti, swVoxelViewBases;
     std::shared_ptr<Buffer> metadata, batchArguments;
     std::array<std::shared_ptr<Buffer>, 2> historySlots;
     std::vector<ResourceLease> leases;
@@ -360,6 +457,7 @@ struct VirtualShadowMaps::Programs
     std::unique_ptr<ComputePipeline> buildCoarseWork, packedCoarseFinalize;
     std::unique_ptr<GraphicsPipeline> packedCoarseRaster;
     std::unique_ptr<GraphicsPipeline> clear;
+    std::shared_ptr<virtual_shadow_map_detail::VSMVoxelSwPipelines> voxelSw;
 };
 
 struct VirtualShadowMaps::Cache
@@ -406,7 +504,13 @@ struct VirtualShadowMaps::ResourcePool
     static constexpr size_t kCasterLayerBufferFirst = 25;
     static constexpr size_t kCoarseRasterQueue = kCasterLayerBufferFirst + 2 * VirtualShadowMapCasterLayerBindings::kBufferCount;
     static constexpr size_t kLODInitStaging = kCoarseRasterQueue + 1;
-    static constexpr size_t kBufferSlotCount = kLODInitStaging + 1;
+    static constexpr size_t kVoxelSwDepth = kLODInitStaging + 1;
+    static constexpr size_t kVoxelSwBin1x1 = kVoxelSwDepth + 1;
+    static constexpr size_t kVoxelSwBinMulti = kVoxelSwBin1x1 + 1;
+    static constexpr size_t kVoxelSwViewBases = kVoxelSwBinMulti + 1;
+    static constexpr size_t kVoxelSwTouchedPages = kVoxelSwViewBases + 1;
+    static constexpr size_t kVoxelSwIndirect = kVoxelSwTouchedPages + 1;
+    static constexpr size_t kBufferSlotCount = kVoxelSwIndirect + 1;
     enum class ReuseMode : uint8_t
     {
         // Host-visible uploads must wait for GPU completion before CPU overwrite.
@@ -688,6 +792,8 @@ struct VirtualShadowMaps::State
         std::shared_ptr<Buffer> cacheDiagnostics;
         std::shared_ptr<Buffer> coarseRasterQueue;
         std::shared_ptr<Buffer> hybridDepth, rasterHZB, hierarchyHZBQueue;
+        std::shared_ptr<Buffer> swVoxelDepth, swVoxelBin1x1, swVoxelBinMulti, swVoxelViewBases;
+        std::shared_ptr<Buffer> swVoxelTouchedPages, swVoxelIndirect;
         std::shared_ptr<virtual_shadow_map_detail::ShadowAtlas> staticAtlas;
         std::shared_ptr<Buffer> staticHZB, staticHZBJobs, clusterVisibility;
         std::shared_ptr<Buffer> lodContext, lodGroupStates, lodSelection, lodChanges, lodStatistics, lodInitStaging;
@@ -731,6 +837,9 @@ struct VirtualShadowMaps::State
         Buffer* previousPages = nullptr;
     } pendingReset;
     std::shared_ptr<StreamVoxelVSMRasterizer> voxelRasterizer;
+    bool useVoxelSwRaster = false;
+    virtual_shadow_map_detail::StreamVoxelVSMSwPush voxelSwLastPush{};
+    std::vector<ResourceLease> voxelSwLeases;
     VirtualShadowMapVoxelCasters voxelCasters;
     VirtualShadowMapStreamCandidateJob streamCandidateJob;
     std::function<Result<>()> finish;

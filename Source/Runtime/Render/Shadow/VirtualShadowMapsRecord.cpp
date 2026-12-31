@@ -33,6 +33,351 @@ namespace metallic::render {
 
 using namespace virtual_shadow_map_detail;
 
+namespace virtual_shadow_map_detail {
+
+Result<> ensureVSMVoxelSwPipelines(Device& device, bool sharedPhysicalPool,
+    std::shared_ptr<VSMVoxelSwPipelines>& target, std::string& log)
+{
+    if (target && target->device == &device && target->sharedPhysicalPool == sharedPhysicalPool &&
+        target->build && target->clear && target->raster1x1 && target->rasterMulti && target->merge) {
+        return {};
+    }
+    auto created = std::make_shared<VSMVoxelSwPipelines>();
+    created->device = &device;
+    created->sharedPhysicalPool = sharedPhysicalPool;
+
+    const std::vector<SlangMacroDefine> macros{
+        {"VSM_SHARED_PHYSICAL_POOL", sharedPhysicalPool ? "1" : "0"}};
+    auto compileEntry = [&](const char* entry, ShaderCompileResult& out) -> Result<> {
+        return ShaderRegistry::instance().getShader({
+            .moduleName = "Features/VirtualShadowMaps/StreamVoxelVSM",
+            .entryPointName = entry,
+            .searchPath = PROJECT_SOURCE_DIR "/Shaders",
+            .macroDefines = macros,
+        }, out.diagnostics).transform([&](auto value) { out = std::move(value); });
+    };
+
+    ShaderCompileResult buildSpv, clearSpv, r1x1Spv, rMultiSpv, mergeMsSpv, mergeFsSpv;
+    if (auto r = compileEntry("vsmVoxelSwBuildMain", buildSpv); !r) { log = buildSpv.diagnostics; return r; }
+    if (auto r = compileEntry("vsmVoxelSwClearMain", clearSpv); !r) { log = clearSpv.diagnostics; return r; }
+    if (auto r = compileEntry("vsmVoxelSwRaster1x1Main", r1x1Spv); !r) { log = r1x1Spv.diagnostics; return r; }
+    if (auto r = compileEntry("vsmVoxelSwRasterMultiMain", rMultiSpv); !r) { log = rMultiSpv.diagnostics; return r; }
+    if (auto r = compileEntry("vsmVoxelSwMergeMeshMain", mergeMsSpv); !r) { log = mergeMsSpv.diagnostics; return r; }
+    if (auto r = compileEntry("vsmVoxelSwMergeFragMain", mergeFsSpv); !r) { log = mergeFsSpv.diagnostics; return r; }
+
+    auto makeCompute = [&](const ShaderCompileResult& spv, const char* debugName,
+        std::unique_ptr<ShaderModule>& mod, std::unique_ptr<ComputePipeline>& pipe) -> Result<> {
+        auto m = ShaderRegistry::instance().getShaderModule(device, {.spirv = spv.spirv, .debugName = debugName});
+        if (!m) { return std::unexpected(m.error()); }
+        mod = std::move(*m);
+        auto p = ShaderRegistry::instance().getComputePipeline(device, {
+            .computeShader = {mod.get(), "main"},
+            .usesBindlessHeap = true,
+            .bindlessUserPushDataSize = sizeof(StreamVoxelVSMSwPush),
+        });
+        if (!p) { return std::unexpected(p.error()); }
+        pipe = std::move(*p);
+        return {};
+    };
+
+    if (auto r = makeCompute(buildSpv, "StreamVoxelVSM.vsmVoxelSwBuildMain", created->buildShader, created->build); !r) {
+        log = "VSM SW Voxel build pipeline creation failed"; return r;
+    }
+    if (auto r = makeCompute(clearSpv, "StreamVoxelVSM.vsmVoxelSwClearMain", created->clearShader, created->clear); !r) {
+        log = "VSM SW Voxel clear pipeline creation failed"; return r;
+    }
+    if (auto r = makeCompute(r1x1Spv, "StreamVoxelVSM.vsmVoxelSwRaster1x1Main", created->raster1x1Shader, created->raster1x1); !r) {
+        log = "VSM SW Voxel 1x1 raster pipeline creation failed"; return r;
+    }
+    if (auto r = makeCompute(rMultiSpv, "StreamVoxelVSM.vsmVoxelSwRasterMultiMain", created->rasterMultiShader, created->rasterMulti); !r) {
+        log = "VSM SW Voxel multi raster pipeline creation failed"; return r;
+    }
+
+    auto ms = ShaderRegistry::instance().getShaderModule(device, {.spirv = mergeMsSpv.spirv, .debugName = "StreamVoxelVSM.vsmVoxelSwMergeMeshMain"});
+    if (!ms) { log = "VSM SW Voxel merge mesh shader module failed"; return std::unexpected(ms.error()); }
+    created->mergeMeshShader = std::move(*ms);
+    auto fs = ShaderRegistry::instance().getShaderModule(device, {.spirv = mergeFsSpv.spirv, .debugName = "StreamVoxelVSM.vsmVoxelSwMergeFragMain"});
+    if (!fs) { log = "VSM SW Voxel merge fragment shader module failed"; return std::unexpected(fs.error()); }
+    created->mergeFragShader = std::move(*fs);
+
+    auto mergePipe = ShaderRegistry::instance().getGraphicsPipeline(device, {
+        .meshShader = {created->mergeMeshShader.get(), "main"},
+        .fragmentShader = {created->mergeFragShader.get(), "main"},
+        .depthStencilFormat = Format::D32Sfloat,
+        .rasterization = {.cullMode = CullMode::None},
+        .depthStencil = {
+            .depthTestEnable = true,
+            .depthWriteEnable = true,
+            .depthCompareOp = CompareOp::GreaterEqual,
+        },
+        .usesBindlessHeap = true,
+    });
+    if (!mergePipe) { log = "VSM SW Voxel merge graphics pipeline creation failed"; return std::unexpected(mergePipe.error()); }
+    created->merge = std::move(*mergePipe);
+
+    target = std::move(created);
+    return {};
+}
+
+Result<> recordVSMVoxelSwBuildAndRaster(
+    CommandBuffer& commands,
+    ResourceRegistry& registry,
+    std::vector<ResourceLease>& leases,
+    const std::shared_ptr<VSMVoxelSwPipelines>& pipelines,
+    const VirtualShadowMapVoxelCasters& voxels,
+    Buffer* projections,
+    Buffer* pages,
+    Buffer* statistics,
+    Buffer* owners,
+    Buffer& swDepth,
+    Buffer& swBin1x1,
+    Buffer& swBinMulti,
+    Buffer& swViewBases,
+    Buffer& swTouchedPages,
+    Buffer& swIndirect,
+    uint32_t pageHierarchyOffset,
+    uint32_t pageHierarchyLevelWords,
+    uint32_t clipmapCount,
+    uint32_t virtualPagesPerAxis,
+    uint32_t physicalPagesX,
+    uint32_t physicalPagesY,
+    uint32_t physicalPageCount,
+    uint32_t pageSize,
+    uint32_t totalPages,
+    uint32_t dirtyBitMask,
+    bool sharedPhysicalPool,
+    StreamVoxelVSMSwPush& outPush,
+    uint64_t& computeDispatches,
+    std::string& log)
+{
+    if (!pipelines || !pipelines->build || !voxels.valid() || projections == nullptr || pages == nullptr) {
+        return {};
+    }
+
+    leases.clear();
+    auto bindBuf = [&](Buffer* buf, uint32_t& outHandle) -> Result<> {
+        if (buf == nullptr) { outHandle = UINT32_MAX; return {}; }
+        auto lease = registry.storageBuffer(*buf);
+        if (!lease) { return std::unexpected(lease.error()); }
+        outHandle = lease->shaderIndex();
+        leases.push_back(std::move(*lease));
+        return {};
+    };
+
+    StreamVoxelVSMSwPush push{};
+    if (auto r = bindBuf(voxels.clusters, push.clustersBuffer); !r) { return r; }
+    if (auto r = bindBuf(voxels.bricks, push.bricksBuffer); !r) { return r; }
+    if (auto r = bindBuf(voxels.instances, push.instancesBuffer); !r) { return r; }
+    if (auto r = bindBuf(voxels.dynamicInstances, push.dynamicInstancesBuffer); !r) { return r; }
+    if (auto r = bindBuf(voxels.stats, push.voxelStatsBuffer); !r) { return r; }
+    if (auto r = bindBuf(voxels.assemblies, push.assembliesBuffer); !r) { return r; }
+    if (auto r = bindBuf(voxels.assemblyInstances, push.assemblyInstancesBuffer); !r) { return r; }
+    if (auto r = bindBuf(projections, push.projectionsBuffer); !r) { return r; }
+    if (auto r = bindBuf(pages, push.pagesBuffer); !r) { return r; }
+    if (auto r = bindBuf(statistics, push.statisticsBuffer); !r) { return r; }
+    if (auto r = bindBuf(owners, push.ownersBuffer); !r) { return r; }
+    if (auto r = bindBuf(&swDepth, push.swDepthBuffer); !r) { return r; }
+    if (auto r = bindBuf(&swBin1x1, push.swBin1x1Buffer); !r) { return r; }
+    if (auto r = bindBuf(&swBinMulti, push.swBinMultiBuffer); !r) { return r; }
+    if (auto r = bindBuf(&swViewBases, push.swViewBasesBuffer); !r) { return r; }
+    if (auto r = bindBuf(&swTouchedPages, push.swTouchedPagesBuffer); !r) { return r; }
+    if (auto r = bindBuf(&swIndirect, push.swIndirectBuffer); !r) { return r; }
+
+    push.pageHierarchyOffset = owners != nullptr ? pageHierarchyOffset : 0u;
+    push.pageHierarchyLevelWords = owners != nullptr ? pageHierarchyLevelWords : 0u;
+    push.clusterCount = voxels.clusterCount;
+    push.brickCount = voxels.brickCount;
+    push.staticInstanceCount = voxels.staticInstanceCount;
+    push.dynamicInstanceCapacity = voxels.dynamicInstanceCapacity;
+    push.assemblyCount = voxels.assemblyCount;
+    push.assemblyInstanceCount = voxels.assemblyInstanceCount;
+    push.totalPages = totalPages;
+    const uint32_t baseConfig =
+        (clipmapCount & 0xffu) |
+        ((virtualPagesPerAxis & 0xffu) << 8u) |
+        ((pageSize & 0xffu) << 16u) |
+        ((dirtyBitMask & 0xfu) << 24u) |
+        (sharedPhysicalPool ? 0x80000000u : 0u);
+    push.packedConfig = baseConfig;
+    push.packedPhysGrid = (physicalPagesX & 0xffffu) | ((physicalPagesY & 0xffffu) << 16u);
+    push.physicalPageCount = physicalPageCount;
+    push.bin1x1Capacity = kVSMVoxelSwBin1x1Capacity;
+    push.binMultiCapacity = kVSMVoxelSwBinMultiCapacity;
+    push.viewBasisCapacity = kVSMVoxelSwViewBasisCapacity;
+    outPush = push;
+
+    auto* frameCtx = RenderFrameContext::from(commands);
+    if (frameCtx != nullptr) { frameCtx->retain(pipelines); }
+    if (auto r = commands.retainResource(pipelines); !r) { return r; }
+    for (Buffer* buf : {voxels.clusters, voxels.bricks, voxels.instances,
+             voxels.dynamicInstances, voxels.stats, voxels.assemblies,
+             voxels.assemblyInstances, projections, pages, statistics, owners,
+             &swDepth, &swBin1x1, &swBinMulti, &swViewBases, &swTouchedPages, &swIndirect}) {
+        if (buf == nullptr) { continue; }
+        auto alloc = buf->retainAllocation();
+        if (frameCtx != nullptr) { frameCtx->retain(alloc); }
+        if (auto r = commands.retainResource(std::move(alloc)); !r) { return r; }
+    }
+    if (auto r = registry.bind(commands, leases); !r) {
+        log = "VSM SW Voxel: failed to bind compute descriptor leases";
+        return r;
+    }
+
+    commands.hostWriteBarrier();
+    const BufferBarrierDesc reuseBarriers[]{
+        {.buffer = &swBin1x1,
+            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite}},
+        {.buffer = &swBinMulti,
+            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite}},
+        {.buffer = &swViewBases,
+            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite}},
+        {.buffer = &swTouchedPages,
+            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}},
+        {.buffer = &swIndirect,
+            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}},
+    };
+    if (auto r = commands.synchronize({.buffers = reuseBarriers}); !r) { return r; }
+
+    // Phase 0: Clear swIndirect counters and touchedPageBits.
+    const uint32_t bitWords = (physicalPageCount + 31u) >> 5u;
+    const uint32_t phase0Groups = std::max(1u, (bitWords + 63u) >> 6u);
+    push.packedConfig = baseConfig | (0u << 28u);
+    if (auto r = commands.bindExecution(pipelines->build->execution(), &push, sizeof(push)); !r) { return r; }
+    if (auto r = commands.dispatch(phase0Groups, 1u, 1u); !r) { return r; }
+    ++computeDispatches;
+
+    const BufferBarrierDesc phase0Ready[]{
+        {.buffer = &swTouchedPages,
+            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite}},
+        {.buffer = &swIndirect,
+            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::ComputeShader | PipelineStageBits::DrawIndirect,
+                AccessBits::ShaderRead | AccessBits::ShaderWrite | AccessBits::IndirectRead}},
+    };
+    if (auto r = commands.synchronize({.buffers = phase0Ready}); !r) { return r; }
+
+    // Phase 1: Explicit StreamVoxelInstance[] dirty-page brick binning (GPU-gated to 0 WGs on clean frames).
+    if (push.staticInstanceCount > 0u && push.instancesBuffer != UINT32_MAX) {
+        push.packedConfig = baseConfig | (1u << 28u);
+        if (auto r = commands.bindExecution(pipelines->build->execution(), &push, sizeof(push)); !r) { return r; }
+        auto phase1Args = swIndirect.slice({80u, 12u});
+        if (!phase1Args) { return std::unexpected(phase1Args.error()); }
+        if (auto r = commands.dispatchIndirect(*phase1Args); !r) { return r; }
+        ++computeDispatches;
+    }
+
+    // Phase 2: Voxel-backed Nanite Assemblies (or dynamic proxy fallback), GPU-gated to 0 WGs on clean frames.
+    if ((push.assemblyInstanceCount > 0u && push.assembliesBuffer != UINT32_MAX &&
+         push.assemblyInstancesBuffer != UINT32_MAX) ||
+        (voxels.hasAssemblyProxies && push.dynamicInstancesBuffer != UINT32_MAX &&
+         push.voxelStatsBuffer != UINT32_MAX && push.dynamicInstanceCapacity > 0u)) {
+        push.packedConfig = baseConfig | (2u << 28u);
+        if (auto r = commands.bindExecution(pipelines->build->execution(), &push, sizeof(push)); !r) { return r; }
+        auto phase2Args = swIndirect.slice({96u, 12u});
+        if (!phase2Args) { return std::unexpected(phase2Args.error()); }
+        if (auto r = commands.dispatchIndirect(*phase2Args); !r) { return r; }
+        ++computeDispatches;
+    }
+
+    // Phase 3: Compact touchedPages list and finalize all 4 indirect command structs.
+    if (auto r = commands.synchronize({.buffers = phase0Ready}); !r) { return r; }
+    push.packedConfig = baseConfig | (3u << 28u);
+    if (auto r = commands.bindExecution(pipelines->build->execution(), &push, sizeof(push)); !r) { return r; }
+    if (auto r = commands.dispatch(1u, 1u, 1u); !r) { return r; }
+    ++computeDispatches;
+
+    // Publish binned work, compacted touched pages, and indirect args; synchronize swDepth for clear.
+    const BufferBarrierDesc preClearBarriers[]{
+        {.buffer = &swBin1x1,
+            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead}},
+        {.buffer = &swBinMulti,
+            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead}},
+        {.buffer = &swViewBases,
+            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead}},
+        {.buffer = &swTouchedPages,
+            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::ComputeShader | PipelineStageBits::PreRasterization, AccessBits::ShaderRead}},
+        {.buffer = &swIndirect,
+            .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+            .after = {PipelineStageBits::ComputeShader | PipelineStageBits::DrawIndirect | PipelineStageBits::PreRasterization,
+                AccessBits::ShaderRead | AccessBits::IndirectRead}},
+        {.buffer = &swDepth,
+            .before = {PipelineStageBits::AllCommands, AccessBits::MemoryRead | AccessBits::MemoryWrite},
+            .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite}},
+    };
+    if (auto r = commands.synchronize({.buffers = preClearBarriers}); !r) { return r; }
+
+    // Stage 2: Clear atomic uint32 swDepth ONLY for touched physical pages (0 WGs on clean frames).
+    push.packedConfig = baseConfig;
+    if (auto r = commands.bindExecution(pipelines->clear->execution(), &push, sizeof(push)); !r) { return r; }
+    auto clearArgs = swIndirect.slice({0u, 12u});
+    if (!clearArgs) { return std::unexpected(clearArgs.error()); }
+    if (auto r = commands.dispatchIndirect(*clearArgs); !r) { return r; }
+    ++computeDispatches;
+
+    const BufferBarrierDesc clearReady{
+        .buffer = &swDepth,
+        .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+        .after = {PipelineStageBits::ComputeShader, AccessBits::ShaderRead | AccessBits::ShaderWrite},
+    };
+    if (auto r = commands.synchronize({.buffers = {&clearReady, 1}}); !r) { return r; }
+
+    // Stage 3: Concurrent 1x1 + Dual-Wave32 Multi-texel brick DDA (commutative InterlockedMax).
+    if (auto r = commands.bindExecution(pipelines->raster1x1->execution(), &push, sizeof(push)); !r) { return r; }
+    auto args1x1 = swIndirect.slice({16u, 12u});
+    if (!args1x1) { return std::unexpected(args1x1.error()); }
+    if (auto r = commands.dispatchIndirect(*args1x1); !r) { return r; }
+    ++computeDispatches;
+
+    if (auto r = commands.bindExecution(pipelines->rasterMulti->execution(), &push, sizeof(push)); !r) { return r; }
+    auto argsMulti = swIndirect.slice({32u, 12u});
+    if (!argsMulti) { return std::unexpected(argsMulti.error()); }
+    if (auto r = commands.dispatchIndirect(*argsMulti); !r) { return r; }
+    ++computeDispatches;
+
+    // Publish swDepth for the D32Sfloat merge fragment shader inside beginRendering.
+    const BufferBarrierDesc publishMerge{
+        .buffer = &swDepth,
+        .before = {PipelineStageBits::ComputeShader, AccessBits::ShaderWrite},
+        .after = {PipelineStageBits::FragmentShader, AccessBits::ShaderRead},
+    };
+    return commands.synchronize({.buffers = {&publishMerge, 1}});
+}
+
+Result<> recordVSMVoxelSwMerge(
+    CommandBuffer& commands,
+    ResourceRegistry& registry,
+    const std::vector<ResourceLease>& leases,
+    const VSMVoxelSwPipelines& pipelines,
+    const StreamVoxelVSMSwPush& push,
+    Buffer& swIndirect,
+    uint64_t& meshDraws,
+    std::string& log)
+{
+    if (!pipelines.merge) { return {}; }
+    if (auto r = registry.bind(commands, leases); !r) {
+        log = "VSM SW Voxel: failed to bind merge descriptor leases";
+        return r;
+    }
+    if (auto r = commands.bindExecution(pipelines.merge->execution(), &push, sizeof(push)); !r) { return r; }
+    auto mergeArgs = swIndirect.slice({48u, 12u});
+    if (!mergeArgs) { return std::unexpected(mergeArgs.error()); }
+    if (auto r = commands.drawMeshTasksIndirect(*mergeArgs); !r) { return r; }
+    ++meshDraws;
+    return {};
+}
+
+} // namespace virtual_shadow_map_detail
+
 Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device, CommandBuffer& commands,
     TextureView& depth, const ViewConstants& view, const VirtualShadowMapLight& inputLight,
     const VirtualShadowMapCasterResources& casters, std::span<const scene::RenderMaterial> materials,
@@ -1848,22 +2193,114 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
     const VirtualShadowMapVoxelCasters voxelCasters = casters.voxelCasters;
     std::shared_ptr<StreamVoxelVSMRasterizer> voxelRasterizer;
     if (enabled && voxelCasters.valid()) {
-        if (!voxelRasterizer_ || voxelRasterizerSharedPool_ != sharedPhysicalPool) {
-            auto created = std::make_shared<StreamVoxelVSMRasterizer>();
-            std::string voxInitLog;
-            if (auto r = created->initialize(device, state->registry, sharedPhysicalPool, 524288u, voxInitLog); !r) {
-                log = "VSM Nanite Voxel rasterizer initialize failed: " + voxInitLog;
+        const uint32_t swScratchCapacity = std::min(kVSMVoxelSwMaxPhysicalPages,
+            hybridScratchPageCount(push.physicalPageCount, push.pageSize));
+        const bool canUseVoxelSwRaster = caps.computeSubgroupBallotArithmetic &&
+            caps.computeSubgroupShuffle &&
+            caps.subgroupSize == 32u &&
+            push.physicalPageCount <= swScratchCapacity &&
+            voxelCasters.brickCount < (1u << 24u);
+        if (canUseVoxelSwRaster) {
+            std::string swInitLog;
+            if (auto r = ensureVSMVoxelSwPipelines(device, sharedPhysicalPool, state->programs->voxelSw, swInitLog); !r) {
+                log = "VSM SW Nanite Voxel rasterizer initialize failed: " + swInitLog;
                 return std::unexpected(r.error());
             }
-            voxelRasterizer_ = std::move(created);
-            voxelRasterizerSharedPool_ = sharedPhysicalPool;
+            const BufferDesc swDepthDesc{
+                .size = uint64_t(push.physicalPageCount) * push.pageSize * push.pageSize * sizeof(uint32_t),
+                .structureStride = sizeof(uint32_t),
+                .usage = BufferUsageBits::Storage,
+                .memoryLocation = MemoryLocation::Device,
+                .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute};
+            const BufferDesc swBin1x1Desc{
+                .size = uint64_t(kVSMVoxelSwBin1x1Capacity) * 16u,
+                .structureStride = 16u,
+                .usage = BufferUsageBits::Storage,
+                .memoryLocation = MemoryLocation::Device,
+                .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute};
+            const BufferDesc swBinMultiDesc{
+                .size = uint64_t(kVSMVoxelSwBinMultiCapacity) * 16u,
+                .structureStride = 16u,
+                .usage = BufferUsageBits::Storage,
+                .memoryLocation = MemoryLocation::Device,
+                .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute};
+            const BufferDesc swViewBasesDesc{
+                .size = uint64_t(kVSMVoxelSwViewBasisCapacity) * 64u,
+                .structureStride = 64u,
+                .usage = BufferUsageBits::Storage,
+                .memoryLocation = MemoryLocation::Device,
+                .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute};
+            const uint32_t bitWords = (push.physicalPageCount + 31u) >> 5u;
+            const BufferDesc swTouchedDesc{
+                .size = uint64_t(bitWords + push.physicalPageCount) * sizeof(uint32_t),
+                .structureStride = sizeof(uint32_t),
+                .usage = BufferUsageBits::Storage,
+                .memoryLocation = MemoryLocation::Device,
+                .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute};
+            const BufferDesc swIndirectDesc{
+                .size = 32u * sizeof(uint32_t),
+                .structureStride = sizeof(uint32_t),
+                .usage = BufferUsageBits::Storage | BufferUsageBits::Indirect | BufferUsageBits::TransferSource,
+                .memoryLocation = MemoryLocation::Device,
+                .queueAccess = QueueAccessBits::Graphics | QueueAccessBits::Compute};
+
+            if (sharedPhysicalPool) {
+                auto acquireSharedSw = [&](std::shared_ptr<Buffer>& slot, const BufferDesc& desc) -> Result<> {
+                    if (!slot || slot->desc().size < desc.size) {
+                        auto created = device.createBuffer(desc);
+                        if (!created) { return std::unexpected(created.error()); }
+                        slot = std::move(*created);
+                    }
+                    return {};
+                };
+                if (auto r = acquireSharedSw(poolFrame->storage->swVoxelDepth, swDepthDesc); !r) { return std::unexpected(r.error()); }
+                if (auto r = acquireSharedSw(poolFrame->storage->swVoxelBin1x1, swBin1x1Desc); !r) { return std::unexpected(r.error()); }
+                if (auto r = acquireSharedSw(poolFrame->storage->swVoxelBinMulti, swBinMultiDesc); !r) { return std::unexpected(r.error()); }
+                if (auto r = acquireSharedSw(poolFrame->storage->swVoxelViewBases, swViewBasesDesc); !r) { return std::unexpected(r.error()); }
+                state->resources->swVoxelDepth = poolFrame->storage->swVoxelDepth;
+                state->resources->swVoxelBin1x1 = poolFrame->storage->swVoxelBin1x1;
+                state->resources->swVoxelBinMulti = poolFrame->storage->swVoxelBinMulti;
+                state->resources->swVoxelViewBases = poolFrame->storage->swVoxelViewBases;
+            } else {
+                auto dBuf = pool_->buffer(ResourcePool::kVoxelSwDepth, swDepthDesc, commands, completion, ResourcePool::ReuseMode::DeviceSequential);
+                if (!dBuf) { return std::unexpected(dBuf.error()); }
+                auto b1Buf = pool_->buffer(ResourcePool::kVoxelSwBin1x1, swBin1x1Desc, commands, completion, ResourcePool::ReuseMode::DeviceSequential);
+                if (!b1Buf) { return std::unexpected(b1Buf.error()); }
+                auto bmBuf = pool_->buffer(ResourcePool::kVoxelSwBinMulti, swBinMultiDesc, commands, completion, ResourcePool::ReuseMode::DeviceSequential);
+                if (!bmBuf) { return std::unexpected(bmBuf.error()); }
+                auto vbBuf = pool_->buffer(ResourcePool::kVoxelSwViewBases, swViewBasesDesc, commands, completion, ResourcePool::ReuseMode::DeviceSequential);
+                if (!vbBuf) { return std::unexpected(vbBuf.error()); }
+                state->resources->swVoxelDepth = std::move(*dBuf);
+                state->resources->swVoxelBin1x1 = std::move(*b1Buf);
+                state->resources->swVoxelBinMulti = std::move(*bmBuf);
+                state->resources->swVoxelViewBases = std::move(*vbBuf);
+            }
+            auto tpBuf = pool_->buffer(ResourcePool::kVoxelSwTouchedPages, swTouchedDesc, commands, completion, ResourcePool::ReuseMode::DeviceSequential);
+            if (!tpBuf) { return std::unexpected(tpBuf.error()); }
+            auto indBuf = pool_->buffer(ResourcePool::kVoxelSwIndirect, swIndirectDesc, commands, completion, ResourcePool::ReuseMode::DeviceSequential);
+            if (!indBuf) { return std::unexpected(indBuf.error()); }
+            state->resources->swVoxelTouchedPages = std::move(*tpBuf);
+            state->resources->swVoxelIndirect = std::move(*indBuf);
+            state->useVoxelSwRaster = true;
+            state->voxelCasters = voxelCasters;
+        } else {
+            if (!voxelRasterizer_ || voxelRasterizerSharedPool_ != sharedPhysicalPool) {
+                auto created = std::make_shared<StreamVoxelVSMRasterizer>();
+                std::string voxInitLog;
+                if (auto r = created->initialize(device, state->registry, sharedPhysicalPool, 524288u, voxInitLog); !r) {
+                    log = "VSM Nanite Voxel rasterizer initialize failed: " + voxInitLog;
+                    return std::unexpected(r.error());
+                }
+                voxelRasterizer_ = std::move(created);
+                voxelRasterizerSharedPool_ = sharedPhysicalPool;
+            }
+            voxelRasterizer = voxelRasterizer_;
+            if (auto* frameCtx = RenderFrameContext::from(commands)) {
+                frameCtx->retain(voxelRasterizer);
+            }
+            state->voxelRasterizer = voxelRasterizer;
+            state->voxelCasters = voxelCasters;
         }
-        voxelRasterizer = voxelRasterizer_;
-        if (auto* frameCtx = RenderFrameContext::from(commands)) {
-            frameCtx->retain(voxelRasterizer);
-        }
-        state->voxelRasterizer = voxelRasterizer;
-        state->voxelCasters = voxelCasters;
     }
     const VirtualShadowMapAdaptivePatchCasters adaptivePatchCasters = casters.adaptivePatchCasters;
     std::shared_ptr<StreamPatchVSMRasterizer> patchShadowRasterizer;
@@ -2129,41 +2566,71 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
                 if (auto r = syncTicketBuffers(); !r) { return r; }
             }
             StreamVoxelVSMInputs voxelVsmInputs{};
-            const bool renderVsmVoxels = enabled && voxelRasterizer && voxelCasters.valid();
-            if (renderVsmVoxels) {
+            const bool renderVsmVoxelsSw = enabled && state->useVoxelSwRaster && voxelCasters.valid();
+            const bool renderVsmVoxelsHw = enabled && !renderVsmVoxelsSw && voxelRasterizer && voxelCasters.valid();
+            if (renderVsmVoxelsSw || renderVsmVoxelsHw) {
                 const uint32_t paddedAxis = std::bit_ceil(std::max(1u, push.virtualPagesPerAxis));
                 const uint32_t voxPageHierarchyLevelWords = 4u + (paddedAxis * paddedAxis - 1u) / 3u;
                 const uint32_t voxPageHierarchyOffset = push.physicalPageCount * 2u + push.totalPages +
                     (push.totalPages + 255u) / 256u + (push.totalPages + 31u) / 32u +
                     (receiverMask ? push.totalPages * 2u : 0u);
-                voxelVsmInputs = StreamVoxelVSMInputs{
-                    .voxels = voxelCasters,
-                    .projections = state->resources->buffers[5].get(),
-                    .pages = state->resources->buffers[1].get(),
-                    .statistics = !staticPass ? state->resources->buffers[4].get() : nullptr,
-                    .owners = (dirtyPageHierarchy && !staticPass) ? state->resources->buffers[9].get() : nullptr,
-                    .pageHierarchyOffset = voxPageHierarchyOffset,
-                    .pageHierarchyLevelWords = voxPageHierarchyLevelWords,
-                    .clipmapCount = push.clipmapCount,
-                    .virtualPagesPerAxis = push.virtualPagesPerAxis,
-                    .physicalPagesX = push.physicalPagesX,
-                    .physicalPagesY = push.physicalPagesY,
-                    .physicalPageCount = push.physicalPageCount,
-                    .pageSize = push.pageSize,
-                    .totalPages = push.totalPages,
-                    .dirtyBitMask = staticPass ? 8u : 2u,
-                    .sharedPhysicalPool = sharedPhysicalPool,
-                };
-                rasterGpu.next("VSM build Nanite Voxel quads");
-                std::string voxBuildLog;
-                if (auto r = voxelRasterizer->recordBuildWork(commands, voxelVsmInputs, voxBuildLog); !r) {
-                    spdlog::error("[VirtualShadowMaps] VSM Voxel build work failed: {}", voxBuildLog);
-                    return std::unexpected(r.error());
+                if (renderVsmVoxelsSw) {
+                    rasterGpu.next("VSM SW Nanite Voxel DDA");
+                    std::string voxSwLog;
+                    if (auto r = recordVSMVoxelSwBuildAndRaster(
+                            commands, *state->registry, state->voxelSwLeases, state->programs->voxelSw,
+                            voxelCasters,
+                            state->resources->buffers[5].get(),
+                            state->resources->buffers[1].get(),
+                            !staticPass ? state->resources->buffers[4].get() : nullptr,
+                            (dirtyPageHierarchy && !staticPass) ? state->resources->buffers[9].get() : nullptr,
+                            *state->resources->swVoxelDepth,
+                            *state->resources->swVoxelBin1x1,
+                            *state->resources->swVoxelBinMulti,
+                            *state->resources->swVoxelViewBases,
+                            *state->resources->swVoxelTouchedPages,
+                            *state->resources->swVoxelIndirect,
+                            voxPageHierarchyOffset, voxPageHierarchyLevelWords,
+                            push.clipmapCount, push.virtualPagesPerAxis,
+                            push.physicalPagesX, push.physicalPagesY, push.physicalPageCount,
+                            push.pageSize, push.totalPages, staticPass ? 8u : 2u, sharedPhysicalPool,
+                            state->voxelSwLastPush, computeDispatches, voxSwLog); !r) {
+                        spdlog::error("[VirtualShadowMaps] VSM SW Voxel build/DDA failed: {}", voxSwLog);
+                        return std::unexpected(r.error());
+                    }
+                    if (auto r = state->registry->bind(commands, state->leases); !r) {
+                        return std::unexpected(r.error());
+                    }
+                } else {
+                    voxelVsmInputs = StreamVoxelVSMInputs{
+                        .voxels = voxelCasters,
+                        .projections = state->resources->buffers[5].get(),
+                        .pages = state->resources->buffers[1].get(),
+                        .statistics = !staticPass ? state->resources->buffers[4].get() : nullptr,
+                        .owners = (dirtyPageHierarchy && !staticPass) ? state->resources->buffers[9].get() : nullptr,
+                        .pageHierarchyOffset = voxPageHierarchyOffset,
+                        .pageHierarchyLevelWords = voxPageHierarchyLevelWords,
+                        .clipmapCount = push.clipmapCount,
+                        .virtualPagesPerAxis = push.virtualPagesPerAxis,
+                        .physicalPagesX = push.physicalPagesX,
+                        .physicalPagesY = push.physicalPagesY,
+                        .physicalPageCount = push.physicalPageCount,
+                        .pageSize = push.pageSize,
+                        .totalPages = push.totalPages,
+                        .dirtyBitMask = staticPass ? 8u : 2u,
+                        .sharedPhysicalPool = sharedPhysicalPool,
+                    };
+                    rasterGpu.next("VSM build Nanite Voxel quads");
+                    std::string voxBuildLog;
+                    if (auto r = voxelRasterizer->recordBuildWork(commands, voxelVsmInputs, voxBuildLog); !r) {
+                        spdlog::error("[VirtualShadowMaps] VSM Voxel build work failed: {}", voxBuildLog);
+                        return std::unexpected(r.error());
+                    }
+                    if (auto r = state->registry->bind(commands, state->leases); !r) {
+                        return std::unexpected(r.error());
+                    }
+                    ++computeDispatches;
                 }
-                if (auto r = state->registry->bind(commands, state->leases); !r) {
-                    return std::unexpected(r.error());
-                }
-                ++computeDispatches;
             }
             StreamPatchVSMInputs patchVsmInputs{};
             const bool renderVsmPatches = enabled && !staticPass && patchShadowRasterizer && adaptivePatchCasters.valid();
@@ -2253,14 +2720,28 @@ Result<VirtualShadowMapResult> VirtualShadowMaps::recordInternal(Device& device,
                         ++meshDraws;
                     }
                 }
-                if (mainPass && renderVsmVoxels) {
-                    rasterGpu.next("VSM raster Nanite Voxels");
-                    std::string voxDrawLog;
-                    if (auto r = voxelRasterizer->recordDraw(commands, voxelVsmInputs, voxDrawLog); !r) {
-                        spdlog::error("[VirtualShadowMaps] VSM Voxel draw failed: {}", voxDrawLog);
-                        return std::unexpected(r.error());
+                if (mainPass && (renderVsmVoxelsSw || renderVsmVoxelsHw)) {
+                    if (renderVsmVoxelsSw) {
+                        rasterGpu.next("VSM merge SW Nanite Voxels");
+                        std::string voxMergeLog;
+                        if (auto r = recordVSMVoxelSwMerge(
+                                commands, *state->registry, state->voxelSwLeases, *state->programs->voxelSw,
+                                state->voxelSwLastPush, *state->resources->swVoxelIndirect, meshDraws, voxMergeLog); !r) {
+                            spdlog::error("[VirtualShadowMaps] VSM SW Voxel merge failed: {}", voxMergeLog);
+                            return std::unexpected(r.error());
+                        }
+                        if (auto r = state->registry->bind(commands, state->leases); !r) {
+                            return std::unexpected(r.error());
+                        }
+                    } else {
+                        rasterGpu.next("VSM raster Nanite Voxels");
+                        std::string voxDrawLog;
+                        if (auto r = voxelRasterizer->recordDraw(commands, voxelVsmInputs, voxDrawLog); !r) {
+                            spdlog::error("[VirtualShadowMaps] VSM Voxel draw failed: {}", voxDrawLog);
+                            return std::unexpected(r.error());
+                        }
+                        ++meshDraws;
                     }
-                    ++meshDraws;
                 }
                 if (mainPass && renderVsmPatches) {
                     rasterGpu.next("VSM raster Adaptive Displaced Patches");

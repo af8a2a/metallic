@@ -41,7 +41,10 @@ struct VSMProjectionReceiver
     bool valid;
     float searchLength;
     float3 normal;
+#if VSM_ONE_PASS_PROJECTION
     VSMReceiverFootprint footprint;
+    bool hasFootprint;
+#endif
     bool hasNormal;
 #if VSM_ONE_PASS_PROJECTION && VSM_WORKLOAD_DIAGNOSTICS
     uint normalUses;
@@ -151,7 +154,6 @@ bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
         VSMReceiverBasis basis = vsmMakeReceiverBasis(view);
         receiver.normal = vsmReceiverNormal(int2(id.xy), basis, depth, position, linearDepth);
 #endif
-        receiver.footprint = vsmReceiverFootprint(position, receiver.normal, linearDepth, basis, push);
         receiver.hasNormal = true;
     }
 #if VSM_ONE_PASS_PROJECTION && VSM_WORKLOAD_DIAGNOSTICS
@@ -162,6 +164,10 @@ bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
     float ndotl = 0.0;
 #if !VSM_ONE_PASS_PROJECTION || VSM_ONE_PASS_DIR_FILTER_MODE != -3
     if (kDirectionalOnly || (!kLocalHardOnly && push.lightType == 0u)) {
+        // Directional geometric backface early-out runs BEFORE vsmReceiverFootprint,
+        // clipmap level selection, page-table lookups, and PCF/SMRT filtering.
+        // Preserves the exact -max(sin(angularRadius), 0.1) threshold on camera-facing
+        // depth-buffer normals so double-sided foliage and shadow test parity stay intact.
         toLight = normalize(proj0.rowZ.xyz);
         float sinAlpha = max(sin(push.angularRadius), 0.1);
         ndotl = dot(normal, toLight);
@@ -171,9 +177,30 @@ bool vsmProjectReceiverCore<let kDirectionalOnly : bool, let kLocalHardOnly : bo
         }
     }
 #endif
+#if VSM_ONE_PASS_PROJECTION
+    if (!receiver.hasFootprint) {
+#if VSM_PROJECTION_USES_DEPTH_TILE
+        VSMReceiverBasis basis = gVsmTileBasis;
+#else
+        ViewConstants view = resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(push.view))[0];
+        VSMReceiverBasis basis = vsmMakeReceiverBasis(view);
+#endif
+        receiver.footprint = vsmReceiverFootprint(position, receiver.normal, linearDepth, basis, push);
+        receiver.hasFootprint = true;
+    }
+    VSMReceiverFootprint receiverFootprint = receiver.footprint;
+#else
+#if VSM_PROJECTION_USES_DEPTH_TILE
+    VSMReceiverBasis fpBasis = gVsmTileBasis;
+#else
+    ViewConstants fpView = resolveUniform(ResourceHandle<StructuredBuffer<ViewConstants>>(push.view))[0];
+    VSMReceiverBasis fpBasis = vsmMakeReceiverBasis(fpView);
+#endif
+    VSMReceiverFootprint receiverFootprint = vsmReceiverFootprint(position, normal, linearDepth, fpBasis, push);
+#endif
     StructuredBuffer<uint4> pages = resolveUniform(ResourceHandle<StructuredBuffer<uint4>>(push.pages));
     uint receiverLevel = vsmReceiverLevel(position, projections, push,
-        vsmProjectedReceiverFootprint(position, receiver.footprint, proj0, push), useGroupCache);
+        vsmProjectedReceiverFootprint(position, receiverFootprint, proj0, push), useGroupCache);
     uint selectedLevel = push.clipmapCount;
     uint firstLevel = 0xffffffffu;
     uint physicalPage = 0xffffffffu;
@@ -543,6 +570,21 @@ void vsmProjectMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, ui
     id.xy = vsmMortonPixel(id.xy);
     VSMProjectionReceiver receiver;
     if (!vsmLoadProjectionReceiverFromTile(id.xy, push, receiver)) { return; }
+    // Whole-wave sky / invalid-receiver fast-out: avoids entering projection core
+    // and wave-reduction statistics when all active lanes in the Morton wave are background.
+    if (WaveActiveAllTrue(!receiver.valid)) {
+        if ((push.projectionFlags & kVSMProjectionSkipStatistics) == 0u) {
+            uint skyCount = WaveActiveCountBits(true);
+            if (WaveIsFirstLane()) {
+                RWStructuredBuffer<uint> statistics = resolveUniform(ResourceHandle<RWStructuredBuffer<uint>>(push.statistics));
+                InterlockedAdd(statistics[8], skyCount);
+            }
+        }
+        if (VSM_DIRECTIONAL_PROJECTION != 0 || !vsmSharedPointLayer(push) || push.projectionFace == 0u) {
+            vsmStoreProjection(id.xy, push, 1.0, float4(0.0, 0.0, 0.0, 1.0));
+        }
+        return;
+    }
     uint3 counts = uint3(0u);
 #if VSM_OPTIMIZE_PROJECTION_STATISTICS
     uint projectionCounts = 0u;

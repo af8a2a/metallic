@@ -1187,7 +1187,7 @@ Result<> VirtualShadowMaps::recordBatched(VirtualShadowMapPhysicalPool& physical
     buildGpu.next("VSM build finalize");
     if (auto r = compute(finalize); !r) { return r; }
     const bool anyVsmVoxels = std::ranges::any_of(states, [](const auto& s) {
-        return s->push.enabled && s->voxelRasterizer && s->voxelCasters.valid();
+        return s->push.enabled && (s->useVoxelSwRaster || s->voxelRasterizer) && s->voxelCasters.valid();
     });
     const bool overlapRasterPrepare = !layered && !hybrid && !anyVsmVoxels && classify[0].empty() && historyHZB[0].empty() && !rasterFeedback;
     if (auto r = buffersReady(overlapRasterPrepare ? std::initializer_list<size_t>{1, 7} : std::initializer_list<size_t>{1},
@@ -1285,41 +1285,71 @@ Result<> VirtualShadowMaps::recordBatched(VirtualShadowMapPhysicalPool& physical
         std::vector<uint8_t> layerVoxelActive(states.size(), 0u);
         if (anyVsmVoxels) {
             bool ranAnyVoxelBuild = false;
-            rasterGpu.next("VSM build Nanite Voxel quads");
+            const bool anySwVoxels = std::ranges::any_of(states, [](const auto& s) {
+                return s->push.enabled && s->useVoxelSwRaster && s->voxelCasters.valid();
+            });
+            rasterGpu.next(anySwVoxels ? "VSM SW Nanite Voxel DDA" : "VSM build Nanite Voxel quads");
             for (size_t stateIdx = 0u; stateIdx < states.size(); ++stateIdx) {
-                const auto& st = *states[stateIdx];
-                if (!st.push.enabled || !st.voxelRasterizer || !st.voxelCasters.valid()) { continue; }
+                auto& st = *states[stateIdx];
+                if (!st.push.enabled || !st.voxelCasters.valid() || (!st.useVoxelSwRaster && !st.voxelRasterizer)) { continue; }
                 const uint32_t paddedAxis = std::bit_ceil(std::max(1u, st.push.virtualPagesPerAxis));
                 const uint32_t voxPageHierarchyLevelWords = 4u + (paddedAxis * paddedAxis - 1u) / 3u;
                 const uint32_t voxPageHierarchyOffset = st.push.physicalPageCount * 2u + st.push.totalPages +
                     (st.push.totalPages + 255u) / 256u + (st.push.totalPages + 31u) / 32u +
                     (st.programs->receiverMask ? st.push.totalPages * 2u : 0u);
-                layerVoxelInputs[stateIdx] = StreamVoxelVSMInputs{
-                    .voxels = st.voxelCasters,
-                    .projections = st.resources->buffers[5].get(),
-                    .pages = st.resources->buffers[1].get(),
-                    .statistics = !staticPass ? st.resources->buffers[4].get() : nullptr,
-                    .owners = (st.programs->dirtyPageHierarchy && !staticPass) ? st.resources->buffers[9].get() : nullptr,
-                    .pageHierarchyOffset = voxPageHierarchyOffset,
-                    .pageHierarchyLevelWords = voxPageHierarchyLevelWords,
-                    .clipmapCount = st.push.clipmapCount,
-                    .virtualPagesPerAxis = st.push.virtualPagesPerAxis,
-                    .physicalPagesX = st.push.physicalPagesX,
-                    .physicalPagesY = st.push.physicalPagesY,
-                    .physicalPageCount = st.push.physicalPageCount,
-                    .pageSize = st.push.pageSize,
-                    .totalPages = st.push.totalPages,
-                    .dirtyBitMask = staticPass ? 8u : 2u,
-                    .sharedPhysicalPool = true,
-                };
-                std::string voxBuildLog;
-                if (auto r = st.voxelRasterizer->recordBuildWork(commands, layerVoxelInputs[stateIdx], voxBuildLog); !r) {
-                    spdlog::error("[VirtualShadowMaps] Batched VSM Voxel build work failed: {}", voxBuildLog);
-                    return r;
+                if (st.useVoxelSwRaster) {
+                    std::string voxSwLog;
+                    if (auto r = recordVSMVoxelSwBuildAndRaster(
+                            commands, *st.registry, st.voxelSwLeases, st.programs->voxelSw,
+                            st.voxelCasters,
+                            st.resources->buffers[5].get(),
+                            st.resources->buffers[1].get(),
+                            !staticPass ? st.resources->buffers[4].get() : nullptr,
+                            (st.programs->dirtyPageHierarchy && !staticPass) ? st.resources->buffers[9].get() : nullptr,
+                            *st.resources->swVoxelDepth,
+                            *st.resources->swVoxelBin1x1,
+                            *st.resources->swVoxelBinMulti,
+                            *st.resources->swVoxelViewBases,
+                            *st.resources->swVoxelTouchedPages,
+                            *st.resources->swVoxelIndirect,
+                            voxPageHierarchyOffset, voxPageHierarchyLevelWords,
+                            st.push.clipmapCount, st.push.virtualPagesPerAxis,
+                            st.push.physicalPagesX, st.push.physicalPagesY, st.push.physicalPageCount,
+                            st.push.pageSize, st.push.totalPages, staticPass ? 8u : 2u, true,
+                            st.voxelSwLastPush, computeDispatches, voxSwLog); !r) {
+                        spdlog::error("[VirtualShadowMaps] Batched VSM SW Voxel build/DDA failed: {}", voxSwLog);
+                        return r;
+                    }
+                    layerVoxelActive[stateIdx] = 2u;
+                    ranAnyVoxelBuild = true;
+                } else {
+                    layerVoxelInputs[stateIdx] = StreamVoxelVSMInputs{
+                        .voxels = st.voxelCasters,
+                        .projections = st.resources->buffers[5].get(),
+                        .pages = st.resources->buffers[1].get(),
+                        .statistics = !staticPass ? st.resources->buffers[4].get() : nullptr,
+                        .owners = (st.programs->dirtyPageHierarchy && !staticPass) ? st.resources->buffers[9].get() : nullptr,
+                        .pageHierarchyOffset = voxPageHierarchyOffset,
+                        .pageHierarchyLevelWords = voxPageHierarchyLevelWords,
+                        .clipmapCount = st.push.clipmapCount,
+                        .virtualPagesPerAxis = st.push.virtualPagesPerAxis,
+                        .physicalPagesX = st.push.physicalPagesX,
+                        .physicalPagesY = st.push.physicalPagesY,
+                        .physicalPageCount = st.push.physicalPageCount,
+                        .pageSize = st.push.pageSize,
+                        .totalPages = st.push.totalPages,
+                        .dirtyBitMask = staticPass ? 8u : 2u,
+                        .sharedPhysicalPool = true,
+                    };
+                    std::string voxBuildLog;
+                    if (auto r = st.voxelRasterizer->recordBuildWork(commands, layerVoxelInputs[stateIdx], voxBuildLog); !r) {
+                        spdlog::error("[VirtualShadowMaps] Batched VSM Voxel build work failed: {}", voxBuildLog);
+                        return r;
+                    }
+                    layerVoxelActive[stateIdx] = 1u;
+                    ranAnyVoxelBuild = true;
+                    ++computeDispatches;
                 }
-                layerVoxelActive[stateIdx] = 1u;
-                ranAnyVoxelBuild = true;
-                ++computeDispatches;
             }
             if (ranAnyVoxelBuild) {
                 if (auto r = first.registry->bind(commands, frame.leases); !r) { return r; }
@@ -1391,16 +1421,29 @@ Result<> VirtualShadowMaps::recordBatched(VirtualShadowMapPhysicalPool& physical
             }
             if (mainPass && anyVsmVoxels) {
                 bool drewAnyVoxels = false;
-                rasterGpu.next("VSM raster Nanite Voxels");
+                const bool anySwMerge = std::ranges::any_of(layerVoxelActive, [](uint8_t v) { return v == 2u; });
+                rasterGpu.next(anySwMerge ? "VSM merge SW Nanite Voxels" : "VSM raster Nanite Voxels");
                 for (size_t stateIdx = 0u; stateIdx < states.size(); ++stateIdx) {
                     if (layerVoxelActive[stateIdx] == 0u) { continue; }
-                    std::string voxDrawLog;
-                    if (auto r = states[stateIdx]->voxelRasterizer->recordDraw(commands, layerVoxelInputs[stateIdx], voxDrawLog); !r) {
-                        spdlog::error("[VirtualShadowMaps] Batched VSM Voxel draw failed: {}", voxDrawLog);
-                        return r;
+                    if (layerVoxelActive[stateIdx] == 2u) {
+                        const auto& st = *states[stateIdx];
+                        std::string voxMergeLog;
+                        if (auto r = recordVSMVoxelSwMerge(
+                                commands, *st.registry, st.voxelSwLeases, *st.programs->voxelSw,
+                                st.voxelSwLastPush, *st.resources->swVoxelIndirect, meshDraws, voxMergeLog); !r) {
+                            spdlog::error("[VirtualShadowMaps] Batched VSM SW Voxel merge failed: {}", voxMergeLog);
+                            return r;
+                        }
+                        drewAnyVoxels = true;
+                    } else {
+                        std::string voxDrawLog;
+                        if (auto r = states[stateIdx]->voxelRasterizer->recordDraw(commands, layerVoxelInputs[stateIdx], voxDrawLog); !r) {
+                            spdlog::error("[VirtualShadowMaps] Batched VSM Voxel draw failed: {}", voxDrawLog);
+                            return r;
+                        }
+                        drewAnyVoxels = true;
+                        ++meshDraws;
                     }
-                    drewAnyVoxels = true;
-                    ++meshDraws;
                 }
                 if (drewAnyVoxels) {
                     if (auto r = first.registry->bind(commands, frame.leases); !r) { return r; }
@@ -1581,6 +1624,10 @@ VirtualShadowMapMemoryUsage VirtualShadowMapPhysicalPool::memoryUsage() const
             addBuffer(storage.hzbTable);
             addBuffer(storage.hybridDepth);
             addBuffer(storage.rasterHZB);
+            addBuffer(storage.swVoxelDepth);
+            addBuffer(storage.swVoxelBin1x1);
+            addBuffer(storage.swVoxelBinMulti);
+            addBuffer(storage.swVoxelViewBases);
             addBuffer(storage.metadata);
             addBuffer(storage.batchArguments);
             for (const auto& history : storage.historySlots) { addBuffer(history); }
