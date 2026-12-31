@@ -1017,13 +1017,25 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
                 effectiveAerialVolumeView != nullptr, fastPathAtmosphereCovers);
         }
         const auto materialGen = sceneResources_.materialGeneration();
+        const auto preBinningBinding = sceneResources_.materialBinding();
+        const auto materialValues = preBinningBinding
+            ? preBinningBinding->values()
+            : std::shared_ptr<const MaterialValueProgramSet>{};
+        const bool sparseProgramsPreBinning = boolProperty(context.properties(), "programBinning", true);
+        const bool preBinningHasTerrainLayers = materialGen != nullptr &&
+            anyMaterialsHaveTerrainLayers(materialGen->parameters());
+        const bool preBinningTerrainIsolated = !preBinningHasTerrainLayers ||
+            (sparseProgramsPreBinning && terrainFastPathProgram_.valid() &&
+                allTerrainLayerMaterialsUseTerrainOnlyBin(*materialGen, materialValues.get()));
+        const bool preBinningTerrainOnlyScene = terrainFastPathProgram_.valid() &&
+            materialGen != nullptr && allMaterialsTerrainOnly(materialGen->parameters());
         const bool fastPathTerrainLayersCompatible = !compiledFastPathNoTerrainLayers_ ||
-            (materialGen != nullptr && !anyMaterialsHaveTerrainLayers(materialGen->parameters()));
+            preBinningTerrainIsolated || preBinningTerrainOnlyScene;
         if (materialBinningEnabled(context.properties())) {
             CPUProfileScope binningProfile(profiler, "Record material binning");
             auto classificationProfile = context.profileScope("Material classification");
             std::string binningLog;
-            const bool sparsePrograms = boolProperty(context.properties(), "programBinning", true);
+            const bool sparsePrograms = sparseProgramsPreBinning;
             if (sparsePrograms) { updateMaterialProgramBins(); }
             const std::string binningModeName = stringProperty(context.properties(), "materialBinningMode", "auto");
             const MaterialBinningMode binningMode = binningModeName == "pixel"
@@ -1036,16 +1048,16 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
             const bool splitVoxelTile3Way = false;
             const bool hasVoxelProxies = deferredStream->voxelVisibleBricksBuffer != nullptr &&
                 deferredStream->voxel.hasDefinitions();
-            const bool terrainOnlyScene = terrainFastPathProgram_.valid() &&
-                materialGen != nullptr && allMaterialsTerrainOnly(materialGen->parameters());
+            const bool terrainOnlyScene = preBinningTerrainOnlyScene;
             const uint32_t baseBinCount = sparsePrograms ? uint32_t(materialProgramBins_.size()) : 0u;
             const uint32_t baseFgCount = baseBinCount > 1u ? (baseBinCount - 1u) : 0u;
             uint32_t programBinCapacity = sparsePrograms && dynamicMaterialParameters_
-                ? static_cast<uint32_t>(std::min<size_t>(materialInstanceProgramBins_.size() + 1,
-                    kMaterialClassCount + sceneResources_.materialBinding()->values()->programCount()))
+                ? static_cast<uint32_t>(std::max<size_t>(baseBinCount, std::min<size_t>(materialInstanceProgramBins_.size() + 1,
+                    kMaterialClassCount + 1u + sceneResources_.materialBinding()->values()->programCount())))
                 : 0u;
             if (hasVoxelProxies && sparsePrograms && fastPathEligiblePreBinning &&
-                fastPathTerrainLayersCompatible && !terrainOnlyScene && !compiledTerrainVirtualTexture_ &&
+                fastPathTerrainLayersCompatible && !terrainOnlyScene && !preBinningHasTerrainLayers &&
+                !compiledTerrainVirtualTexture_ &&
                 binningMode == MaterialBinningMode::ScalarizedPixel &&
                 push.width <= 65535u && push.height <= 65535u && baseFgCount >= 1u) {
                 uint32_t splitClassMask = 0u;
@@ -1459,24 +1471,42 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
         }
         bool useFastPath = false;
         bool useTerrainOnlyFastPath = false;
+        bool useTerrainBinFastPath = false;
         const auto postBinningMaterialGen = sceneResources_.materialGeneration();
+        const auto postBinningBinding = sceneResources_.materialBinding();
+        const auto postBinningValues = postBinningBinding
+            ? postBinningBinding->values()
+            : std::shared_ptr<const MaterialValueProgramSet>{};
+        const bool postBinningSparsePrograms = boolProperty(context.properties(), "programBinning", true);
+        const bool postBinningHasTerrainLayers = postBinningMaterialGen != nullptr &&
+            anyMaterialsHaveTerrainLayers(postBinningMaterialGen->parameters());
+        const bool postBinningTerrainIsolated = !postBinningHasTerrainLayers ||
+            (postBinningSparsePrograms && terrainFastPathProgram_.valid() && !splitVoxelMaterialBins &&
+                allTerrainLayerMaterialsUseTerrainOnlyBin(*postBinningMaterialGen, postBinningValues.get()));
+        const bool postBinningTerrainOnlyScene = terrainFastPathProgram_.valid() && !splitVoxelMaterialBins &&
+            postBinningMaterialGen != nullptr && allMaterialsTerrainOnly(postBinningMaterialGen->parameters());
         const bool postBinningTerrainLayersCompatible = !compiledFastPathNoTerrainLayers_ ||
-            (postBinningMaterialGen != nullptr && !anyMaterialsHaveTerrainLayers(postBinningMaterialGen->parameters()));
+            postBinningTerrainIsolated || postBinningTerrainOnlyScene;
         if (visibilityDeferred_ && fastPathEligiblePreBinning && postBinningTerrainLayersCompatible &&
             materialBins.arguments != nullptr &&
             (!compiledTerrainVirtualTexture_ || (terrainVT != nullptr && (terrainVT->initialized || terrainUpdate.has_value())))) {
             useFastPath = true;
             if (terrainFastPathProgram_.valid() && !splitVoxelMaterialBins) {
-                useTerrainOnlyFastPath = postBinningMaterialGen != nullptr &&
-                    allMaterialsTerrainOnly(postBinningMaterialGen->parameters());
+                useTerrainOnlyFastPath = postBinningTerrainOnlyScene;
+                useTerrainBinFastPath = postBinningSparsePrograms && std::any_of(
+                    materialProgramBins_.begin(), materialProgramBins_.end(),
+                    [](const ActiveMaterialProgramBin& bin) { return bin.terrainOnly; });
             }
         }
-        const bool fuseAerialInDeferred = useFastPath && !compiledExportLumenReceivers_;
-        const uint32_t fastPathMode = useTerrainOnlyFastPath ? 2u : (useFastPath ? (splitVoxelMaterialBins ? 3u : 1u) : 0u);
+        const bool fuseAerialInDeferred = useFastPath &&
+            (!compiledExportLumenReceivers_ || (!compiledExportLumenDiffuse_ && !compiledExportLumenSpecular_));
+        const uint32_t fastPathMode = useTerrainOnlyFastPath ? 2u
+            : (useFastPath ? (splitVoxelMaterialBins ? 3u : (useTerrainBinFastPath ? 4u : 1u)) : 0u);
         if (fastPathMode != lastDeferredFastPathMode_) {
             lastDeferredFastPathMode_ = fastPathMode;
-            spdlog::info("[ScenePathTracePass] Deferred fast-path specialization active={} terrainOnly={} voxelSplit={} pixelMode={} fusedAerial={} bins={}",
-                useFastPath, useTerrainOnlyFastPath, splitVoxelMaterialBins, materialBins.pixelMode, fuseAerialInDeferred, materialBins.binCount);
+            spdlog::info("[ScenePathTracePass] Deferred fast-path specialization active={} terrainOnly={} terrainBin={} noTerrainFast={} voxelSplit={} pixelMode={} fusedAerial={} bins={}",
+                useFastPath, useTerrainOnlyFastPath, useTerrainBinFastPath, compiledFastPathNoTerrainLayers_,
+                splitVoxelMaterialBins, materialBins.pixelMode, fuseAerialInDeferred, materialBins.binCount);
         }
         const bool useDeferredDebugView = visibilityDeferred_ && push.debugView != kScenePathTraceDebugViewFinal;
         if (useDeferredDebugView) {
@@ -1520,11 +1550,12 @@ Result<> ScenePathTracePass::executeProfiled(RenderGraphExecutionContext& contex
                             const bool isMixedSplitBin = splitVoxelThreeWay && bin >= baseBinCount + fgCount;
                             const uint32_t sourceBin = isMixedSplitBin ? (bin - fgCount * 2u)
                                 : (isVoxelSplitBin ? (bin - fgCount) : bin);
+                            const bool isTerrainOnlyBin = sparsePrograms && materialProgramBins_[sourceBin].terrainOnly;
                             ComputeKernel* executable = sparsePrograms
                                 ? materialProgramBins_[sourceBin].program
                                 : sourceBin < classifiedPrograms_.size() ? &classifiedPrograms_[sourceBin] : renderProgram;
                             if (useFastPath) {
-                                if (useTerrainOnlyFastPath && executable == &classifiedPrograms_[1] &&
+                                if ((useTerrainOnlyFastPath || isTerrainOnlyBin) && executable == &classifiedPrograms_[1] &&
                                     terrainFastPathProgram_.valid()) {
                                     executable = &terrainFastPathProgram_;
                                 } else {

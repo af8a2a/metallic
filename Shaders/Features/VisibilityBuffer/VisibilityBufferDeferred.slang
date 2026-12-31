@@ -71,6 +71,10 @@ const bool kDeferredOpaquePrimary = false;
 #define METALLIC_DEFERRED_TERRAIN_ONLY 0
 #endif
 
+#ifndef METALLIC_TERRAIN_VT
+#define METALLIC_TERRAIN_VT 0
+#endif
+
 #ifndef METALLIC_DEFERRED_LUMEN_RECEIVERS
 #define METALLIC_DEFERRED_LUMEN_RECEIVERS 0
 #endif
@@ -80,6 +84,21 @@ const bool kDeferredOpaquePrimary = false;
 #ifndef METALLIC_DEFERRED_LUMEN_DIFFUSE
 #define METALLIC_DEFERRED_LUMEN_DIFFUSE METALLIC_DEFERRED_LUMEN_RECEIVERS
 #endif
+#ifndef METALLIC_DEFERRED_LUMEN_AO_ALBEDO
+#define METALLIC_DEFERRED_LUMEN_AO_ALBEDO 0
+#endif
+#ifndef METALLIC_DEFERRED_LUMEN_SPECULAR
+#define METALLIC_DEFERRED_LUMEN_SPECULAR 0
+#endif
+#ifndef METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION
+#define METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION 0
+#endif
+#ifndef METALLIC_DEFERRED_SUBSURFACE_BUFFERS
+#define METALLIC_DEFERRED_SUBSURFACE_BUFFERS 0
+#endif
+
+#define METALLIC_DEFERRED_FUSE_AERIAL \
+    (METALLIC_DEFERRED_FAST_PATH && (!METALLIC_DEFERRED_LUMEN_RECEIVERS || (!METALLIC_DEFERRED_LUMEN_DIFFUSE && !METALLIC_DEFERRED_LUMEN_SPECULAR)))
 
 import VisibilityBufferLighting;
 using Metallic.VisibilityLighting;
@@ -91,15 +110,52 @@ using Metallic.VisibilityLighting;
 #define gUpscalerMotion resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float2>>>(kSceneUpscalerMotionOffset))
 #define gUpscalerDepth resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float>>>(kSceneUpscalerDepthOffset))
 
+// Direct byte offsets into SceneResourceParameters (verified by static_assert in ScenePathTracePassInternal.h)
+// so writing Lumen / SSS receiver outputs never materializes the full 416 B SceneResourceParameters struct.
+static const uint kDeferredBaseColorMetalnessOffset = 16u;
+static const uint kDeferredEmissiveOffset = 24u;
+static const uint kDeferredNoisyDiffuseOffset = 144u;
+static const uint kDeferredNoisySpecularOffset = 148u;
+static const uint kDeferredNormalCurrentOffset = 152u;
+static const uint kDeferredNormalPreviousOffset = 156u;
+static const uint kDeferredPositionCurrentOffset = 208u;
+static const uint kDeferredPositionPreviousOffset = 212u;
+
+[ForceInline]
+void clearDeferredLumenReceiversDirect(uint2 pixel)
+{
+#if METALLIC_DEFERRED_LUMEN_RECEIVERS
+#if METALLIC_DEFERRED_LUMEN_POSITION
+    resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float4>>>(kDeferredPositionCurrentOffset))[pixel] = 0.0f;
+#endif
+    resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float4>>>(kDeferredNormalCurrentOffset))[pixel] = 0.0f;
+#if METALLIC_DEFERRED_LUMEN_DIFFUSE
+    resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float4>>>(kDeferredBaseColorMetalnessOffset))[pixel] = 0.0f;
+#endif
+#if METALLIC_DEFERRED_LUMEN_AO_ALBEDO
+    resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float4>>>(kDeferredNoisyDiffuseOffset))[pixel] = 0.0f;
+#endif
+#if METALLIC_DEFERRED_LUMEN_SPECULAR
+    resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float4>>>(kDeferredNoisySpecularOffset))[pixel] = 0.0f;
+#endif
+#if METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION
+    resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float4>>>(kDeferredPositionPreviousOffset))[pixel] = 0.0f;
+#endif
+#endif
+#if METALLIC_DEFERRED_SUBSURFACE_BUFFERS
+    resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float4>>>(kDeferredNormalPreviousOffset))[pixel] = 0.0f;
+#endif
+}
+
 void shadeVisibilityPixel(uint2 pixel, ScenePathTracePush push, ViewConstants view, CameraRayBasis basis)
 {
     if (pixel.x >= push.width || pixel.y >= push.height) { return; }
-#if METALLIC_DEFERRED_FAST_PATH && !METALLIC_DEFERRED_LUMEN_RECEIVERS
+#if METALLIC_DEFERRED_FUSE_AERIAL
     if (resolveBuffer<StructuredBuffer<ShadowParameters>>(
             getSceneResourceParameterField<ResourceHandle<ByteAddressBuffer>>(kSceneShadowParametersOffset))[0].control.w != 0u) {
         float encoded = resolveUniform(getSceneResourceParameterField<ResourceHandle<Texture2D<float>>>(kSceneShadowVisibilityOffset)).Load(int3(pixel, 0));
         sceneOutput()[pixel] = float4(float3(encoded * encoded), 1.0);
-        clearDeferredLumenReceivers(pixel);
+        clearDeferredLumenReceiversDirect(pixel);
         return;
     }
 #endif
@@ -184,7 +240,7 @@ void shadeVisibilityPixel(uint2 pixel, ScenePathTracePush push, ViewConstants vi
             MATERIAL_CLASS == 1 ? 0 : (MATERIAL_CLASS == 2 ? 1 : -1),
             MATERIAL_CLASS >= 1 && MATERIAL_CLASS <= 3);
 #endif
-#if METALLIC_DEFERRED_FAST_PATH && !METALLIC_DEFERRED_LUMEN_RECEIVERS
+#if METALLIC_DEFERRED_FUSE_AERIAL
         {
             let envRes = getSceneResourceParameterField<EnvironmentResourceParameters>(kSceneEnvironmentOffset);
             let aerialVol = getResourceParameterField<SceneRealtimeResourceParameters, ResourceHandle<Texture3D<float4>>>(
@@ -197,31 +253,31 @@ void shadeVisibilityPixel(uint2 pixel, ScenePathTracePush push, ViewConstants vi
 #endif
     }
 #endif
-    if (kExportLumenReceivers) {
-        let resources = getSceneResourceParameters();
+#if METALLIC_DEFERRED_LUMEN_RECEIVERS
+    {
 #if METALLIC_DEFERRED_LUMEN_POSITION
-        resolveUniform(resources.positionCurrent)[pixel] = receiver.positionAndDepth;
+        resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float4>>>(kDeferredPositionCurrentOffset))[pixel] = receiver.positionAndDepth;
 #endif
-        resolveUniform(resources.normalCurrent)[pixel] = float4(receiver.normal, 0.0f);
+        resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float4>>>(kDeferredNormalCurrentOffset))[pixel] = float4(receiver.normal, 0.0f);
 #if METALLIC_DEFERRED_LUMEN_DIFFUSE
-        resolveUniform(resources.baseColorMetalness)[pixel] = float4(receiver.diffuse, 0.0f);
+        resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float4>>>(kDeferredBaseColorMetalnessOffset))[pixel] = float4(receiver.diffuse, 0.0f);
 #endif
 #if METALLIC_DEFERRED_LUMEN_AO_ALBEDO
-        resolveUniform(resources.noisyDiffuse)[pixel] = float4(receiver.diffuseAlbedo, receiver.positionAndDepth.w > 0.0f ? 1.0f : 0.0f);
+        resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float4>>>(kDeferredNoisyDiffuseOffset))[pixel] = float4(receiver.diffuseAlbedo, receiver.positionAndDepth.w > 0.0f ? 1.0f : 0.0f);
 #endif
 #if METALLIC_DEFERRED_LUMEN_SPECULAR
-        resolveUniform(resources.noisySpecular)[pixel] = receiver.specularAndRoughness;
+        resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float4>>>(kDeferredNoisySpecularOffset))[pixel] = receiver.specularAndRoughness;
 #endif
 #if METALLIC_DEFERRED_LUMEN_PREVIOUS_POSITION
-        resolveUniform(resources.positionPrevious)[pixel] = receiver.positionAndDepth.w > 0.0f && view.frame.y != 0u
+        resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float4>>>(kDeferredPositionPreviousOffset))[pixel] = receiver.positionAndDepth.w > 0.0f && view.frame.y != 0u
             ? float4(previousPosition, 1.0f) : 0.0f;
 #endif
     }
+#endif
 #if METALLIC_DEFERRED_SUBSURFACE_BUFFERS
     {
-        let resources = getSceneResourceParameters();
-        resolveUniform(resources.emissive)[pixel] = receiver.subsurfaceDiffuseAndRadius;
-        resolveUniform(resources.normalPrevious)[pixel] = receiver.subsurfaceNormalAndDepth;
+        resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float4>>>(kDeferredEmissiveOffset))[pixel] = receiver.subsurfaceDiffuseAndRadius;
+        resolveUniform(getSceneResourceParameterField<ResourceHandle<RWTexture2D<float4>>>(kDeferredNormalPreviousOffset))[pixel] = receiver.subsurfaceNormalAndDepth;
     }
 #endif
     sceneOutput()[pixel] = float4(encodeDeferredHdrColor(radiance, push), 1.0);

@@ -156,6 +156,16 @@ constexpr LumenReceiverOutput kLumenReceiverOutputs[] = {
         Format::RGBA16Sfloat, METALLIC_RESOURCE_MEMBER(SceneResourceParameters, noisySpecular), "exportLumenSpecular", false},
 };
 
+// Keep VisibilityBufferDeferred.slang direct SceneResourceParameters offsets verified at compile time.
+static_assert(offsetof(SceneResourceParameters, baseColorMetalness) == 16);
+static_assert(offsetof(SceneResourceParameters, emissive) == 24);
+static_assert(offsetof(SceneResourceParameters, noisyDiffuse) == 144);
+static_assert(offsetof(SceneResourceParameters, noisySpecular) == 148);
+static_assert(offsetof(SceneResourceParameters, normalCurrent) == 152);
+static_assert(offsetof(SceneResourceParameters, normalPrevious) == 156);
+static_assert(offsetof(SceneResourceParameters, positionCurrent) == 208);
+static_assert(offsetof(SceneResourceParameters, positionPrevious) == 212);
+
 auto lumenReceiverOutputs(const RenderGraphProperties& properties)
 {
     return std::span{kLumenReceiverOutputs} | std::views::filter([&properties](const LumenReceiverOutput& output) {
@@ -483,8 +493,12 @@ bool deferredAtmosphereFastPathCoversScene(
     const scene::Bounds& bounds,
     bool hasCloudShadowView);
 
+bool isTerrainOnlyMaterial(const SceneMaterialData& material);
 bool allMaterialsTerrainOnly(std::span<const SceneMaterialData> materials);
 bool anyMaterialsHaveTerrainLayers(std::span<const SceneMaterialData> materials);
+bool allTerrainLayerMaterialsUseTerrainOnlyBin(
+    const MaterialGeneration& generation,
+    const MaterialValueProgramSet* values);
 
 const RenderGraphProperties* numericProperty(const RenderGraphProperties& properties, const char* key);
 uint32_t uintProperty(
@@ -881,6 +895,7 @@ private:
         MaterialProgramKey key;
         ComputeKernel* program;
         std::optional<MaterialClosureFamily> family;
+        bool terrainOnly = false;
     };
     MaterialClosureClassification materialClosureClassification_;
     std::vector<ActiveMaterialProgramBin> materialProgramBins_;

@@ -122,6 +122,9 @@ void registerBuiltInRenderGraphPasses()
         []() { return builtin_pass::createLumenTemporalGatherPass(); });
     registerRenderGraphPassType("LumenShortRangeAOPass", "Trace screen-space horizons and bent normals for Lumen",
         []() { return builtin_pass::createLumenShortRangeAOPass(); });
+    registerRenderGraphPassType("ScreenSpaceDiffuseGIPass",
+        "Lightweight half-res 1-bounce screen-space diffuse GI, temporal filter, and bent-normal Short-Range AO composite",
+        []() { return builtin_pass::createScreenSpaceDiffuseGIPass(); });
     registerRenderGraphPassType("LumenSceneVisualizePass", "Visualize software Lumen scene geometry and Surface Cache coverage",
         []() { return builtin_pass::createLumenSceneVisualizePass(); });
     registerRenderGraphPassType("LumenProbeVisualizePass", "Visualize Lumen screen probes, ray sources and temporal history",

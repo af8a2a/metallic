@@ -74,6 +74,7 @@ std::unique_ptr<RenderGraphPass> createLumenScreenProbePlacementPass();
 std::unique_ptr<RenderGraphPass> createLumenScreenTraceSetupPass();
 std::unique_ptr<RenderGraphPass> createLumenTemporalGatherPass();
 std::unique_ptr<RenderGraphPass> createLumenShortRangeAOPass();
+std::unique_ptr<RenderGraphPass> createScreenSpaceDiffuseGIPass();
 std::unique_ptr<RenderGraphPass> createLumenSceneVisualizePass();
 std::unique_ptr<RenderGraphPass> createLumenProbeVisualizePass();
 std::unique_ptr<RenderGraphPass> createGroomDeformScalpPass();

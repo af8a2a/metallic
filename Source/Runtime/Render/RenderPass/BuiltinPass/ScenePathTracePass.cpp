@@ -126,9 +126,16 @@ Result<> ScenePathTracePass::compilePlan(const RenderGraphCompileContext& contex
     const auto* rigSub = context.subsystem<CharacterRigSubsystem>();
     const bool hasCharacterWrinkles = visibilityDeferred_ && rigSub != nullptr &&
         (rigSub->status().loaded || rigSub->dynamicWrinklesBuffer(compileScene) != nullptr);
-    const bool fastPathNoTerrainLayers = !usesTerrainVirtualTexture() &&
-        sceneResources_.materialGeneration() != nullptr &&
-        !anyMaterialsHaveTerrainLayers(sceneResources_.materialGeneration()->parameters());
+    const auto compileMaterialGen = sceneResources_.materialGeneration();
+    const bool compileHasTerrainLayers = compileMaterialGen != nullptr &&
+        anyMaterialsHaveTerrainLayers(compileMaterialGen->parameters());
+    // When programBinning is active and every terrain-layer material qualifies for the
+    // dedicated terrain-only bin (dispatched via terrainFastPathProgram_), keep non-terrain
+    // fast-path class shaders free of terrain-layer and TerrainVT code/VGPR bloat.
+    const bool fastPathNoTerrainLayers = compileMaterialGen != nullptr &&
+        (!compileHasTerrainLayers
+            ? (!usesTerrainVirtualTexture() || programBinning)
+            : (programBinning && allTerrainLayerMaterialsUseTerrainOnlyBin(*compileMaterialGen, valuePrograms.get())));
     // Plan equality covers path selection. Keep material identity and deferred
     // shader options separate from the pass-local path variant.
     const std::string shaderKey = std::string(moduleName) + "." + entryPointName +
@@ -646,6 +653,7 @@ Result<> ScenePathTracePass::compilePlan(const RenderGraphCompileContext& contex
         std::string overrideMaterialInclude;
         uint64_t closureProgramKey = 0;
         bool standaloneDeferredStage = false;
+        bool disableTerrainVirtualTexture = false;
         bool indirectBindable = false;
         bool isBaseJob = false;
         std::optional<OpenPBRWavefrontStage> wavefrontStage;
@@ -741,6 +749,7 @@ Result<> ScenePathTracePass::compilePlan(const RenderGraphCompileContext& contex
                     .extraDefines = std::move(fastDefines),
                     .bindings = &baseBindings,
                     .target = &fastProgram,
+                    .disableTerrainVirtualTexture = fastPathNoTerrainLayers,
                     .indirectBindable = deferredDgcIndirectBindable,
                 });
             }
@@ -970,6 +979,9 @@ Result<> ScenePathTracePass::compilePlan(const RenderGraphCompileContext& contex
                 }
             } else {
                 SceneShaderOptions jobShaderOptions = shaderOptions;
+                if (job.disableTerrainVirtualTexture) {
+                    jobShaderOptions.terrainVirtualTexture = false;
+                }
                 if (!job.overrideMaterialInclude.empty()) {
                     jobShaderOptions.customMaterials = true;
                     jobShaderOptions.materialInclude = job.overrideMaterialInclude;
@@ -2325,8 +2337,10 @@ Result<> ScenePathTracePass::ensureSplitVoxelFastPathPrograms(uint32_t classMask
         defines.push_back({"MATERIAL_CLASS", classStr.c_str()});
         defines.push_back({"METALLIC_DEFERRED_FAST_PATH", "1"});
         defines.push_back({job.isVoxel ? "METALLIC_DEFERRED_VOXEL_ONLY" : "METALLIC_DEFERRED_TRIANGLE_ONLY", "1"});
+        SceneShaderOptions splitShaderOptions = compiledShaderOptions_;
         if (compiledFastPathNoTerrainLayers_ || job.isVoxel) {
             defines.push_back({"METALLIC_DEFERRED_NO_TERRAIN_LAYERS", "1"});
+            splitShaderOptions.terrainVirtualTexture = false;
         }
         if (compiledExportLumenReceivers_) {
             defines.push_back({"METALLIC_DEFERRED_LUMEN_RECEIVERS", "1"});
@@ -2339,8 +2353,8 @@ Result<> ScenePathTracePass::ensureSplitVoxelFastPathPrograms(uint32_t classMask
         if (compiledExportLumenSpecular_) { defines.push_back({"METALLIC_DEFERRED_LUMEN_SPECULAR", "1"}); }
         if (compiledExportLumenDiffuseAlbedo_) { defines.push_back({"METALLIC_DEFERRED_LUMEN_AO_ALBEDO", "1"}); }
 
-        ShaderRequest request = makeSceneShaderRequest(shaderProgram, compiledShaderOptions_, defines);
-        const auto specializationConstants = sceneShaderSpecializationConstants(shaderProgram, compiledShaderOptions_, defines);
+        ShaderRequest request = makeSceneShaderRequest(shaderProgram, splitShaderOptions, defines);
+        const auto specializationConstants = sceneShaderSpecializationConstants(shaderProgram, splitShaderOptions, defines);
         applyPathTraceShaderPolicy(request, sourcePolicy);
         const auto hasDefine = [&](std::string_view key) {
             return std::any_of(request.defines.begin(), request.defines.end(),

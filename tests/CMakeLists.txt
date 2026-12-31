@@ -700,6 +700,7 @@ add_metallic_rhi_subsystem_tests(MetallicRHITestsLightingEnv
     rhi/SphericalHarmonicsTests.cpp
     rhi/ReGIRVirtualLightTests.cpp
     rhi/RadianceCacheTests.cpp
+    rhi/ScreenSpaceDiffuseGITests.cpp
 )
 
 add_metallic_rhi_subsystem_tests(MetallicRHITestsStreamingRT

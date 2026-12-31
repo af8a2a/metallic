@@ -75,19 +75,22 @@ bool deferredAtmosphereFastPathCoversScene(
     return true;
 }
 
+bool isTerrainOnlyMaterial(const SceneMaterialData& material)
+{
+    return material.terrainLayerBinding[0] != 0u &&
+        material.baseColorTexture.textureIndex == UINT32_MAX &&
+        material.metallicRoughnessTexture.textureIndex == UINT32_MAX &&
+        material.normalTexture.textureIndex == UINT32_MAX &&
+        material.occlusionTexture.textureIndex == UINT32_MAX &&
+        material.emissiveTexture.textureIndex == UINT32_MAX &&
+        material.specularTexture.textureIndex == UINT32_MAX &&
+        material.specularColorTexture.textureIndex == UINT32_MAX;
+}
+
 bool allMaterialsTerrainOnly(std::span<const SceneMaterialData> materials)
 {
     if (materials.empty()) { return false; }
-    return std::ranges::all_of(materials, [](const SceneMaterialData& material) {
-        return material.terrainLayerBinding[0] != 0u &&
-            material.baseColorTexture.textureIndex == UINT32_MAX &&
-            material.metallicRoughnessTexture.textureIndex == UINT32_MAX &&
-            material.normalTexture.textureIndex == UINT32_MAX &&
-            material.occlusionTexture.textureIndex == UINT32_MAX &&
-            material.emissiveTexture.textureIndex == UINT32_MAX &&
-            material.specularTexture.textureIndex == UINT32_MAX &&
-            material.specularColorTexture.textureIndex == UINT32_MAX;
-    });
+    return std::ranges::all_of(materials, isTerrainOnlyMaterial);
 }
 
 bool anyMaterialsHaveTerrainLayers(std::span<const SceneMaterialData> materials)
@@ -95,6 +98,27 @@ bool anyMaterialsHaveTerrainLayers(std::span<const SceneMaterialData> materials)
     return std::ranges::any_of(materials, [](const SceneMaterialData& material) {
         return material.terrainLayerBinding[0] != 0u;
     });
+}
+
+bool allTerrainLayerMaterialsUseTerrainOnlyBin(
+    const MaterialGeneration& generation,
+    const MaterialValueProgramSet* values)
+{
+    const auto& instances = generation.instances();
+    const auto& features = generation.features();
+    const auto& params = generation.parameters();
+    for (size_t index = 0; index < instances.size(); ++index) {
+        const auto& param = params[instances[index].parameterIndex];
+        if (param.terrainLayerBinding[0] == 0u) { continue; }
+        const uint32_t valueId = (values != nullptr && index < values->instances().size())
+            ? values->instances()[index].programId : 0u;
+        if (valueId != 0u ||
+            static_cast<uint32_t>(features[instances[index].parameterIndex].surfaceProgram) != 1u ||
+            !isTerrainOnlyMaterial(param)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace scene_path_trace_detail
@@ -204,8 +228,17 @@ RenderPassReflection ScenePathTracePass::reflect(const RenderGraphCompileContext
         toonMask.usage = toonMask.usage | TextureUsageBits::Sampled;
     }
     if (visibilityDeferred_ && boolProperty(properties(), "exportLumenReceivers", false)) {
+        const bool compactReceivers = boolProperty(properties(), "compactLumenReceivers", false);
         for (const auto& receiver : lumenReceiverOutputs(properties())) {
-            reflection.addTextureOutput(receiver.name, receiver.description).storageWrite().format = receiver.format;
+            Format fmt = receiver.format;
+            if (compactReceivers) {
+                if (std::string_view(receiver.name) == "lumenNormal") {
+                    fmt = Format::RGBA8Snorm;
+                } else if (std::string_view(receiver.name) == "lumenDiffuseAlbedo") {
+                    fmt = Format::RGBA8Unorm;
+                }
+            }
+            reflection.addTextureOutput(receiver.name, receiver.description).storageWrite().format = fmt;
         }
     }
     if (visibilityDeferred_ && boolProperty(properties(), "exportSubsurfaceBuffers", false)) {
@@ -520,6 +553,20 @@ Result<> ScenePathTracePass::prepare(const RenderGraphCompileContext& context, s
     const auto* recompileRigSub = context.subsystem<CharacterRigSubsystem>();
     const bool currentCharacterWrinkles = visibilityDeferred_ && recompileRigSub != nullptr &&
         (recompileRigSub->status().loaded || recompileRigSub->dynamicWrinklesBuffer(recompileScene) != nullptr);
+    const bool currentProgramBinning = visibilityDeferred_ && materialBinningEnabled(properties()) &&
+        boolProperty(properties(), "programBinning", true);
+    const auto* prepareResources = (preparedScene_ && preparedScene_->snapshot && preparedScene_->snapshot->pathTraceResources)
+        ? &(*preparedScene_->snapshot->pathTraceResources)
+        : &sceneResources_;
+    const auto prepareMaterialGen = prepareResources->materialGeneration();
+    const auto prepareBinding = prepareResources->materialBinding();
+    const auto prepareMaterialValues = prepareBinding
+        ? prepareBinding->values()
+        : std::shared_ptr<const MaterialValueProgramSet>{};
+    const bool currentFastPathNoTerrainLayers = prepareMaterialGen != nullptr &&
+        (!anyMaterialsHaveTerrainLayers(prepareMaterialGen->parameters())
+            ? (!usesTerrainVirtualTexture() || currentProgramBinning)
+            : (currentProgramBinning && allTerrainLayerMaterialsUseTerrainOnlyBin(*prepareMaterialGen, prepareMaterialValues.get())));
     // Resource-only graph rebuilds reuse compiled passes. Deferred compile-time
     // settings must rebuild their matching shader and descriptor variants.
     if (visibilityDeferred_ && programs_[static_cast<size_t>(PathTracePermutation::Base)].valid() &&
@@ -530,6 +577,7 @@ Result<> ScenePathTracePass::prepare(const RenderGraphCompileContext& context, s
             compiledStochasticFiltering_ != boolProperty(properties(), "stochasticTextureFiltering", false) ||
             compiledTerrainVirtualTexture_ != usesTerrainVirtualTexture() ||
             compiledTerrainVirtualTextureCompression_ != usesTerrainVirtualTextureCompression() ||
+            compiledFastPathNoTerrainLayers_ != currentFastPathNoTerrainLayers ||
             compiledExportUpscalerGuides_ != boolProperty(properties(), "exportUpscalerGuides", false) ||
             compiledExportLumenReceivers_ != boolProperty(properties(), "exportLumenReceivers", false) ||
             compiledExportLumenPosition_ != boolProperty(properties(), "exportLumenPosition", true) ||
@@ -1235,8 +1283,10 @@ void ScenePathTracePass::updateMaterialProgramBins()
             [program](const auto& entry) { return entry.kernel == program; })->key;
     };
     materialProgramBins_.clear();
-    materialProgramBins_.push_back({executableKey(&classifiedPrograms_[0]), &classifiedPrograms_[0], std::nullopt});
+    materialProgramBins_.push_back({executableKey(&classifiedPrograms_[0]), &classifiedPrograms_[0], std::nullopt, false});
     materialInstanceProgramBins_.resize(generation->instances().size());
+    const auto& params = generation->parameters();
+    const auto& values = sceneResources_.materialBinding()->values();
     for (size_t index = 0; index < generation->instances().size(); ++index) {
         const auto& instance = generation->instances()[index];
         const auto& features = generation->features()[instance.parameterIndex];
@@ -1244,7 +1294,6 @@ void ScenePathTracePass::updateMaterialProgramBins()
         auto* program = permutation < classifiedPrograms_.size() ? &classifiedPrograms_[permutation]
             : &programs_[static_cast<size_t>(PathTracePermutation::Base)];
         auto family = MaterialClosureFamily::OpenPBRCompositeClosure;
-        const auto& values = sceneResources_.materialBinding()->values();
         const auto valueId = values->instances()[index].programId;
         if (valueId != 0) {
             family = values->manifests()[valueId - 1].closureFamily;
@@ -1252,12 +1301,18 @@ void ScenePathTracePass::updateMaterialProgramBins()
                 program = &closurePrograms_[valueId];
             }
         }
+        // Isolate terrain-only dielectric materials into a dedicated bin so fast-path
+        // non-terrain dielectric/general meshes compile with METALLIC_DEFERRED_NO_TERRAIN_LAYERS=1
+        // and without TerrainVT VGPR bloat, while terrain dispatches terrainFastPathProgram_.
+        const bool terrainOnly = valueId == 0u &&
+            program == &classifiedPrograms_[1] &&
+            isTerrainOnlyMaterial(params[instance.parameterIndex]);
         const auto key = executableKey(program);
         auto found = std::find_if(materialProgramBins_.begin() + 1, materialProgramBins_.end(),
-            [&](const auto& bin) { return bin.key == key; });
+            [&](const auto& bin) { return bin.key == key && bin.terrainOnly == terrainOnly; });
         if (found == materialProgramBins_.end()) {
             materialInstanceProgramBins_[index] = uint32_t(materialProgramBins_.size());
-            materialProgramBins_.push_back({key, program, family});
+            materialProgramBins_.push_back({key, program, family, terrainOnly});
         } else { materialInstanceProgramBins_[index] = uint32_t(found - materialProgramBins_.begin()); }
     }
     std::vector<std::optional<MaterialClosureFamily>> families;

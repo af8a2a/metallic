@@ -37,7 +37,8 @@ public:
         depth.matchOutputExtent = false;
         auto& normal = reflection.addTextureInput("normal", "Current receiver world shading normal")
             .sampledRead();
-        normal.format = Format::RGBA16Sfloat;
+        // Accept both RGBA16Sfloat (default) and RGBA8Snorm (compactLumenReceivers).
+        normal.format = Format::Unknown;
         normal.matchOutputExtent = false;
         auto& raw = reflection.addTextureOutput("shortRangeAORaw", "Half-resolution packed world-space bent normal")
             .storageWrite().transient(RenderGraphInitialization::FullOverwrite);

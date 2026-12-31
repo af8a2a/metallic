@@ -159,7 +159,7 @@ void updateOccludedHorizonForStep(SliceState Slice, ShortRangeAOProjection Proje
     float3 SampleDelta = SampleViewPos - ViewSpacePosition;
 
     float SampleDist = length(SampleDelta);
-    float NewHorizonCos = dot(SampleDelta, ViewVector) / SampleDist;
+    float NewHorizonCos = SampleDist > 1e-6f ? (dot(SampleDelta, ViewVector) / SampleDist) : LowHorizonCos;
 
     const float ForegroundSampleRejectPower = 1.0f;
     NewHorizonCos = lerp(NewHorizonCos, LowHorizonCos,
@@ -204,7 +204,7 @@ float3 calculateAOHorizonSearch(Texture2D<float> Depth, ShortRangeAOProjection P
         float3 ProjectedNormal = ViewNormal - AxisVector * dot(ViewNormal, AxisVector);
         float SignNorm = sign(dot(OrthogonalSliceDirection, ProjectedNormal));
         float ProjectedNormalLength = length(ProjectedNormal);
-        float CosNormal = (float)saturate(dot(ProjectedNormal, ViewVector) / ProjectedNormalLength);
+        float CosNormal = (float)saturate(dot(ProjectedNormal, ViewVector) / max(ProjectedNormalLength, 1e-6f));
         float NormalAngle = SignNorm * acosFast(CosNormal);
         float SinNormal = SignNorm * sqrt(saturate(1.0f - CosNormal * CosNormal));
 
@@ -242,8 +242,10 @@ float3 calculateAOHorizonSearch(Texture2D<float> Depth, ShortRangeAOProjection P
         Visibility += SliceVisibility;
     }
 
-    Visibility = max(Visibility / Correction, 0.03f);
-    return mul(normalize(ViewBentNormal), WorldToView) * Visibility;
+    Visibility = clamp(Visibility / max(Correction, 1e-5f), 0.03f, 1.0f);
+    float BentLenSq = dot(ViewBentNormal, ViewBentNormal);
+    float3 BentDir = BentLenSq > 1e-12f ? (ViewBentNormal * rsqrt(BentLenSq)) : ViewNormal;
+    return mul(BentDir, WorldToView) * Visibility;
 }
 
 [shader("compute")]
